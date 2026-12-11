@@ -18,7 +18,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
 from .auth import BearerAuthMiddleware
-from .modules import cads, tasks
+from .modules import cads, player, tasks
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -27,6 +27,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROPERTIES = {
     "tasks": tasks.build,
     "cads": cads.build,
+    "player": player.build,
 }
 
 LANDING = """<!doctype html>
@@ -65,8 +66,9 @@ server, one endpoint per property, bearer auth, no token files.</p>
 <div class="card">
 <p><code>POST /tasks</code> — oz's durable task store: list, get, create,
 patch, check, dispatch, history. never delete.</p>
+<p><code>POST /player</code> — la.playa library search, now playing, stats, playlists.</p>
 <p><code>POST /cads</code> — recovery check-ins: record, today, recent, latest.</p>
-<p class="mut">more properties register here as modules (player,
+<p class="mut">more properties register here as modules (
 up-service, kinesys, gigglebitch, retention-pond). each wraps its
 existing api; this chassis owns transport + auth.</p>
 </div>
