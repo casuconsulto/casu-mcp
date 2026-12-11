@@ -51,7 +51,7 @@ def test_upload_flow(monkeypatch):
 
     tools, out, bad = run(go())
     assert [t.name for t in tools] == [
-        "up_upload_url", "up_health", "up_sidecar"]
+        "up_upload_url", "up_upload_text", "up_health", "up_sidecar"]
     assert json.loads(out.content[0].text)["ok"]
     assert seen == {"data": b"PNGDATA", "filename": "pic.png",
                     "describe": True}
