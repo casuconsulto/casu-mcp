@@ -64,6 +64,7 @@ lines.append("MCP_BEARER_TOKEN=" + bearer)
 copies = [
     ("TASKS_BRIDGE_TOKEN", "/home/ubuntu/tasks/.env", "TASKS_BRIDGE_TOKEN"),
     ("TASKS_READ_TOKEN", "/home/ubuntu/tasks/.env", "TASKS_READ_TOKEN"),
+    ("CADS_WRITE_TOKEN", "/home/ubuntu/cads/.env", "CADS_WRITE_TOKEN"),
 ]
 for name, src, key in copies:
     value = parse_env(src).get(key, "")
