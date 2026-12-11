@@ -125,6 +125,19 @@ def build(fetch=None, post=None):
         name = filename or urlparse(url).path.rsplit("/", 1)[-1] or "upload"
         return await post(data, name, content_type, describe)
 
+    @mcp.tool(description=(
+        "Upload text (or json) directly to the up-service and get "
+        "its clean /txt/ url back. 5mb cap. For agent-generated "
+        "reports, presets, logs. Write — only on oz's ask."))
+    async def up_upload_text(text: str,
+                             filename: Optional[str] = None) -> dict:
+        data = text.encode()
+        if len(data) > 5 * 1024 * 1024:
+            return {"ok": False, "status": 413,
+                    "error": "text over 5mb cap"}
+        return await post(data, filename or "upload.txt",
+                          "text/plain", False)
+
     @mcp.tool(description="Up-service health.")
     async def up_health() -> dict:
         async with httpx.AsyncClient(timeout=30) as client:

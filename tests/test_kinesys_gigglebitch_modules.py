@@ -33,7 +33,7 @@ def names(mcp):
 
 def test_kinesys_surface():
     assert names(kinesys.build(client=FakeClient())) == [
-        "kinesys_jobs", "kinesys_job", "kinesys_timings",
+        "kinesys_jobs", "kinesys_job", "kinesys_song", "kinesys_timings",
         "kinesys_alignment", "kinesys_plan", "kinesys_submit_url",
         "kinesys_render", "kinesys_validate_dsl", "kinesys_prims",
         "kinesys_strategies"]

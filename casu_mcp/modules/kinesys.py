@@ -27,15 +27,33 @@ def build(client=None, fetch=None):
     client = client or PropertyClient("KINESYS_API_BASE", BASE)
     mcp = FastMCP("casu-kinesys")
 
-    @mcp.tool(description="List kinesys jobs (id, title, status).")
-    async def kinesys_jobs() -> dict:
-        return await client.get("/jobs")
+    @mcp.tool(description=(
+        "List kinesys jobs, newest first, optionally filtered by "
+        "status. Jobs run one at a time; prepare and render are "
+        "separate queue waits — poll sparingly."))
+    async def kinesys_jobs(status: Optional[str] = None,
+                           limit: int = 20) -> dict:
+        data = await client.get("/jobs")
+        jobs = data.get("jobs", []) if isinstance(data, dict) else []
+        jobs = sorted(jobs, key=lambda j: j.get("created_at") or "",
+                      reverse=True)
+        if status:
+            jobs = [j for j in jobs if j.get("status") == status]
+        return {"ok": True, "count": len(jobs),
+                "jobs": jobs[:max(1, min(limit, 100))]}
 
     @mcp.tool(description=(
         "One job's status record: pipeline state, timings summary, "
         "render state. Poll this after submit/render."))
     async def kinesys_job(job_id: str) -> dict:
         return await client.get("/jobs/" + job_id)
+
+    @mcp.tool(description=(
+        "Playground payload for a job: lines with words, timings, "
+        "voices — the most useful single read. 409 until timings + "
+        "alignment are ready."))
+    async def kinesys_song(job_id: str) -> dict:
+        return await client.get("/jobs/" + job_id + "/song")
 
     @mcp.tool(description="Word timings JSON for a job.")
     async def kinesys_timings(job_id: str) -> dict:
