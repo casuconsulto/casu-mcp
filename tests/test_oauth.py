@@ -1,0 +1,241 @@
+"""OAuth2 tests: metadata, DCR, passcode consent, PKCE, token auth."""
+import base64
+import hashlib
+import os
+import secrets
+
+os.environ["MCP_BEARER_TOKEN"] = "test-bearer"
+os.environ["MCP_PASSCODE_HASH"] = hashlib.sha256(b"4242").hexdigest()
+
+import pytest
+from fastmcp import FastMCP
+from starlette.testclient import TestClient
+
+from casu_mcp import oauth
+from casu_mcp.app import build_app
+
+REDIRECT = "https://agent.example/callback"
+INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "t", "version": "0"}}}
+ACCEPT = {"accept": "application/json, text/event-stream"}
+
+
+def fake_property(name):
+    def build():
+        mcp = FastMCP(name)
+
+        @mcp.tool(description=name + " ping")
+        async def ping() -> dict:
+            return {"ok": True, "from": name}
+
+        return mcp
+    return build
+
+
+@pytest.fixture()
+def client(tmp_path):
+    oauth.reset_store_for_tests(str(tmp_path / "oauth.db"))
+    oauth._failures.clear()
+    with TestClient(build_app({"alpha": fake_property("alpha")}),
+                    follow_redirects=False) as c:
+        yield c
+
+
+def register(c, auth_method="none"):
+    r = c.post("/register", json={
+        "client_name": "test client",
+        "redirect_uris": [REDIRECT],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": auth_method,
+    })
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def pkce():
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return verifier, challenge
+
+
+def authorize_params(client_id, challenge, **over):
+    params = {
+        "client_id": client_id,
+        "redirect_uri": REDIRECT,
+        "response_type": "code",
+        "state": "xyz",
+        "scope": "mcp",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "resource": "https://mcp.casuconsulto.click",
+    }
+    params.update(over)
+    return params
+
+
+def get_code(c, client_id, challenge):
+    r = c.post("/authorize",
+               data=dict(authorize_params(client_id, challenge),
+                         passcode="4242"))
+    assert r.status_code == 302, r.text
+    location = r.headers["location"]
+    assert location.startswith(REDIRECT + "?code=")
+    assert "state=xyz" in location
+    return location.split("code=")[1].split("&")[0]
+
+
+def exchange(c, client_id, code, verifier, secret=None):
+    data = {"grant_type": "authorization_code", "code": code,
+            "redirect_uri": REDIRECT, "code_verifier": verifier,
+            "client_id": client_id}
+    headers = {}
+    if secret:
+        basic = base64.b64encode(
+            ("%s:%s" % (client_id, secret)).encode()).decode()
+        headers["authorization"] = "Basic " + basic
+        del data["client_id"]
+    return c.post("/token", data=data, headers=headers)
+
+
+def test_metadata_shapes(client):
+    r = client.get("/.well-known/oauth-protected-resource")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["resource"] == "https://mcp.casuconsulto.click"
+    assert body["authorization_servers"] == ["https://mcp.casuconsulto.click"]
+
+    r = client.get("/.well-known/oauth-authorization-server")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["issuer"] == "https://mcp.casuconsulto.click"
+    assert body["authorization_endpoint"].endswith("/authorize")
+    assert body["token_endpoint"].endswith("/token")
+    assert body["registration_endpoint"].endswith("/register")
+    assert body["response_types_supported"] == ["code"]
+    assert body["grant_types_supported"] == [
+        "authorization_code", "refresh_token"]
+    assert body["code_challenge_methods_supported"] == ["S256"]
+    assert "none" in body["token_endpoint_auth_methods_supported"]
+
+
+def test_dcr_public_and_confidential(client):
+    public = register(client, "none")
+    assert public["client_id"] and "client_secret" not in public
+    confidential = register(client, "client_secret_basic")
+    assert confidential["client_secret"]
+
+    bad = client.post("/register", json={"redirect_uris": ["http://evil.example/cb"]})
+    assert bad.status_code == 400
+    bad = client.post("/register", json={"redirect_uris": []})
+    assert bad.status_code == 400
+
+
+def test_consent_gate(client):
+    reg = register(client)
+    _, challenge = pkce()
+    params = authorize_params(reg["client_id"], challenge)
+
+    r = client.get("/authorize", params=params)
+    assert r.status_code == 200
+    assert 'autocomplete="current-password"' in r.text
+    assert 'autocomplete="off"' not in r.text
+    assert r.headers["cache-control"] == "no-store"
+
+    wrong = client.post("/authorize", data=dict(params, passcode="0000"))
+    assert wrong.status_code == 401
+    assert "wrong passcode" in wrong.text
+
+    # unknown client / unregistered redirect never redirect
+    r = client.get("/authorize",
+                   params=authorize_params("nope", challenge))
+    assert r.status_code == 400
+    r = client.get("/authorize", params=authorize_params(
+        reg["client_id"], challenge,
+        redirect_uri="https://evil.example/cb"))
+    assert r.status_code == 400
+
+    # PKCE is required
+    r = client.get("/authorize", params=authorize_params(
+        reg["client_id"], challenge, code_challenge_method="plain"))
+    assert r.status_code == 302
+    assert "error=invalid_request" in r.headers["location"]
+
+
+def test_pkce_flow_and_token_auth(client):
+    reg = register(client)
+    verifier, challenge = pkce()
+    code = get_code(client, reg["client_id"], challenge)
+
+    r = exchange(client, reg["client_id"], code, verifier)
+    assert r.status_code == 200, r.text
+    tokens = r.json()
+    assert tokens["token_type"] == "Bearer"
+    assert tokens["expires_in"] == oauth.ACCESS_TTL
+
+    # access token opens the MCP endpoint
+    r = client.post("/alpha", json=INIT, headers=dict(
+        ACCEPT, authorization="Bearer " + tokens["access_token"]))
+    assert r.status_code == 200, r.text
+
+    # refresh rotates: new pair works, old refresh token is dead
+    r = client.post("/token", data={
+        "grant_type": "refresh_token",
+        "refresh_token": tokens["refresh_token"],
+        "client_id": reg["client_id"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["access_token"] != tokens["access_token"]
+    r = client.post("/token", data={
+        "grant_type": "refresh_token",
+        "refresh_token": tokens["refresh_token"],
+        "client_id": reg["client_id"]})
+    assert r.status_code == 400
+
+
+def test_code_single_use_and_bad_verifier(client):
+    reg = register(client)
+    verifier, challenge = pkce()
+    code = get_code(client, reg["client_id"], challenge)
+    assert exchange(client, reg["client_id"], code, verifier).status_code == 200
+    # reused code rejected
+    assert exchange(client, reg["client_id"], code, verifier).status_code == 400
+
+    verifier, challenge = pkce()
+    code = get_code(client, reg["client_id"], challenge)
+    bad = exchange(client, reg["client_id"], code, "wrong-verifier")
+    assert bad.status_code == 400
+    # consumed even on failure
+    assert exchange(client, reg["client_id"], code, verifier).status_code == 400
+
+
+def test_expired_code_rejected(client):
+    reg = register(client)
+    verifier, challenge = pkce()
+    code = get_code(client, reg["client_id"], challenge)
+    oauth.store().db.execute(
+        "UPDATE codes SET expires=?", (oauth._now() - 1,))
+    oauth.store().db.commit()
+    assert exchange(client, reg["client_id"], code, verifier).status_code == 400
+
+
+def test_confidential_client_basic_auth(client):
+    reg = register(client, "client_secret_basic")
+    verifier, challenge = pkce()
+    code = get_code(client, reg["client_id"], challenge)
+    # no secret -> invalid_client
+    assert exchange(client, reg["client_id"], code, verifier).status_code == 401
+    code = get_code(client, reg["client_id"], challenge)
+    r = exchange(client, reg["client_id"], code, verifier,
+                 secret=reg["client_secret"])
+    assert r.status_code == 200, r.text
+
+
+def test_static_bearer_still_works_and_401_shape(client):
+    r = client.post("/alpha", json=INIT,
+                    headers=dict(ACCEPT, authorization="Bearer test-bearer"))
+    assert r.status_code == 200
+    r = client.post("/alpha", json=INIT, headers=ACCEPT)
+    assert r.status_code == 401
+    assert "oauth-protected-resource" in r.headers["www-authenticate"]

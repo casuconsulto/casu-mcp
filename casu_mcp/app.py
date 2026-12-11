@@ -17,6 +17,7 @@ from starlette.applications import Starlette
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
+from . import oauth
 from .auth import BearerAuthMiddleware
 from .modules import cads, gigglebitch, kinesys, player, pond, tasks, up
 
@@ -146,6 +147,15 @@ def build_app(properties=None):
         Route("/", landing),
         Route("/healthz", healthz),
         Route("/og-image.png", og_image),
+        # OAuth2 authorization server (see oauth.py): metadata,
+        # dynamic client registration, passcode-gated consent, token.
+        Route("/.well-known/oauth-protected-resource",
+              oauth.protected_resource_metadata),
+        Route("/.well-known/oauth-authorization-server",
+              oauth.authorization_server_metadata),
+        Route("/register", oauth.register, methods=["POST"]),
+        Route("/authorize", oauth.authorize, methods=["GET", "POST"]),
+        Route("/token", oauth.token, methods=["POST"]),
     ], lifespan=lifespan)
     return BearerAuthMiddleware(PropertyDispatcher(app, sub_apps))
 

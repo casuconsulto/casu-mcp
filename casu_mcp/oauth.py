@@ -1,0 +1,535 @@
+"""OAuth2 authorization server for casu-mcp (RFC 6749 + 7591 + 7636).
+
+Why this exists: the static bearer was generated on the EC2 box, so
+registering it in muse's secure vault meant oz reading it off the box
+and pasting it into a capture page. With OAuth2 + dynamic client
+registration, muse registers itself as a client and oz only consents
+in a browser (phone is enough) — no secret ever transits a human.
+
+Shape:
+- ``/.well-known/oauth-protected-resource`` (RFC 9728) and
+  ``/.well-known/oauth-authorization-server`` (RFC 8414) metadata.
+- ``POST /register`` (RFC 7591): issue a client_id; a secret only
+  when the client asks for a confidential auth method. Public
+  clients (``token_endpoint_auth_method: none``) rely on PKCE.
+- ``GET/POST /authorize``: consent page gated by oz's existing
+  passcode, verified against its sha256 hash (``MCP_PASSCODE_HASH``,
+  copied server-side from the tasks service env by deploy.sh — the
+  same passcode as dashboard/tasks; plaintext is never stored or
+  printed). PKCE S256 is required. Codes are single-use, <=5 min.
+- ``POST /token``: authorization_code (PKCE verifier checked) and
+  refresh_token (rotating) grants. Access tokens are opaque.
+
+Storage: sqlite in the service state dir (``MCP_OAUTH_STATE`` env,
+default ``state/oauth.db`` relative to the working directory; the
+directory is created mode 700, the file 600). Codes, client secrets,
+and tokens are stored only as sha256 hashes.
+
+The static bearer keeps working alongside OAuth (box loopback
+tooling); see auth.py. Unauthenticated MCP requests still get 401.
+"""
+import base64
+import hashlib
+import hmac
+import html
+import json
+import os
+import secrets
+import sqlite3
+import time
+from urllib.parse import urlencode, urlparse
+
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+ISSUER = os.environ.get("MCP_ISSUER", "https://mcp.casuconsulto.click")
+RESOURCE = ISSUER
+SCOPE = "mcp"
+CODE_TTL = 300            # authorization codes: 5 minutes, single-use
+ACCESS_TTL = 3600         # access tokens: 1 hour
+REFRESH_TTL = 30 * 86400  # refresh tokens: 30 days, rotating
+AUTH_METHODS = ("none", "client_secret_basic", "client_secret_post")
+
+PUBLIC_PATHS = (
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-authorization-server",
+    "/register",
+    "/authorize",
+    "/token",
+)
+
+
+def _hash(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _now():
+    return int(time.time())
+
+
+# ---------------------------------------------------------------- store
+
+class OAuthStore:
+    """sqlite-backed clients/codes/tokens, hashed at rest."""
+
+    def __init__(self, path=None):
+        self.path = path or os.environ.get(
+            "MCP_OAUTH_STATE", os.path.join("state", "oauth.db"))
+        parent = os.path.dirname(os.path.abspath(self.path))
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        self.db = sqlite3.connect(self.path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+        self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS clients (
+                client_id TEXT PRIMARY KEY,
+                secret_hash TEXT,
+                auth_method TEXT NOT NULL,
+                redirect_uris TEXT NOT NULL,
+                client_name TEXT,
+                created INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS codes (
+                code_hash TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL,
+                redirect_uri TEXT NOT NULL,
+                challenge TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                expires INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tokens (
+                token_hash TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                expires INTEGER NOT NULL
+            );
+            """)
+        self.db.commit()
+
+    # clients ------------------------------------------------------
+    def add_client(self, client_id, secret, auth_method, redirect_uris,
+                   client_name):
+        self.db.execute(
+            "INSERT INTO clients VALUES (?,?,?,?,?,?)",
+            (client_id, _hash(secret) if secret else None, auth_method,
+             json.dumps(redirect_uris), client_name, _now()))
+        self.db.commit()
+
+    def get_client(self, client_id):
+        row = self.db.execute(
+            "SELECT * FROM clients WHERE client_id=?",
+            (client_id,)).fetchone()
+        if row is None:
+            return None
+        client = dict(row)
+        client["redirect_uris"] = json.loads(client["redirect_uris"])
+        return client
+
+    # codes --------------------------------------------------------
+    def add_code(self, code, client_id, redirect_uri, challenge, scope):
+        self.db.execute(
+            "INSERT INTO codes VALUES (?,?,?,?,?,?)",
+            (_hash(code), client_id, redirect_uri, challenge, scope,
+             _now() + CODE_TTL))
+        self.db.commit()
+
+    def consume_code(self, code):
+        """Single-use: the row is deleted on presentation, valid or not."""
+        row = self.db.execute(
+            "SELECT * FROM codes WHERE code_hash=?",
+            (_hash(code),)).fetchone()
+        if row is not None:
+            self.db.execute("DELETE FROM codes WHERE code_hash=?",
+                            (_hash(code),))
+            self.db.commit()
+        return dict(row) if row is not None else None
+
+    # tokens -------------------------------------------------------
+    def add_token(self, token, kind, client_id, scope, ttl):
+        self.db.execute(
+            "INSERT INTO tokens VALUES (?,?,?,?,?)",
+            (_hash(token), kind, client_id, scope, _now() + ttl))
+        self.db.commit()
+
+    def get_token(self, token, kind):
+        row = self.db.execute(
+            "SELECT * FROM tokens WHERE token_hash=? AND kind=?",
+            (_hash(token), kind)).fetchone()
+        return dict(row) if row is not None else None
+
+    def delete_token(self, token, kind):
+        self.db.execute(
+            "DELETE FROM tokens WHERE token_hash=? AND kind=?",
+            (_hash(token), kind))
+        self.db.commit()
+
+
+_store = None
+
+
+def store():
+    """Process-wide store, created lazily from the environment."""
+    global _store
+    if _store is None:
+        _store = OAuthStore()
+    return _store
+
+
+def reset_store_for_tests(path):
+    global _store
+    _store = OAuthStore(path)
+    return _store
+
+
+def valid_access_token(token):
+    """True when ``token`` is a live OAuth access token."""
+    if not token:
+        return False
+    row = store().get_token(token, "access")
+    return row is not None and row["expires"] > _now()
+
+
+# ---------------------------------------------------------------- helpers
+
+def _error(status, error, description=""):
+    return JSONResponse(
+        {"error": error, "error_description": description},
+        status_code=status,
+        headers={"cache-control": "no-store"})
+
+
+def _passcode_matches(passcode):
+    expected = os.environ.get("MCP_PASSCODE_HASH", "")
+    if not expected or not passcode:
+        return False
+    return hmac.compare_digest(_hash(passcode), expected.lower())
+
+
+# authorize rate limit: failed passcode attempts per source ip
+_failures = {}
+
+
+def _rate_limited(ip):
+    recent = [t for t in _failures.get(ip, []) if t > _now() - 600]
+    _failures[ip] = recent
+    return len(recent) >= 10
+
+
+def _record_failure(ip):
+    _failures.setdefault(ip, []).append(_now())
+
+
+def _client_ip(request):
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _valid_redirect_uri(uri):
+    if not isinstance(uri, str) or not uri or "#" in uri:
+        return False
+    parsed = urlparse(uri)
+    if parsed.scheme == "https" and parsed.netloc:
+        return True
+    return (parsed.scheme == "http"
+            and parsed.hostname in ("localhost", "127.0.0.1"))
+
+
+def _scope_ok(scope):
+    return all(part == SCOPE for part in scope.split())
+
+
+def _authenticate_client(request, form):
+    """Resolve (client, error_response) for a token request.
+
+    Supports client_secret_basic, client_secret_post, and public
+    clients (auth method ``none``, PKCE is the proof).
+    """
+    client_id = form.get("client_id", "")
+    secret = form.get("client_secret", "")
+    header = request.headers.get("authorization", "")
+    if header.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(header[6:]).decode("utf-8")
+            client_id, _, secret = decoded.partition(":")
+        except Exception:
+            return None, _error(401, "invalid_client", "bad basic auth")
+    if not client_id:
+        return None, _error(401, "invalid_client", "client_id required")
+    client = store().get_client(client_id)
+    if client is None:
+        return None, _error(401, "invalid_client", "unknown client")
+    if client["auth_method"] != "none":
+        if not secret or not client["secret_hash"] or not hmac.compare_digest(
+                _hash(secret), client["secret_hash"]):
+            return None, _error(401, "invalid_client", "bad client secret")
+    return client, None
+
+
+def _issue_tokens(client_id, scope):
+    access = secrets.token_urlsafe(32)
+    refresh = secrets.token_urlsafe(32)
+    store().add_token(access, "access", client_id, scope, ACCESS_TTL)
+    store().add_token(refresh, "refresh", client_id, scope, REFRESH_TTL)
+    return JSONResponse(
+        {"access_token": access, "token_type": "Bearer",
+         "expires_in": ACCESS_TTL, "refresh_token": refresh,
+         "scope": scope},
+        headers={"cache-control": "no-store", "pragma": "no-cache"})
+
+
+# ---------------------------------------------------------------- metadata
+
+async def protected_resource_metadata(request):
+    return JSONResponse({
+        "resource": RESOURCE,
+        "authorization_servers": [ISSUER],
+        "scopes_supported": [SCOPE],
+        "bearer_methods_supported": ["header"],
+    })
+
+
+async def authorization_server_metadata(request):
+    return JSONResponse({
+        "issuer": ISSUER,
+        "authorization_endpoint": ISSUER + "/authorize",
+        "token_endpoint": ISSUER + "/token",
+        "registration_endpoint": ISSUER + "/register",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": list(AUTH_METHODS),
+        "scopes_supported": [SCOPE],
+    })
+
+
+# ---------------------------------------------------------------- register
+
+async def register(request):
+    try:
+        body = await request.json()
+    except Exception:
+        return _error(400, "invalid_client_metadata", "json body required")
+    if not isinstance(body, dict):
+        return _error(400, "invalid_client_metadata", "object required")
+    redirect_uris = body.get("redirect_uris")
+    if (not isinstance(redirect_uris, list) or not redirect_uris
+            or not all(_valid_redirect_uri(u) for u in redirect_uris)):
+        return _error(400, "invalid_redirect_uri",
+                      "redirect_uris must be https (or http localhost)")
+    auth_method = body.get("token_endpoint_auth_method",
+                           "client_secret_basic")
+    if auth_method not in AUTH_METHODS:
+        return _error(400, "invalid_client_metadata",
+                      "unsupported token_endpoint_auth_method")
+    grant_types = body.get("grant_types",
+                           ["authorization_code", "refresh_token"])
+    if not set(grant_types) <= {"authorization_code", "refresh_token"}:
+        return _error(400, "invalid_client_metadata",
+                      "unsupported grant_types")
+    response_types = body.get("response_types", ["code"])
+    if not set(response_types) <= {"code"}:
+        return _error(400, "invalid_client_metadata",
+                      "unsupported response_types")
+
+    client_id = secrets.token_urlsafe(24)
+    secret = None if auth_method == "none" else secrets.token_urlsafe(32)
+    client_name = body.get("client_name") or ""
+    store().add_client(client_id, secret, auth_method, redirect_uris,
+                       client_name if isinstance(client_name, str) else "")
+    response = {
+        "client_id": client_id,
+        "client_id_issued_at": _now(),
+        "redirect_uris": redirect_uris,
+        "grant_types": grant_types,
+        "response_types": response_types,
+        "token_endpoint_auth_method": auth_method,
+        "client_name": client_name,
+        "scope": SCOPE,
+    }
+    if secret:
+        response["client_secret"] = secret
+        response["client_secret_expires_at"] = 0
+    return JSONResponse(response, status_code=201,
+                        headers={"cache-control": "no-store"})
+
+
+# ---------------------------------------------------------------- authorize
+
+_CONSENT = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>casu mcp — authorize</title>
+<style>
+body{{background:#0a0f0a;color:#c8e6c8;font-family:ui-monospace,Menlo,Consolas,monospace;
+margin:0;padding:2rem 1.25rem;line-height:1.55}}
+main{{max-width:26rem;margin:0 auto}}
+h1{{color:#7dff8a;font-size:1.3rem}}
+.card{{border:2px solid #2a4a2a;border-radius:6px;padding:1rem 1.25rem;
+background:#0e160e;box-shadow:4px 4px 0 #000}}
+.err{{color:#ff8a8a}}
+input[type=password]{{width:100%;box-sizing:border-box;padding:.8rem;font-size:1.1rem;
+background:#0a0f0a;color:#c8e6c8;border:2px solid #2a4a2a;border-radius:6px}}
+button{{width:100%;padding:.9rem;margin-top:1rem;font-size:1.05rem;font-family:inherit;
+background:#123d16;color:#7dff8a;border:2px solid #2a4a2a;border-radius:6px}}
+.mut{{color:#8aa88a;font-size:.9rem}}
+</style></head><body><main>
+<h1>casu mcp</h1>
+<div class="card">
+<p><strong>{client_name}</strong> wants access to your mcp tool surface
+(tasks, cads, player, up, kinesys, gigglebitch, pond).</p>
+{error}
+<form method="post" action="/authorize">
+{hidden}
+<input type="hidden" name="username" value="oz" autocomplete="username">
+<label>passcode<br>
+<input type="password" name="passcode" autocomplete="current-password"
+autofocus required></label>
+<button type="submit">authorize</button>
+</form>
+<p class="mut">same passcode as the dashboard. this grants the client
+an access token; no secret changes hands.</p>
+</div></main></body></html>
+"""
+
+
+def _consent_page(params, client_name, error="", status=200):
+    hidden = "\n".join(
+        '<input type="hidden" name="%s" value="%s">'
+        % (html.escape(k, quote=True), html.escape(v, quote=True))
+        for k, v in params.items())
+    body = _CONSENT.format(
+        client_name=html.escape(client_name or "a client"),
+        error='<p class="err">%s</p>' % html.escape(error) if error else "",
+        hidden=hidden)
+    return HTMLResponse(body, status_code=status,
+                        headers={"cache-control": "no-store"})
+
+
+def _validate_authorize(params):
+    """(client, error_response) — client/redirect errors never redirect."""
+    client = store().get_client(params.get("client_id", ""))
+    if client is None:
+        return None, HTMLResponse("unknown client", status_code=400,
+                                  headers={"cache-control": "no-store"})
+    if params.get("redirect_uri", "") not in client["redirect_uris"]:
+        return None, HTMLResponse("redirect_uri not registered",
+                                  status_code=400,
+                                  headers={"cache-control": "no-store"})
+    return client, None
+
+
+def _redirect_error(params, error, description=""):
+    query = {"error": error}
+    if description:
+        query["error_description"] = description
+    if params.get("state"):
+        query["state"] = params["state"]
+    sep = "&" if "?" in params["redirect_uri"] else "?"
+    return RedirectResponse(
+        params["redirect_uri"] + sep + urlencode(query), status_code=302,
+        headers={"cache-control": "no-store"})
+
+
+def _check_authorize_params(params):
+    """Error string for bad authorize params, or '' when acceptable."""
+    if params.get("response_type") != "code":
+        return "unsupported_response_type"
+    if params.get("code_challenge_method") != "S256" \
+            or not params.get("code_challenge"):
+        return "invalid_request: PKCE S256 required"
+    if not _scope_ok(params.get("scope", "")):
+        return "invalid_scope"
+    resource = params.get("resource", "")
+    if resource and resource.rstrip("/") != RESOURCE \
+            and not resource.startswith(RESOURCE + "/"):
+        return "invalid_target"
+    return ""
+
+
+async def authorize(request):
+    if request.method == "GET":
+        params = dict(request.query_params)
+        client, error = _validate_authorize(params)
+        if error is not None:
+            return error
+        problem = _check_authorize_params(params)
+        if problem:
+            code, _, description = problem.partition(": ")
+            return _redirect_error(params, code, description)
+        return _consent_page(params, client["client_name"])
+
+    form = dict(await request.form())
+    params = {k: form.get(k, "") for k in (
+        "client_id", "redirect_uri", "response_type", "state", "scope",
+        "code_challenge", "code_challenge_method", "resource")}
+    client, error = _validate_authorize(params)
+    if error is not None:
+        return error
+    problem = _check_authorize_params(params)
+    if problem:
+        code, _, description = problem.partition(": ")
+        return _redirect_error(params, code, description)
+    ip = _client_ip(request)
+    if _rate_limited(ip):
+        return _consent_page(params, client["client_name"],
+                             "too many attempts — wait a bit", status=429)
+    if not _passcode_matches(form.get("passcode", "")):
+        _record_failure(ip)
+        return _consent_page(params, client["client_name"],
+                             "wrong passcode", status=401)
+    code = secrets.token_urlsafe(32)
+    store().add_code(code, client["client_id"], params["redirect_uri"],
+                     params["code_challenge"],
+                     params["scope"] or SCOPE)
+    query = {"code": code}
+    if params["state"]:
+        query["state"] = params["state"]
+    sep = "&" if "?" in params["redirect_uri"] else "?"
+    return RedirectResponse(
+        params["redirect_uri"] + sep + urlencode(query), status_code=302,
+        headers={"cache-control": "no-store"})
+
+
+# ---------------------------------------------------------------- token
+
+async def token(request):
+    form = dict(await request.form())
+    client, error = _authenticate_client(request, form)
+    if error is not None:
+        return error
+    grant = form.get("grant_type", "")
+
+    if grant == "authorization_code":
+        row = store().consume_code(form.get("code", ""))
+        if row is None or row["expires"] <= _now():
+            return _error(400, "invalid_grant", "code expired or reused")
+        if row["client_id"] != client["client_id"]:
+            return _error(400, "invalid_grant", "code issued to another client")
+        if form.get("redirect_uri", "") != row["redirect_uri"]:
+            return _error(400, "invalid_grant", "redirect_uri mismatch")
+        verifier = form.get("code_verifier", "")
+        digest = hashlib.sha256(verifier.encode("utf-8")).digest()
+        challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+        if not verifier or not hmac.compare_digest(challenge,
+                                                  row["challenge"]):
+            return _error(400, "invalid_grant", "PKCE verification failed")
+        return _issue_tokens(client["client_id"], row["scope"])
+
+    if grant == "refresh_token":
+        presented = form.get("refresh_token", "")
+        row = store().get_token(presented, "refresh")
+        if row is None or row["expires"] <= _now():
+            return _error(400, "invalid_grant", "refresh token expired")
+        if row["client_id"] != client["client_id"]:
+            return _error(400, "invalid_grant",
+                          "refresh token issued to another client")
+        store().delete_token(presented, "refresh")  # rotate
+        return _issue_tokens(client["client_id"], row["scope"])
+
+    return _error(400, "unsupported_grant_type", grant or "grant_type required")

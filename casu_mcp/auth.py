@@ -1,40 +1,52 @@
-"""Bearer auth for the MCP chassis.
+"""Auth for the MCP chassis: OAuth2 access tokens or the static bearer.
 
-One bearer token (``MCP_BEARER_TOKEN`` in the service env, mode 600 on
-the box) gates every property endpoint. Muse holds the same value in
-its secure vault as the ``custom.casu-mcp`` connection; agents never
-see it. Comparison is constant-time. Fails closed: no token
-configured means every MCP request is rejected.
+Primary path (muse): OAuth2 + dynamic client registration — see
+oauth.py. Muse registers itself, oz consents with his passcode in a
+browser, and the vault holds the resulting tokens. No secret is ever
+read off the box and pasted anywhere.
+
+Fallback path (box loopback tooling): the static bearer
+(``MCP_BEARER_TOKEN`` in the service env, mode 600 on the box).
+Comparison is constant-time. Fails closed: neither credential
+configured/valid means every MCP request is rejected.
 """
 import hmac
 import json
 import os
 
+from . import oauth
+
 
 def expected_token():
-    """The configured bearer, or '' when unset (fail closed)."""
+    """The configured static bearer, or '' when unset (fail closed)."""
     return os.environ.get("MCP_BEARER_TOKEN", "")
 
 
 def authorized(headers):
-    """True when the Authorization header carries the bearer."""
-    token = expected_token()
-    if not token:
-        return False
+    """True when the Authorization header carries a valid credential:
+    the static bearer, or a live OAuth2 access token."""
     header = headers.get("authorization", "")
     if not header.startswith("Bearer "):
         return False
-    return hmac.compare_digest(header[len("Bearer "):], token)
+    presented = header[len("Bearer "):]
+    token = expected_token()
+    if token and hmac.compare_digest(presented, token):
+        return True
+    return oauth.valid_access_token(presented)
 
 
 class BearerAuthMiddleware:
     """ASGI middleware: 401 JSON for unauthenticated MCP requests.
 
-    ``public_paths`` (health + landing) skip auth; everything else —
-    every property endpoint — requires the bearer.
+    ``public_paths`` (health, landing, og image, and the OAuth
+    metadata/register/authorize/token endpoints, which do their own
+    gating) skip auth; every property endpoint requires a credential.
+    The 401 carries RFC 9728 resource metadata so OAuth clients can
+    discover the authorization server.
     """
 
-    def __init__(self, app, public_paths=("/", "/healthz", "/og-image.png")):
+    def __init__(self, app, public_paths=("/", "/healthz", "/og-image.png")
+                 + oauth.PUBLIC_PATHS):
         self.app = app
         self.public_paths = set(public_paths)
 
@@ -48,11 +60,14 @@ class BearerAuthMiddleware:
             await self.app(scope, receive, send)
             return
         body = json.dumps({"ok": False, "error": "unauthorized"}).encode()
+        challenge = ('Bearer resource_metadata="%s'
+                     '/.well-known/oauth-protected-resource"'
+                     % oauth.ISSUER)
         await send({
             "type": "http.response.start",
             "status": 401,
             "headers": [(b"content-type", b"application/json"),
-                        (b"www-authenticate", b"Bearer"),
+                        (b"www-authenticate", challenge.encode()),
                         (b"content-length", str(len(body)).encode())],
         })
         await send({"type": "http.response.body", "body": body})
