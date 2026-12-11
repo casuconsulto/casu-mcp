@@ -18,7 +18,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
 from .auth import BearerAuthMiddleware
-from .modules import cads, gigglebitch, kinesys, player, tasks, up
+from .modules import cads, gigglebitch, kinesys, player, pond, tasks, up
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -31,6 +31,7 @@ PROPERTIES = {
     "up": up.build,
     "kinesys": kinesys.build,
     "gigglebitch": gigglebitch.build,
+    "pond": pond.build,
 }
 
 LANDING = """<!doctype html>
@@ -69,13 +70,14 @@ server, one endpoint per property, bearer auth, no token files.</p>
 <div class="card">
 <p><code>POST /tasks</code> — oz's durable task store: list, get, create,
 patch, check, dispatch, history. never delete.</p>
+<p><code>POST /pond</code> — retention-pond: search, add by url, queue, history.</p>
 <p><code>POST /kinesys</code> — lyric-video jobs: submit, status, timings, render, prims.</p>
 <p><code>POST /gigglebitch</code> — glitch dsl validate, effects, presets, primitives.</p>
 <p><code>POST /up</code> — upload by url, clean modality urls back.</p>
 <p><code>POST /player</code> — la.playa library search, now playing, stats, playlists.</p>
 <p><code>POST /cads</code> — recovery check-ins: record, today, recent, latest.</p>
 <p class="mut">more properties register here as modules (
-up-service, kinesys, gigglebitch, retention-pond). each wraps its
+up-service, kinesys, gigglebitch, retention-pond — all live). each wraps its
 existing api; this chassis owns transport + auth.</p>
 </div>
 <p class="mut">streamable http mcp. unauthenticated requests get a 401 and

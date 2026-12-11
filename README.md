@@ -38,6 +38,7 @@ records there.
 | `POST /up` | up-service (up.casuconsulto.click, cloudzy) | `up_upload_url` `up_health` `up_sidecar` — server fetches the url, mints the short-lived upload token server-side |
 | `POST /kinesys` | kinesys lyric videos (loopback :8002) | `kinesys_jobs/job/timings/alignment/plan/submit_url/render/validate_dsl/prims/strategies` |
 | `POST /gigglebitch` | gigglebitch api (loopback :8000) | `gigglebitch_validate/effects/cheat_sheet/presets/preset/primitives` — reads + validate only, no writes |
+| `POST /pond` | retention-pond (loopback :8471) | `pond_status/library/queue/history/search/add/cancel/retry` — no delete; machine bearer `POND_MACHINE_TOKEN` |
 | `POST /tasks` | durable task store (api.casuconsulto.click/tasks, loopback :8005) | `tasks_list` `tasks_get` `tasks_create` `tasks_patch` `tasks_check` `tasks_dispatch` `tasks_history` — deliberately no export, no delete (tasks are never deleted) |
 
 Queued from the audit, in order: kinesys, gigglebitch, retention-pond. Skipped on purpose: suno + github (official
