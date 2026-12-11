@@ -20,7 +20,7 @@ echo "== rsync code =="
 ssh -i "$KEY" -o StrictHostKeyChecking=accept-new "$BOX" "mkdir -p $REMOTE"
 rsync -az --delete \
   --exclude .venv/ --exclude __pycache__/ --exclude .git/ \
-  --exclude deploy.sh --exclude .env \
+  --exclude deploy.sh --exclude .env --exclude state/ \
   -e "ssh -i $KEY -o StrictHostKeyChecking=accept-new" \
   "$HERE"/casu_mcp "$HERE"/assets "$HERE"/tests \
   "$HERE"/requirements.txt "$HERE"/casu-mcp.service "$HERE"/README.md \
@@ -61,10 +61,14 @@ bearer = existing.get("MCP_BEARER_TOKEN") or secrets.token_urlsafe(32)
 lines.append("MCP_BEARER_TOKEN=" + bearer)
 
 # property token copies: (env name here, source .env, source key)
+# MCP_PASSCODE_HASH is the sha256 of oz's passcode (same passcode as
+# dashboard/tasks), copied from the tasks env so the OAuth consent
+# page can verify it. Hash only; plaintext never stored or printed.
 copies = [
     ("TASKS_BRIDGE_TOKEN", "/home/ubuntu/tasks/.env", "TASKS_BRIDGE_TOKEN"),
     ("TASKS_READ_TOKEN", "/home/ubuntu/tasks/.env", "TASKS_READ_TOKEN"),
     ("CADS_WRITE_TOKEN", "/home/ubuntu/cads/.env", "CADS_WRITE_TOKEN"),
+    ("MCP_PASSCODE_HASH", "/home/ubuntu/tasks/.env", "TASKS_UI_PASSCODE_HASH"),
 ]
 for name, src, key in copies:
     value = parse_env(src).get(key, "")
@@ -100,6 +104,8 @@ REMOTE_EOF
 echo "== systemd =="
 ssh -i "$KEY" "$BOX" bash -s <<'REMOTE_EOF'
 set -euo pipefail
+mkdir -p /home/ubuntu/casu-mcp/state
+chmod 700 /home/ubuntu/casu-mcp/state
 sudo cp /home/ubuntu/casu-mcp/casu-mcp.service /etc/systemd/system/casu-mcp.service
 sudo systemctl daemon-reload
 sudo systemctl enable casu-mcp.service >/dev/null
@@ -132,5 +138,5 @@ echo "caddy validated + reloaded"
 REMOTE_EOF
 
 echo "== smoke test (loopback on box; public needs DNS) =="
-ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"'
+ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s http://127.0.0.1:8007/.well-known/oauth-authorization-server; echo; curl -s http://127.0.0.1:8007/.well-known/oauth-protected-resource; echo'
 echo "deploy done"

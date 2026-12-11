@@ -17,11 +17,23 @@ records there.
   it's a subdomain), `/healthz`, and a dispatcher routing exact `/<property>` paths
   (no redirect — the muse client follows none) to each property's FastMCP app
   (streamable HTTP, stateless, JSON responses).
-- **auth** (`casu_mcp/auth.py`): one bearer, `MCP_BEARER_TOKEN` in the service env
-  (mode 600 on the box). Muse holds the same value in its secure vault as the
-  `custom.casu-mcp` connection; agents never see it or any token file. Unauthenticated
-  MCP requests get 401 JSON. Fails closed when the token is unset. Landing + healthz
-  are public and carry no private data.
+- **auth** (`casu_mcp/auth.py`, `casu_mcp/oauth.py`): OAuth2 is the primary
+  path for muse. The server is its own authorization server —
+  `/.well-known/oauth-protected-resource` + `/.well-known/oauth-authorization-server`
+  metadata, `POST /register` (RFC 7591 dynamic client registration, public
+  clients with PKCE S256 or confidential clients), `GET/POST /authorize`
+  (consent page gated by oz's passcode, verified against its sha256 hash
+  `MCP_PASSCODE_HASH` copied server-side from the tasks env — same passcode
+  as dashboard/tasks, plaintext never stored), `POST /token`
+  (authorization_code + rotating refresh_token; opaque access tokens, 1h).
+  Muse registers itself and oz only consents in a browser — no secret is
+  read off the box and pasted into a vault. Clients/codes/tokens live in
+  sqlite under `state/` (mode 700/600), hashed at rest; codes are
+  single-use, ≤5 min. The static bearer (`MCP_BEARER_TOKEN`, service env
+  mode 600) still works alongside OAuth for box loopback tooling.
+  Unauthenticated MCP requests get 401 JSON with RFC 9728 resource
+  metadata. Fails closed when neither credential is valid. Landing +
+  healthz are public and carry no private data.
 - **modules** (`casu_mcp/modules/<property>.py`): each wraps the property's existing
   API — never reimplements its logic, the property stays source of truth. Existing
   property tokens live server-side in the service env only, copied from the property's
