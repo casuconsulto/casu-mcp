@@ -1,0 +1,141 @@
+"""casu-mcp chassis — one shared MCP server, per-property endpoints.
+
+https://mcp.casuconsulto.click/<property> is a streamable-HTTP MCP
+endpoint (POST JSON-RPC), bearer-authenticated (see auth.py). Each
+property is a module in casu_mcp/modules/ wrapping that property's
+existing API; the chassis owns transport, auth, landing, and health.
+
+Runs on the EC2 box behind Caddy (TLS on 443), uvicorn on
+127.0.0.1:8006, systemd casu-mcp.service. Neighboring services
+(gigglebitch :8000, kinesys :8001, bidipoqo :8004, tasks :8005) are
+untouched; modules call them over loopback.
+"""
+import contextlib
+import os
+
+from starlette.applications import Starlette
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.routing import Route
+
+from .auth import BearerAuthMiddleware
+from .modules import tasks
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# property name -> module build() returning a FastMCP instance.
+# Adding a property = one module + one line here + tests + docs.
+PROPERTIES = {
+    "tasks": tasks.build,
+}
+
+LANDING = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>casu mcp — agent tool surface for casuconsulto.click</title>
+<meta name="description" content="Shared MCP server for oz's properties: one bearer-authenticated streamable-HTTP endpoint per property (tasks first), wrapping each property's existing API.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://mcp.casuconsulto.click/">
+<meta property="og:site_name" content="casuconsulto.click">
+<meta property="og:title" content="casu mcp — agent tool surface">
+<meta property="og:description" content="One shared MCP server, per-property endpoints, bearer auth. Tasks first; the rest of the properties register here as modules.">
+<meta property="og:image" content="https://mcp.casuconsulto.click/og-image.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="casu mcp — a sentient smudge with endpoints">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="casu mcp — agent tool surface">
+<meta name="twitter:description" content="One shared MCP server, per-property endpoints, bearer auth.">
+<meta name="twitter:image" content="https://mcp.casuconsulto.click/og-image.png">
+<style>
+body{background:#0a0f0a;color:#c8e6c8;font-family:ui-monospace,Menlo,Consolas,monospace;
+margin:0;padding:2rem 1.25rem;line-height:1.55}
+main{max-width:42rem;margin:0 auto}
+h1{color:#7dff8a;font-size:1.6rem;margin:0 0 .25rem}
+.sub{color:#8aa88a;margin-top:0}
+.card{border:2px solid #2a4a2a;border-radius:6px;padding:1rem 1.25rem;margin:1rem 0;
+background:#0e160e;box-shadow:4px 4px 0 #000}
+code{color:#7dff8a}
+a{color:#7dd8ff}
+.mut{color:#8aa88a;font-size:.9rem}
+</style></head><body><main>
+<h1>casu mcp</h1>
+<p class="sub">the agent tool surface for casuconsulto.click — one shared
+server, one endpoint per property, bearer auth, no token files.</p>
+<div class="card">
+<p><code>POST /tasks</code> — oz's durable task store: list, get, create,
+patch, check, dispatch, history. never delete.</p>
+<p class="mut">more properties register here as modules (cads, player,
+up-service, kinesys, gigglebitch, retention-pond). each wraps its
+existing api; this chassis owns transport + auth.</p>
+</div>
+<p class="mut">streamable http mcp. unauthenticated requests get a 401 and
+a firm handshake. health: <a href="/healthz">/healthz</a>.</p>
+</main></body></html>
+"""
+
+
+class PropertyDispatcher:
+    """Route /<property> (exact, no redirect) to that property's MCP app.
+
+    Starlette Mount would 307 /tasks -> /tasks/, and the muse MCP
+    client follows no redirects — endpoints must answer at the exact
+    path. Unknown paths fall through to the landing/health app.
+    """
+
+    def __init__(self, app, sub_apps):
+        self.app = app
+        self.sub_apps = sub_apps  # "/tasks" -> ASGI app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            sub = self.sub_apps.get(path) or self.sub_apps.get(
+                path.rstrip("/"))
+            if sub is not None and path.rstrip("/") in self.sub_apps:
+                scope = dict(scope)
+                scope["path"] = "/"
+                scope["raw_path"] = b"/"
+                await sub(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def build_app(properties=None):
+    """Assemble the app: landing, health, per-property MCP endpoints."""
+    properties = PROPERTIES if properties is None else properties
+    sub_apps = {}
+    lifespans = []
+    for name, build in properties.items():
+        mcp = build()
+        sub = mcp.http_app(path="/", transport="streamable-http",
+                           stateless_http=True, json_response=True)
+        sub_apps["/" + name] = sub
+        lifespans.append(sub.lifespan)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        async with contextlib.AsyncExitStack() as stack:
+            for ls in lifespans:
+                await stack.enter_async_context(ls(app))
+            yield
+
+    async def landing(request):
+        return HTMLResponse(LANDING)
+
+    async def healthz(request):
+        return JSONResponse({"ok": True, "service": "casu-mcp",
+                             "properties": sorted(properties)})
+
+    async def og_image(request):
+        return FileResponse(os.path.join(BASE_DIR, "assets", "og-image.png"),
+                            media_type="image/png")
+
+    app = Starlette(routes=[
+        Route("/", landing),
+        Route("/healthz", healthz),
+        Route("/og-image.png", og_image),
+    ], lifespan=lifespan)
+    return BearerAuthMiddleware(PropertyDispatcher(app, sub_apps))
+
+
+app = build_app()

@@ -1,0 +1,23 @@
+[Unit]
+Description=casu-mcp — shared MCP server, per-property endpoints
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/casu-mcp
+Environment=PYTHONUNBUFFERED=1
+# secrets in /home/ubuntu/casu-mcp/.env (chmod 600, never in repo):
+# MCP_BEARER_TOKEN (the one bearer muse holds in its vault) plus each
+# property's existing token (TASKS_BRIDGE_TOKEN, ...), copied from the
+# property's own .env by deploy.sh, never printed.
+EnvironmentFile=-/home/ubuntu/casu-mcp/.env
+# binds 127.0.0.1:8006; caddy terminates tls for mcp.casuconsulto.click
+# on :443 and proxies to it (no prefix strip — /<property> paths match).
+ExecStart=/home/ubuntu/casu-mcp/venv/bin/uvicorn casu_mcp.app:app --host 127.0.0.1 --port 8006
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

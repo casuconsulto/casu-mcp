@@ -1,0 +1,78 @@
+# casu-mcp
+
+One shared MCP server for oz's properties — `https://mcp.casuconsulto.click/<property>`,
+one streamable-HTTP endpoint per property, bearer-authenticated. Built Dec 11, 2026
+from the MCP audit (`~/workspace/mcp-audit-2026-12-11.md` in dash-refresh): muse's MCP
+client speaks streamable HTTP on 443 only, credential in the secure vault, tools
+allowlisted by name — so one chassis, one bearer, per-property modules, instead of a
+server + registration + credential per property.
+
+Seriously silly, load-bearing: this is the verb registry. The hub registry is for
+content; this is for capabilities. Properties register tools here the way they register
+records there.
+
+## architecture
+
+- **chassis** (`casu_mcp/app.py`): Starlette app. Landing page at `/` (og treatment,
+  it's a subdomain), `/healthz`, and a dispatcher routing exact `/<property>` paths
+  (no redirect — the muse client follows none) to each property's FastMCP app
+  (streamable HTTP, stateless, JSON responses).
+- **auth** (`casu_mcp/auth.py`): one bearer, `MCP_BEARER_TOKEN` in the service env
+  (mode 600 on the box). Muse holds the same value in its secure vault as the
+  `custom.casu-mcp` connection; agents never see it or any token file. Unauthenticated
+  MCP requests get 401 JSON. Fails closed when the token is unset. Landing + healthz
+  are public and carry no private data.
+- **modules** (`casu_mcp/modules/<property>.py`): each wraps the property's existing
+  API — never reimplements its logic, the property stays source of truth. Existing
+  property tokens live server-side in the service env only, copied from the property's
+  own `.env` by `deploy.sh`, never printed.
+- **client helper** (`casu_mcp/clients.py`): base URL + token from env, JSON in/out,
+  upstream errors returned as `{ok:false, status, error}` in the property's own words.
+
+## endpoints
+
+| endpoint | property | tools |
+|---|---|---|
+| `POST /tasks` | durable task store (api.casuconsulto.click/tasks, loopback :8005) | `tasks_list` `tasks_get` `tasks_create` `tasks_patch` `tasks_check` `tasks_dispatch` `tasks_history` — deliberately no export, no delete (tasks are never deleted) |
+
+Queued from the audit, in order: cads, player (la.playa), up-service (url-fetch),
+kinesys, gigglebitch, retention-pond. Skipped on purpose: suno + github (official
+MCP), bidipoqo (working connector), hardchats (impersonation-shaped), themes, digest,
+dashboard (a push tool would cement the snapshot pattern).
+
+## adding a property
+
+1. Write `casu_mcp/modules/<property>.py` with `build(client=None) -> FastMCP`.
+   Tool names are `<property>_<verb>`. Tool descriptions carry the property's model
+   rules so any chat uses them cold — assume zero local context.
+2. Register it in `PROPERTIES` in `casu_mcp/app.py` (one line).
+3. If it needs a credential: env var name in the module, value copied server-side by
+   `deploy.sh` from the property's own `.env` (never printed, never in git).
+4. Tests in `tests/test_<property>_module.py` against a fake client: tool surface,
+   call shapes, no destructive tool sneaking in.
+5. Update this README's endpoint table + the connector doc
+   (`~/workspace/custom-connectors/custom.casu-mcp/CONNECTOR.md`): new endpoint needs
+   its own client file + allowlist review there — a tool added here stays blocked on
+   the muse side until allowlisted by exact name. That's a feature.
+6. `./deploy.sh`, then verify live: unauthenticated 401, `list-tools`, one real call.
+
+## deploy
+
+`./deploy.sh` from the VM: rsync → venv + deps → `.env` assembled on the box
+(bearer generated once and preserved across deploys; property tokens copied from
+their `.env` files on the box) → systemd `casu-mcp.service` (uvicorn
+127.0.0.1:8006) → Caddy block `mcp.casuconsulto.click → 127.0.0.1:8006` →
+smoke test. DNS: `mcp` CNAME → `ec2-54-204-96-124.compute-1.amazonaws.com`, TTL 600
+at Porkbun (same target as `api`). Neighboring services untouched: gigglebitch
+:8000, kinesys :8001, bidipoqo :8004, tasks :8005.
+
+Reproducing the chassis elsewhere: any host with Python 3.12, a TLS-terminating
+reverse proxy on 443, and systemd (or equivalent). Set `MCP_BEARER_TOKEN` + property
+tokens in the env, run uvicorn on loopback, proxy the hostname to it. The EC2 box
+has a ~6-month horizon; this service is deliberately trivial to move.
+
+## tests
+
+`.venv/bin/python -m pytest tests -q` — chassis auth/isolation/landing, per-module
+tool surface + call shapes against fake upstreams. Live verification (401, real
+tool call, scratch round-trip) happens at deploy time and is reported per property.
