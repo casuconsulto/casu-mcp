@@ -23,8 +23,10 @@ records there.
   metadata, `POST /register` (RFC 7591 dynamic client registration, public
   clients with PKCE S256 or confidential clients), `GET/POST /authorize`
   (consent page gated by oz's passcode, verified against its sha256 hash
-  `MCP_PASSCODE_HASH` copied server-side from the tasks env — same passcode
-  as dashboard/tasks, plaintext never stored), `POST /token`
+  `MCP_PASSCODE_HASH` seeded from the dashboard's
+  `DASHBOARD_UI_PASSCODE_HASH` and preserved across deploys — the
+  dashboard passcode, which differs from the tasks/bidipoqo one;
+  plaintext never stored), `POST /token`
   (authorization_code + rotating refresh_token; opaque access tokens, 1h).
   Muse registers itself and oz only consents in a browser — no secret is
   read off the box and pasted into a vault. Clients/codes/tokens live in

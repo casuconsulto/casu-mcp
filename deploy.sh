@@ -61,14 +61,10 @@ bearer = existing.get("MCP_BEARER_TOKEN") or secrets.token_urlsafe(32)
 lines.append("MCP_BEARER_TOKEN=" + bearer)
 
 # property token copies: (env name here, source .env, source key)
-# MCP_PASSCODE_HASH is the sha256 of oz's passcode (same passcode as
-# dashboard/tasks), copied from the tasks env so the OAuth consent
-# page can verify it. Hash only; plaintext never stored or printed.
 copies = [
     ("TASKS_BRIDGE_TOKEN", "/home/ubuntu/tasks/.env", "TASKS_BRIDGE_TOKEN"),
     ("TASKS_READ_TOKEN", "/home/ubuntu/tasks/.env", "TASKS_READ_TOKEN"),
     ("CADS_WRITE_TOKEN", "/home/ubuntu/cads/.env", "CADS_WRITE_TOKEN"),
-    ("MCP_PASSCODE_HASH", "/home/ubuntu/tasks/.env", "TASKS_UI_PASSCODE_HASH"),
 ]
 for name, src, key in copies:
     value = parse_env(src).get(key, "")
@@ -80,8 +76,13 @@ for name, src, key in copies:
 # .env on this box): preserved across deploys, never regenerated here.
 # UPLOAD_TOKEN_SECRET + POND_MACHINE_TOKEN (Dec 11), PLAYER_COMMAND_KEY
 # (Dec 11, installed by the player chat; send-only command credential).
+# MCP_PASSCODE_HASH: sha256 of oz's DASHBOARD passcode, seeded Dec 11
+# from the dashboard's DASHBOARD_UI_PASSCODE_HASH (vercel config env).
+# NOT copied from the tasks env: tasks/bidipoqo carry a different
+# passcode hash than the dashboard, and the consent page promises
+# "same passcode as the dashboard" — copying tasks broke consent.
 preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
-            "PLAYER_COMMAND_KEY"]
+            "PLAYER_COMMAND_KEY", "MCP_PASSCODE_HASH"]
 for name in preserve:
     if existing.get(name):
         lines.append("%s=%s" % (name, existing[name]))

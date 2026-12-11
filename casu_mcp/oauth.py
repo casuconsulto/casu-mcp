@@ -14,9 +14,11 @@ Shape:
   clients (``token_endpoint_auth_method: none``) rely on PKCE.
 - ``GET/POST /authorize``: consent page gated by oz's existing
   passcode, verified against its sha256 hash (``MCP_PASSCODE_HASH``,
-  copied server-side from the tasks service env by deploy.sh — the
-  same passcode as dashboard/tasks; plaintext is never stored or
-  printed). PKCE S256 is required. Codes are single-use, <=5 min.
+  seeded from the dashboard's ``DASHBOARD_UI_PASSCODE_HASH`` and
+  preserved across deploys by deploy.sh — the dashboard passcode,
+  which is NOT the tasks/bidipoqo passcode; plaintext is never
+  stored or printed). PKCE S256 is required. Codes are
+  single-use, <=5 min.
 - ``POST /token``: authorization_code (PKCE verifier checked) and
   refresh_token (rotating) grants. Access tokens are opaque.
 
