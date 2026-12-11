@@ -36,6 +36,8 @@ records there.
 | `POST /cads` | recovery check-ins (cads-api, loopback :8006) | `cads_record` `cads_today` `cads_recent` `cads_latest` `cads_measures` — oz's own check-ins only, privacy boundary in tool descriptions |
 | `POST /player` | la.playa (tunes.casuconsulto.click) | `player_search` `player_now` `player_stats` `player_playlists` `player_playlist_get/create/add/remove` — no delete, no playback command (needs machine credential decision), no play-by-id/queue upstream |
 | `POST /up` | up-service (up.casuconsulto.click, cloudzy) | `up_upload_url` `up_health` `up_sidecar` — server fetches the url, mints the short-lived upload token server-side |
+| `POST /kinesys` | kinesys lyric videos (loopback :8002) | `kinesys_jobs/job/timings/alignment/plan/submit_url/render/validate_dsl/prims/strategies` |
+| `POST /gigglebitch` | gigglebitch api (loopback :8000) | `gigglebitch_validate/effects/cheat_sheet/presets/preset/primitives` — reads + validate only, no writes |
 | `POST /tasks` | durable task store (api.casuconsulto.click/tasks, loopback :8005) | `tasks_list` `tasks_get` `tasks_create` `tasks_patch` `tasks_check` `tasks_dispatch` `tasks_history` — deliberately no export, no delete (tasks are never deleted) |
 
 Queued from the audit, in order: kinesys, gigglebitch, retention-pond. Skipped on purpose: suno + github (official

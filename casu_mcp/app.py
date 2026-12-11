@@ -18,7 +18,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
 from .auth import BearerAuthMiddleware
-from .modules import cads, player, tasks, up
+from .modules import cads, gigglebitch, kinesys, player, tasks, up
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -29,6 +29,8 @@ PROPERTIES = {
     "cads": cads.build,
     "player": player.build,
     "up": up.build,
+    "kinesys": kinesys.build,
+    "gigglebitch": gigglebitch.build,
 }
 
 LANDING = """<!doctype html>
@@ -67,6 +69,8 @@ server, one endpoint per property, bearer auth, no token files.</p>
 <div class="card">
 <p><code>POST /tasks</code> — oz's durable task store: list, get, create,
 patch, check, dispatch, history. never delete.</p>
+<p><code>POST /kinesys</code> — lyric-video jobs: submit, status, timings, render, prims.</p>
+<p><code>POST /gigglebitch</code> — glitch dsl validate, effects, presets, primitives.</p>
 <p><code>POST /up</code> — upload by url, clean modality urls back.</p>
 <p><code>POST /player</code> — la.playa library search, now playing, stats, playlists.</p>
 <p><code>POST /cads</code> — recovery check-ins: record, today, recent, latest.</p>
