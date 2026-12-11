@@ -13,9 +13,9 @@ Environment=PYTHONUNBUFFERED=1
 # property's existing token (TASKS_BRIDGE_TOKEN, ...), copied from the
 # property's own .env by deploy.sh, never printed.
 EnvironmentFile=-/home/ubuntu/casu-mcp/.env
-# binds 127.0.0.1:8006; caddy terminates tls for mcp.casuconsulto.click
+# binds 127.0.0.1:8007; caddy terminates tls for mcp.casuconsulto.click
 # on :443 and proxies to it (no prefix strip — /<property> paths match).
-ExecStart=/home/ubuntu/casu-mcp/venv/bin/uvicorn casu_mcp.app:app --host 127.0.0.1 --port 8006
+ExecStart=/home/ubuntu/casu-mcp/venv/bin/uvicorn casu_mcp.app:app --host 127.0.0.1 --port 8007
 Restart=on-failure
 RestartSec=5
 

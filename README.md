@@ -61,7 +61,7 @@ dashboard (a push tool would cement the snapshot pattern).
 `./deploy.sh` from the VM: rsync → venv + deps → `.env` assembled on the box
 (bearer generated once and preserved across deploys; property tokens copied from
 their `.env` files on the box) → systemd `casu-mcp.service` (uvicorn
-127.0.0.1:8006) → Caddy block `mcp.casuconsulto.click → 127.0.0.1:8006` →
+127.0.0.1:8007) → Caddy block `mcp.casuconsulto.click → 127.0.0.1:8007` →
 smoke test. DNS: `mcp` CNAME → `ec2-54-204-96-124.compute-1.amazonaws.com`, TTL 600
 at Porkbun (same target as `api`). Neighboring services untouched: gigglebitch
 :8000, kinesys :8001, bidipoqo :8004, tasks :8005.

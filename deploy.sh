@@ -8,7 +8,7 @@
 # printed) -> systemd install/enable/restart -> caddy block for
 # mcp.casuconsulto.click -> smoke test healthz + unauthenticated 401.
 # Does NOT touch gigglebitch (:8000), kinesys (:8001), bidipoqo
-# (:8004), tasks (:8005), other caddy blocks, or DNS. Port :8006.
+# (:8004), tasks (:8005), other caddy blocks, or DNS. Port :8007.
 set -euo pipefail
 
 BOX=ubuntu@54.204.96.124
@@ -103,9 +103,9 @@ text = open(path).read()
 if "mcp.casuconsulto.click {" not in text:
     text = text.rstrip() + (
         "\n\n# casu-mcp (Dec 11, 2026) — shared MCP server, per-property\n"
-        "# endpoints, backend on :8006. no prefix strip.\n"
+        "# endpoints, backend on :8007. no prefix strip.\n"
         "mcp.casuconsulto.click {\n"
-        "\treverse_proxy 127.0.0.1:8006\n"
+        "\treverse_proxy 127.0.0.1:8007\n"
         "}\n")
     open(path, "w").write(text)
     print("caddyfile updated")
@@ -118,5 +118,5 @@ echo "caddy validated + reloaded"
 REMOTE_EOF
 
 echo "== smoke test (loopback on box; public needs DNS) =="
-ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8006/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8006/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"'
+ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"'
 echo "deploy done"

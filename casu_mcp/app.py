@@ -6,7 +6,7 @@ property is a module in casu_mcp/modules/ wrapping that property's
 existing API; the chassis owns transport, auth, landing, and health.
 
 Runs on the EC2 box behind Caddy (TLS on 443), uvicorn on
-127.0.0.1:8006, systemd casu-mcp.service. Neighboring services
+127.0.0.1:8007, systemd casu-mcp.service. Neighboring services
 (gigglebitch :8000, kinesys :8001, bidipoqo :8004, tasks :8005) are
 untouched; modules call them over loopback.
 """
