@@ -34,8 +34,8 @@ records there.
 | endpoint | property | tools |
 |---|---|---|
 | `POST /cads` | recovery check-ins (cads-api, loopback :8006) | `cads_record` `cads_today` `cads_recent` `cads_latest` `cads_measures` — oz's own check-ins only, privacy boundary in tool descriptions |
-| `POST /player` | la.playa (tunes.casuconsulto.click) | `player_search` `player_now` `player_stats` `player_playlists` `player_playlist_get/create/add/remove` — no delete, no playback command (needs machine credential decision), no play-by-id/queue upstream |
-| `POST /up` | up-service (up.casuconsulto.click, cloudzy) | `up_upload_url` `up_health` `up_sidecar` — server fetches the url, mints the short-lived upload token server-side |
+| `POST /player` | la.playa (tunes.casuconsulto.click) | `player_search` `player_now` `player_stats` `player_playlists` `player_playlist_get/create/add/remove` `player_play_track` `player_queue` `player_control` — no playlist delete; playback drives oz's logged-in session via the command channel (`PLAYER_COMMAND_KEY`, send-only, ~5s poll, 60s expiry) |
+| `POST /up` | up-service (up.casuconsulto.click, cloudzy) | `up_upload_url` `up_upload_text` `up_health` `up_sidecar` — server fetches the url, mints the short-lived upload token server-side |
 | `POST /kinesys` | kinesys lyric videos (loopback :8002) | `kinesys_jobs/job/timings/alignment/plan/submit_url/render/validate_dsl/prims/strategies` |
 | `POST /gigglebitch` | gigglebitch api (loopback :8000) | `gigglebitch_validate/effects/cheat_sheet/presets/preset/primitives` — reads + validate only, no writes |
 | `POST /pond` | retention-pond (loopback :8471) | `pond_status/library/queue/history/search/add/cancel/retry` — no delete; machine bearer `POND_MACHINE_TOKEN` |
@@ -65,8 +65,9 @@ dashboard (a push tool would cement the snapshot pattern).
 
 `./deploy.sh` from the VM: rsync → venv + deps → `.env` assembled on the box
 (bearer generated once and preserved across deploys; property tokens copied from
-their `.env` files on the box; `UPLOAD_TOKEN_SECRET` and `POND_MACHINE_TOKEN`
-were installed into the env directly and are preserved across deploys) → systemd `casu-mcp.service` (uvicorn
+their `.env` files on the box; `UPLOAD_TOKEN_SECRET`, `POND_MACHINE_TOKEN`,
+and `PLAYER_COMMAND_KEY` were installed into the env directly and are on
+deploy.sh's explicit preserve list) → systemd `casu-mcp.service` (uvicorn
 127.0.0.1:8007) → Caddy block `mcp.casuconsulto.click → 127.0.0.1:8007` →
 smoke test. DNS: `mcp` CNAME → `ec2-54-204-96-124.compute-1.amazonaws.com`, TTL 600
 at Porkbun (same target as `api`). Neighboring services untouched: gigglebitch

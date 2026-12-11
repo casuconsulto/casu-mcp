@@ -72,8 +72,20 @@ for name, src, key in copies:
         raise SystemExit("missing %s in %s" % (key, src))
     lines.append("%s=%s" % (name, value))
 
+# secrets installed into the env directly (not copied from a property
+# .env on this box): preserved across deploys, never regenerated here.
+# UPLOAD_TOKEN_SECRET + POND_MACHINE_TOKEN (Dec 11), PLAYER_COMMAND_KEY
+# (Dec 11, installed by the player chat; send-only command credential).
+preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
+            "PLAYER_COMMAND_KEY"]
+for name in preserve:
+    if existing.get(name):
+        lines.append("%s=%s" % (name, existing[name]))
+    else:
+        print("warning: %s missing from .env, not preserved" % name)
+
 # pass through any other pre-existing keys (future modules)
-known = {"MCP_BEARER_TOKEN"} | {c[0] for c in copies}
+known = {"MCP_BEARER_TOKEN"} | {c[0] for c in copies} | set(preserve)
 for k, v in existing.items():
     if k not in known:
         lines.append("%s=%s" % (k, v))
