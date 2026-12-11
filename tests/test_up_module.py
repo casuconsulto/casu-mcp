@@ -23,7 +23,11 @@ def test_public_url_guard():
     assert not up._public_url("http://localhost/x")
 
 
-def test_upload_flow():
+def test_upload_flow(monkeypatch):
+    # vm egress dns resolves public names to proxy addresses; the
+    # guard itself is covered above, stub it for the flow test
+    monkeypatch.setattr(up, "_public_url",
+                        lambda url: not url.startswith("http://127."))
     seen = {}
 
     async def fake_fetch(url):
