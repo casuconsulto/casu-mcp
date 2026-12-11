@@ -41,7 +41,7 @@ records there.
 | `POST /pond` | retention-pond (loopback :8471) | `pond_status/library/queue/history/search/add/cancel/retry` — no delete; machine bearer `POND_MACHINE_TOKEN` |
 | `POST /tasks` | durable task store (api.casuconsulto.click/tasks, loopback :8005) | `tasks_list` `tasks_get` `tasks_create` `tasks_patch` `tasks_check` `tasks_dispatch` `tasks_history` — deliberately no export, no delete (tasks are never deleted) |
 
-Queued from the audit, in order: kinesys, gigglebitch, retention-pond. Skipped on purpose: suno + github (official
+The audit queue (tasks, cads, player, up, kinesys, gigglebitch, pond) is all live as of Dec 11, 2026. Skipped on purpose: suno + github (official
 MCP), bidipoqo (working connector), hardchats (impersonation-shaped), themes, digest,
 dashboard (a push tool would cement the snapshot pattern).
 
@@ -65,7 +65,8 @@ dashboard (a push tool would cement the snapshot pattern).
 
 `./deploy.sh` from the VM: rsync → venv + deps → `.env` assembled on the box
 (bearer generated once and preserved across deploys; property tokens copied from
-their `.env` files on the box) → systemd `casu-mcp.service` (uvicorn
+their `.env` files on the box; `UPLOAD_TOKEN_SECRET` and `POND_MACHINE_TOKEN`
+were installed into the env directly and are preserved across deploys) → systemd `casu-mcp.service` (uvicorn
 127.0.0.1:8007) → Caddy block `mcp.casuconsulto.click → 127.0.0.1:8007` →
 smoke test. DNS: `mcp` CNAME → `ec2-54-204-96-124.compute-1.amazonaws.com`, TTL 600
 at Porkbun (same target as `api`). Neighboring services untouched: gigglebitch
