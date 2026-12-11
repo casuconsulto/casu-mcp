@@ -72,8 +72,9 @@ class PropertyClient:
     async def get(self, path, params=None):
         return await self.request("GET", path, params=params)
 
-    async def post(self, path, json_body=None):
-        return await self.request("POST", path, json_body=json_body or {})
+    async def post(self, path, json_body=None, headers=None):
+        return await self.request("POST", path, json_body=json_body or {},
+                                  headers=headers)
 
     async def patch(self, path, json_body):
         return await self.request("PATCH", path, json_body=json_body)
