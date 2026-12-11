@@ -41,7 +41,8 @@ MODEL = (
 def build(client=None):
     """Return the tasks FastMCP instance (mounted at /tasks)."""
     client = client or PropertyClient(
-        "TASKS_API_BASE", "http://127.0.0.1:8005/tasks", "TASKS_BRIDGE_TOKEN")
+        "TASKS_API_BASE", "http://127.0.0.1:8005/tasks", "TASKS_BRIDGE_TOKEN",
+        read_token_env="TASKS_READ_TOKEN")
     mcp = FastMCP("casu-tasks")
 
     @mcp.tool(description=(

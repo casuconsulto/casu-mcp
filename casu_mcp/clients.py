@@ -19,15 +19,23 @@ class PropertyClient:
     ``default_base`` is the loopback/public default when env is unset.
     """
 
-    def __init__(self, base_env, default_base, token_env=None, timeout=30.0):
+    def __init__(self, base_env, default_base, token_env=None, timeout=30.0,
+                 read_token_env=None):
         self.base = os.environ.get(base_env, default_base).rstrip("/")
         self.token = os.environ.get(token_env, "") if token_env else ""
+        # Some properties split read/write tokens (tasks does: read
+        # token reads, bridge token writes). GETs use the read token
+        # when one is configured, writes always use the main token.
+        self.read_token = (os.environ.get(read_token_env, "")
+                           if read_token_env else "")
         self.timeout = timeout
 
-    def _headers(self, extra=None):
+    def _headers(self, method="GET", extra=None):
         headers = {"accept": "application/json"}
-        if self.token:
-            headers["authorization"] = "Bearer " + self.token
+        token = self.read_token if (method == "GET" and self.read_token) \
+            else self.token
+        if token:
+            headers["authorization"] = "Bearer " + token
         if extra:
             headers.update(extra)
         return headers
@@ -45,7 +53,7 @@ class PropertyClient:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 resp = await client.request(
                     method, url, params=params, json=json_body,
-                    headers=self._headers(headers))
+                    headers=self._headers(method, headers))
         except httpx.HTTPError as exc:
             return {"ok": False, "status": 0,
                     "error": "upstream unreachable: %s" % exc.__class__.__name__}
