@@ -53,11 +53,16 @@ records there.
 | `POST /kinesys` | kinesys lyric videos (loopback :8002) | `kinesys_jobs/job/timings/alignment/plan/submit_url/render/validate_dsl/prims/strategies` |
 | `POST /gigglebitch` | gigglebitch api (loopback :8000) | `gigglebitch_validate/effects/cheat_sheet/presets/preset/primitives` — reads + validate only, no writes |
 | `POST /pond` | retention-pond (loopback :8471) | `pond_status/library/queue/history/search/add/cancel/retry` — no delete; machine bearer `POND_MACHINE_TOKEN` |
+| `POST /bouncer` | irc bouncer / hardchats (hub api/bouncer, KV log + outbox) | `bouncer_channels` `bouncer_history` `bouncer_search` `bouncer_send` — predominantly read-only by oz's design; send posts as oz and its description gates it to his explicit ask, exact wording, one message. Dedicated `BOUNCER_MCP_TOKEN` (hub vercel env twin), revocable without touching daemon/ui |
 | `POST /tasks` | durable task store (api.casuconsulto.click/tasks, loopback :8005) | `tasks_list` `tasks_get` `tasks_create` `tasks_patch` `tasks_check` `tasks_dispatch` `tasks_history` — deliberately no export, no delete (tasks are never deleted) |
 
-The audit queue (tasks, cads, player, up, kinesys, gigglebitch, pond) is all live as of Dec 11, 2026. Skipped on purpose: suno + github (official
-MCP), bidipoqo (working connector), hardchats (impersonation-shaped), themes, digest,
-dashboard (a push tool would cement the snapshot pattern).
+The audit queue (tasks, cads, player, up, kinesys, gigglebitch, pond) is all live as of Dec 11, 2026. Bouncer joined the same evening on oz's
+explicit call (read predominantly, send rarely and only on his ask) —
+the audit had skipped hardchats as impersonation-shaped; oz overrode
+that with guardrails in the send tool's description. Skipped on
+purpose: suno + github (official MCP), bidipoqo (working connector),
+themes, digest, dashboard (a push tool would cement the snapshot
+pattern).
 
 ## adding a property
 

@@ -76,13 +76,16 @@ for name, src, key in copies:
 # .env on this box): preserved across deploys, never regenerated here.
 # UPLOAD_TOKEN_SECRET + POND_MACHINE_TOKEN (Dec 11), PLAYER_COMMAND_KEY
 # (Dec 11, installed by the player chat; send-only command credential).
+# BOUNCER_MCP_TOKEN (Dec 11): dedicated bearer the hub bouncer
+# api accepts for casu-mcp; twin lives in hub vercel env.
 # MCP_PASSCODE_HASH: sha256 of oz's DASHBOARD passcode, seeded Dec 11
 # from the dashboard's DASHBOARD_UI_PASSCODE_HASH (vercel config env).
 # NOT copied from the tasks env: tasks/bidipoqo carry a different
 # passcode hash than the dashboard, and the consent page promises
 # "same passcode as the dashboard" — copying tasks broke consent.
 preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
-            "PLAYER_COMMAND_KEY", "MCP_PASSCODE_HASH"]
+            "PLAYER_COMMAND_KEY", "MCP_PASSCODE_HASH",
+            "BOUNCER_MCP_TOKEN"]
 for name in preserve:
     if existing.get(name):
         lines.append("%s=%s" % (name, existing[name]))

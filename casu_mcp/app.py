@@ -19,7 +19,8 @@ from starlette.routing import Route
 
 from . import oauth
 from .auth import BearerAuthMiddleware
-from .modules import cads, gigglebitch, kinesys, player, pond, tasks, up
+from .modules import (bouncer, cads, gigglebitch, kinesys, player,
+                      pond, tasks, up)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -33,6 +34,7 @@ PROPERTIES = {
     "kinesys": kinesys.build,
     "gigglebitch": gigglebitch.build,
     "pond": pond.build,
+    "bouncer": bouncer.build,
 }
 
 LANDING = """<!doctype html>
