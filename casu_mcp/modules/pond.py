@@ -9,11 +9,41 @@ unchanged). Library deletion is deliberately not exposed.
 Freshness seam: a pond-added track reaches la.playa search only
 after the next player rebuild folds library.json in.
 """
-from typing import Optional
+import re
+from typing import List, Optional
+from urllib.parse import parse_qs, urlsplit
 
 from fastmcp import FastMCP
 
 from ..clients import PropertyClient
+
+_YT_ID = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+
+
+def youtube_video_id(url: str) -> Optional[str]:
+    """Video id for a single-video youtube url, else None.
+
+    Watch / youtu.be / shorts / live urls are one deliberate track;
+    playlist urls (and everything else) return None so the caller
+    keeps the playlist-expansion path. A watch url carrying a list
+    param is still the one video the caller pasted.
+    """
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if host in ("youtu.be", "www.youtu.be"):
+        vid = parts.path.strip("/").split("/")[0]
+        return vid if _YT_ID.match(vid) else None
+    if host == "youtube.com" or host.endswith(".youtube.com"):
+        if parts.path == "/watch":
+            vid = (parse_qs(parts.query).get("v") or [""])[0]
+            return vid if _YT_ID.match(vid) else None
+        m = re.match(r"^/(?:shorts|live)/([^/]+)", parts.path)
+        if m and _YT_ID.match(m.group(1)):
+            return m.group(1)
+    return None
 
 
 def build(client=None):
@@ -76,11 +106,39 @@ def build(client=None):
     @mcp.tool(description=(
         "Add a track or playlist by URL: youtube/soundcloud song or "
         "playlist/set, suno playlist/album/song url or bare clip "
-        "uuid. Dedups against library + queue. Returns queued/"
-        "skipped counts. The track reaches la.playa search only "
-        "after the next player rebuild. Write — only on oz's ask."))
+        "uuid. A single youtube video url enqueues directly by id "
+        "(no server-side playlist lookup); playlists/sets expand "
+        "server-side. Dedups against library + queue, filters "
+        "deliberately-deleted tracks. Returns queued/skipped counts. "
+        "The track reaches la.playa search only after the next "
+        "player rebuild. Write — only on oz's ask."))
     async def pond_add(url: str) -> dict:
+        vid = youtube_video_id(url)
+        if vid:
+            # Fast path: {source, id, url} enqueues one job with no
+            # yt-dlp lookup at enqueue (title filled by the worker).
+            # No explicit flag: tombstone filtering stays on.
+            return await client.post("/api/enqueue", {
+                "source": "youtube", "id": vid, "url": url})
         return await client.post("/api/enqueue", {"playlist_url": url})
+
+    @mcp.tool(description=(
+        "Batch-add known tracks by id/title/url in one submission — "
+        "no per-track server-side lookup, unlike pond_add on a "
+        "playlist url. entries: [{id, title, url}, ...] with source "
+        "(youtube/soundcloud/suno). Dedups and ledger-filters "
+        "(deliberately-deleted tracks skipped) exactly like playlist "
+        "expansion; at most 200 queue per submission, the rest "
+        "reported as truncated — resubmitting the same list filters "
+        "what's present/queued/deleted and queues the next 200. "
+        "Returns queued/skipped/truncated counts. Write — only on "
+        "oz's ask."))
+    async def pond_add_batch(source: str, entries: List[dict]) -> dict:
+        clean = [{"id": e.get("id"), "title": e.get("title", ""),
+                  "url": e.get("url", "")}
+                 for e in entries if isinstance(e, dict) and e.get("id")]
+        return await client.post("/api/enqueue", {
+            "source": source, "entries": clean})
 
     @mcp.tool(description=(
         "Cancel a queued/downloading job by job_id. Write — only "
