@@ -11,6 +11,10 @@ Oz's shape for this surface: predominantly read-only. bouncer_send
 exists for the rare explicit ask and posts as oz, in his nick,
 indistinguishable from him typing — the tool description carries the
 guardrails cold.
+
+Tag rule (oz, Dec 11, 2026 ~18:46 CST: "anything you ever send
+should include the tacitus tag"): every sent message ends with
+" -- tacitus", enforced here in code, not left to the caller.
 """
 import re
 from typing import Optional
@@ -20,6 +24,7 @@ from fastmcp import FastMCP
 from ..clients import PropertyClient
 
 MAX_SEND_CHARS = 500  # matches hub MAX_TEXT / IRC line sanity
+TACITUS_TAG = " -- tacitus"  # oz's rule: every send carries it
 MAX_SEARCH_CHANNELS = 20
 _TARGET_RE = re.compile(r"^[#&][A-Za-z0-9_\-\[\]\\`^{}|]{1,50}$|"
                         r"^[A-Za-z0-9_\-\[\]\\`^{}|]{1,32}$")
@@ -33,7 +38,25 @@ SEND_GUARDRAILS = (
     "reply to anyone on his behalf unprompted, never send bulk or "
     "follow-up messages. One message per call, single line, max "
     "500 chars. DM targets only when oz named that person. If oz "
-    "asked you to draft but not send, do not call this.")
+    "asked you to draft but not send, do not call this. Every "
+    "message sent ends with the tag ' -- tacitus' (oz's rule, "
+    "Dec 11, 2026) — the server appends it if missing and "
+    "truncates the body, never the tag, to fit the cap.")
+
+
+def apply_tacitus_tag(text):
+    """Return text ending with TACITUS_TAG, within MAX_SEND_CHARS.
+
+    Idempotent: an existing trailing tag is kept, never doubled.
+    Overlong bodies are truncated (then rstripped) so the tag
+    always survives intact.
+    """
+    body = text.strip()
+    if body.endswith(TACITUS_TAG.strip()):
+        body = body[: -len(TACITUS_TAG.strip())].rstrip()
+    budget = MAX_SEND_CHARS - len(TACITUS_TAG)
+    body = body[:budget].rstrip()
+    return body + TACITUS_TAG if body else TACITUS_TAG.strip()
 
 
 def build(client=None):
@@ -124,9 +147,9 @@ def build(client=None):
         if "\n" in text or "\r" in text:
             return {"ok": False, "status": 400,
                     "error": "one single-line message per call"}
-        if len(text) > MAX_SEND_CHARS:
-            return {"ok": False, "status": 400,
-                    "error": "message over %d chars" % MAX_SEND_CHARS}
+        # Tag rule enforced server-side; overlong bodies truncate,
+        # the tag never does.
+        text = apply_tacitus_tag(text)
         return await client.post("/api/bouncer/send", {
             "channel": target, "text": text, "kind": "message"})
 
