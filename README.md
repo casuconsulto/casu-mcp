@@ -1,15 +1,15 @@
 # casu-mcp
 
-One shared MCP server for oz's properties — `https://mcp.casuconsulto.click/<property>`,
+one shared MCP server for oz's properties — `https://mcp.casuconsulto.click/<property>`,
 one streamable-HTTP endpoint per property, bearer-authenticated. Built Dec 11, 2026
 from the MCP audit (`~/workspace/mcp-audit-2026-12-11.md` in dash-refresh): muse's MCP
 client speaks streamable HTTP on 443 only, credential in the secure vault, tools
 allowlisted by name — so one chassis, one bearer, per-property modules, instead of a
 server + registration + credential per property.
 
-Seriously silly, load-bearing: this is the verb registry. The hub registry is for
-content; this is for capabilities. Properties register tools here the way they register
-records there.
+seriously silly, load-bearing: this is the verb registry. the hub registry is for
+content; this is for capabilities. properties register tools here the way they register
+records there. one door, many rooms, and every room has its own lock.
 
 ## architecture
 
@@ -78,11 +78,25 @@ pattern).
    (`~/workspace/custom-connectors/custom.casu-mcp/CONNECTOR.md`): new endpoint needs
    its own client file + allowlist review there — a tool added here stays blocked on
    the muse side until allowlisted by exact name. That's a feature.
-6. `./deploy.sh`, then verify live: unauthenticated 401, `list-tools`, one real call.
+6. deploy through the driver (see deploy below), then verify live:
+   unauthenticated 401, `list-tools`, one real call.
 
 ## deploy
 
-`./deploy.sh` from the VM: rsync → venv + deps → `.env` assembled on the box
+deploys go through the deployment driver — no hand-run rsync, no
+`./deploy.sh` from the VM:
+
+    ~/workspace/deploy-budget/driver/deploy.py <slug> --channel service --what ... --why-prod ... --verified ...
+
+except: this service has no deploy-budget registry entry yet, so there
+is no slug to put there and none is invented here. bootstrap is a
+service-channel registry entry (preview vhost + registry entry) whose
+manifest encodes what `deploy.sh` does today, which is preserved below
+as that spec. a deploy counts as successful only when the
+driver-minted token is observed live at `/.deploy-token` on the
+deployed surface — a green command with no token is a rumor.
+
+the spec `deploy.sh` encodes: rsync → venv + deps → `.env` assembled on the box
 (bearer generated once and preserved across deploys; property tokens copied from
 their `.env` files on the box; `UPLOAD_TOKEN_SECRET`, `POND_MACHINE_TOKEN`,
 and `PLAYER_COMMAND_KEY` were installed into the env directly and are on
