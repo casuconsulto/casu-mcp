@@ -79,8 +79,12 @@ def build(client=None, library=None):
         "What's playing on la.playa right now (oz's session): track, "
         "playing/paused, position, queue position, shuffle/repeat, "
         "and whether the heartbeat is stale (no tab polling)."))
-    async def player_now() -> dict:
-        return await client.get("/api/player/now")
+    async def player_now(target: Optional[str] = None) -> dict:
+        # target: desktop|mobile|web|<session_id> (dec 13 session
+        # targeting); omitted = most recently active session.
+        return await client.get(
+            "/api/player/now",
+            params={"target": target} if target else None)
 
     @mcp.tool(description=(
         "la.playa listening stats: total plays/seconds, distinct "
@@ -198,8 +202,11 @@ def build(client=None, library=None):
             muted: Optional[bool] = None,
             on: Optional[bool] = None,
             mode: Optional[Literal["off", "all", "one"]] = None,
+            target: Optional[str] = None,
     ) -> dict:
         body = {"cmd": action}
+        if target:
+            body["target"] = target
         if action == "seek":
             if seconds is None and position is None:
                 return {"ok": False, "status": 400,
