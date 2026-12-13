@@ -21,7 +21,7 @@ class FakeClient:
 
     async def get(self, path, params=None):
         self.calls.append(("GET", path, params))
-        if path == "/api/player/playlist":
+        if path == "/playlist":
             return {"ok": True, "playlist": {"id": "pl_1",
                                              "tracks": ["t1", "gone"]}}
         return {"ok": True}
@@ -115,7 +115,7 @@ def test_command_tools_shapes_and_auth(monkeypatch):
     ]
     for call in fake.calls:
         assert call[0] == "POST"
-        assert call[1] == "/api/player/command"
+        assert call[1] == "/command"
         assert call[3] == {"authorization": "Bearer test-key"}
 
 

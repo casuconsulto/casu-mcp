@@ -1,15 +1,15 @@
 """Player module — la.playa library/playlists/now-playing.
 
 Endpoint: POST https://mcp.casuconsulto.click/player. Upstream:
-https://tunes.casuconsulto.click (Vercel serverless, another chat's
-active surface — this module wraps what exists, modifies nothing).
+https://api.casuconsulto.click/player (api box, cutover dec 13 2026;
+files cloud-stored, nothing ties api to vercel).
 
 Shape of the upstream (verified Dec 11 2026): no server search,
 library, or queue endpoint. Library is static /data.json (~1.5k
 tracks, cached here 10 min); queue is client-side only. Playlists,
 now-playing, and stats are public reads/writes upstream by oz's call;
 the chassis bearer is the gate here. Playback control goes through
-the command channel (POST /api/player/command, live Dec 11 2026):
+the command channel (POST /command, live Dec 11 2026):
 this module authenticates with PLAYER_COMMAND_KEY from the service
 env (send-only machine credential — it can never receive commands;
 receiving is oz's logged-in session only). Commands queue upstream
@@ -25,7 +25,8 @@ from fastmcp import FastMCP
 
 from ..clients import PropertyClient
 
-BASE = os.environ.get("PLAYER_API_BASE", "https://tunes.casuconsulto.click")
+BASE = os.environ.get("PLAYER_API_BASE",
+                      "https://api.casuconsulto.click/player")
 _cache = {"at": 0.0, "tracks": []}
 CACHE_TTL = 600
 
@@ -35,7 +36,7 @@ async def _library():
     if time.time() - _cache["at"] < CACHE_TTL and _cache["tracks"]:
         return _cache["tracks"]
     async with httpx.AsyncClient(timeout=60) as client:
-        resp = await client.get(BASE + "/data.json")
+        resp = await client.get(BASE + "/library")
         resp.raise_for_status()
         raw = resp.json()
     tracks = [{
@@ -83,7 +84,7 @@ def build(client=None, library=None):
         # target: desktop|mobile|web|<session_id> (dec 13 session
         # targeting); omitted = most recently active session.
         return await client.get(
-            "/api/player/now",
+            "/now",
             params={"target": target} if target else None)
 
     @mcp.tool(description=(
@@ -92,17 +93,17 @@ def build(client=None, library=None):
         "'all'."))
     async def player_stats(year: Optional[str] = None) -> dict:
         return await client.get(
-            "/api/player/stats",
+            "/stats",
             params={"year": year} if year else None)
 
     @mcp.tool(description="List la.playa playlists (id, name, track count).")
     async def player_playlists() -> dict:
-        return await client.get("/api/player/playlists")
+        return await client.get("/playlists")
 
     @mcp.tool(description=(
         "Get one playlist with its tracks resolved to titles/artists."))
     async def player_playlist_get(id: str) -> dict:
-        data = await client.get("/api/player/playlist", params={"id": id})
+        data = await client.get("/playlist", params={"id": id})
         playlist = data.get("playlist") if isinstance(data, dict) else None
         if playlist and playlist.get("tracks"):
             by_id = {t["id"]: t for t in await library()}
@@ -113,14 +114,14 @@ def build(client=None, library=None):
     @mcp.tool(description=(
         "Create a la.playa playlist. Write — only on oz's ask."))
     async def player_playlist_create(name: str) -> dict:
-        return await client.post("/api/player/playlists", {"name": name})
+        return await client.post("/playlists", {"name": name})
 
     @mcp.tool(description=(
         "Add a track (id from player_search) to a playlist. Dedups "
         "upstream. Write — only on oz's ask."))
     async def player_playlist_add(id: str, track_id: str) -> dict:
         return await client.post(
-            "/api/player/playlist",
+            "/playlist",
             {"id": id, "action": "add", "track_id": track_id})
 
     @mcp.tool(description=(
@@ -128,7 +129,7 @@ def build(client=None, library=None):
         "Playlist deletion is deliberately not exposed."))
     async def player_playlist_remove(id: str, track_id: str) -> dict:
         return await client.post(
-            "/api/player/playlist",
+            "/playlist",
             {"id": id, "action": "remove", "track_id": track_id})
 
     # -- playback command channel -------------------------------------
@@ -152,7 +153,7 @@ def build(client=None, library=None):
             return {"ok": False, "status": 0,
                     "error": "PLAYER_COMMAND_KEY not configured"}
         return await client.post(
-            "/api/player/command", body,
+            "/command", body,
             headers={"authorization": "Bearer " + key})
 
     @mcp.tool(description=(
