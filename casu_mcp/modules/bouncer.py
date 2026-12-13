@@ -1,7 +1,7 @@
 """Bouncer module — oz's IRC presence (hardchats backend).
 
 Endpoint: POST https://mcp.casuconsulto.click/bouncer. Upstream: the
-hub bouncer API (casuconsulto.click/api/bouncer/*, KV-backed log +
+hardchats bouncer API (hardchats.casuconsulto.click/api/bouncer/*, KV-backed log +
 outbox the cloudzy daemon drains), authenticated with the dedicated
 BOUNCER_MCP_TOKEN held server-side (Dec 11, 2026; distinct from the
 daemon's BOUNCER_API_TOKEN and the UI passcode session, so revoking
@@ -62,7 +62,7 @@ def apply_tacitus_tag(text):
 def build(client=None):
     """Return the bouncer FastMCP instance (mounted at /bouncer)."""
     client = client or PropertyClient(
-        "BOUNCER_API_BASE", "https://casuconsulto.click",
+        "BOUNCER_API_BASE", "https://hardchats.casuconsulto.click",
         "BOUNCER_MCP_TOKEN")
     mcp = FastMCP("casu-bouncer")
 
