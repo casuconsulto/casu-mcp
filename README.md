@@ -113,6 +113,13 @@ has a ~6-month horizon; this service is deliberately trivial to move.
 
 ## tests
 
-`.venv/bin/python -m pytest tests -q` — chassis auth/isolation/landing, per-module
-tool surface + call shapes against fake upstreams. Live verification (401, real
+from a clean checkout:
+
+    python3 -m venv .venv
+    .venv/bin/pip install -r requirements-dev.txt
+    .venv/bin/python -m pytest tests -q
+
+chassis auth/isolation/landing, per-module tool surface + call shapes against
+fake upstreams. pytest is a test-only dependency (`requirements-dev.txt`);
+production installs `requirements.txt` only. Live verification (401, real
 tool call, scratch round-trip) happens at deploy time and is reported per property.

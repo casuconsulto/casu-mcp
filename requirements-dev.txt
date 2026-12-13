@@ -1,0 +1,6 @@
+# test-only dependencies. production installs requirements.txt only
+# (deploy.sh); a clean checkout reproduces the suite with:
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+#   .venv/bin/python -m pytest tests -q
+-r requirements.txt
+pytest>=9,<10
