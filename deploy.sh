@@ -87,7 +87,7 @@ for name, src, key in copies:
 # "same passcode as the dashboard" — copying tasks broke consent.
 preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "PLAYER_COMMAND_KEY", "MCP_PASSCODE_HASH",
-            "BOUNCER_MCP_TOKEN", "DISCORD_ADMIN_HMAC_SECRET"]
+            "BOUNCER_MCP_TOKEN", "DISCORD_ADMIN_HMAC_SECRET", "DISCORD_ADMIN_BASE"]
 for name in preserve:
     if existing.get(name):
         lines.append("%s=%s" % (name, existing[name]))
