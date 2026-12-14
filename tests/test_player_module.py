@@ -14,13 +14,27 @@ TRACKS = [
 ]
 
 
+APPROVED = {"id": "abc123", "kind": "approval", "decision": "yes",
+            "other_kind": None, "text": None, "executed": True,
+            "answered_via": "wpf"}
+
+
 class FakeClient:
-    def __init__(self, post_result=None):
+    def __init__(self, post_result=None, result=APPROVED):
         self.calls = []
         self.post_result = post_result
+        # result channel answer; None = never answered (wait
+        # times out), a list = successive poll answers.
+        self.result = result
 
-    async def get(self, path, params=None):
-        self.calls.append(("GET", path, params))
+    async def get(self, path, params=None, headers=None):
+        self.calls.append(("GET", path, params, headers))
+        if path == "/command/result":
+            if isinstance(self.result, list):
+                answer = self.result.pop(0) if self.result else None
+            else:
+                answer = self.result
+            return {"ok": True, "result": answer}
         if path == "/playlist":
             return {"ok": True, "playlist": {"id": "pl_1",
                                              "tracks": ["t1", "gone"]}}
@@ -53,7 +67,8 @@ def test_surface_no_delete():
                      "player_playlists", "player_playlist_get",
                      "player_playlist_create", "player_playlist_add",
                      "player_playlist_remove", "player_play_track",
-                     "player_queue", "player_control"]
+                     "player_queue", "player_control", "player_ask",
+                     "player_view", "player_view_close"]
 
 
 def test_search_and_playlist_resolve():
@@ -87,7 +102,10 @@ def test_command_tools_shapes_and_auth(monkeypatch):
 
     out = _call(mcp, "player_play_track",
                 {"track_id": "t1", "title": "suh wuh"})
-    assert out == {"ok": True, "id": "abc123", "queued": 1}
+    assert out["ok"] is True and out["id"] == "abc123"
+    assert out["queued"] == 1
+    assert out["decision"] == "yes" and out["executed"] is True
+    assert out["other_kind"] is None and out["text"] is None
     _call(mcp, "player_queue", {"track_id": "t2"})
     _call(mcp, "player_queue", {"track_id": "t2", "next": True})
     _call(mcp, "player_control", {"action": "pause"})
@@ -99,7 +117,8 @@ def test_command_tools_shapes_and_auth(monkeypatch):
     _call(mcp, "player_control", {"action": "shuffle", "on": False})
     _call(mcp, "player_control", {"action": "repeat", "mode": "one"})
 
-    bodies = [call[2] for call in fake.calls]
+    posts = [call for call in fake.calls if call[0] == "POST"]
+    bodies = [call[2] for call in posts]
     assert bodies == [
         {"cmd": "play-track", "track_id": "t1", "title": "suh wuh"},
         {"cmd": "queue", "track_id": "t2", "next": False},
@@ -113,9 +132,15 @@ def test_command_tools_shapes_and_auth(monkeypatch):
         {"cmd": "shuffle", "on": False},
         {"cmd": "repeat", "mode": "one"},
     ]
-    for call in fake.calls:
-        assert call[0] == "POST"
+    for call in posts:
         assert call[1] == "/command"
+        assert call[3] == {"authorization": "Bearer test-key"}
+    # every command waited on the result channel with the same key
+    polls = [call for call in fake.calls
+             if call[0] == "GET" and call[1] == "/command/result"]
+    assert len(polls) == len(posts)
+    for call in polls:
+        assert call[2] == {"id": "abc123"}
         assert call[3] == {"authorization": "Bearer test-key"}
 
 
@@ -145,3 +170,153 @@ def test_command_error_passthrough(monkeypatch):
     out = _call(mcp, "player_play_track", {"track_id": "t1"})
     assert out == {"ok": False, "status": 401,
                    "error": "bad credential"}
+
+
+def test_command_veto_is_normal_result(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    veto = {"id": "abc123", "kind": "approval", "decision": "other",
+            "other_kind": "no-instead",
+            "text": "play the other one instead", "executed": False,
+            "answered_via": "keybind"}
+    fake = FakeClient(result=[None, veto])  # answered on 2nd poll
+    monkeypatch.setenv("PLAYER_COMMAND_POLL_SECS", "0.01")
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_control",
+                {"action": "pause", "target": "desktop"})
+    assert out["ok"] is True
+    assert out["decision"] == "other"
+    assert out["other_kind"] == "no-instead"
+    assert out["text"] == "play the other one instead"
+    assert out["executed"] is False
+    assert "veto" in out["note"]
+
+
+def test_command_wait_timeout_is_unknown(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    monkeypatch.setenv("PLAYER_COMMAND_WAIT_SECS", "0.05")
+    monkeypatch.setenv("PLAYER_COMMAND_POLL_SECS", "0.01")
+    fake = FakeClient(result=None)  # never answered
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_queue",
+                {"track_id": "t2", "target": "web"})
+    assert out["ok"] is True and out["id"] == "abc123"
+    assert out["decision"] == "unknown"
+    assert out["executed"] is None
+    assert "ungated" in out["note"]
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][2] == {"cmd": "queue", "track_id": "t2",
+                           "next": False, "target": "web"}
+
+
+def test_play_track_target_param(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    fake = FakeClient()
+    mcp = player.build(client=fake, library=fake_library)
+    _call(mcp, "player_play_track",
+          {"track_id": "t1", "target": "desktop"})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][2] == {"cmd": "play-track", "track_id": "t1",
+                           "target": "desktop"}
+
+
+def test_player_ask_dialogue_round_trip(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    answer = {"id": "abc123", "kind": "dialogue",
+              "decision": "yes", "other_kind": None, "text": None,
+              "answers": {"name": "glitch hymn", "pick": "b",
+                          "go": {"decision": "other",
+                                 "other_kind": "yes-and",
+                                 "text": "and queue it twice"}},
+              "executed": False, "answered_via": "wpf"}
+    fake = FakeClient(result=answer)
+    mcp = player.build(client=fake, library=fake_library)
+    fields = [
+        {"id": "name", "label": "call it?", "type": "text",
+         "required": True},
+        {"id": "pick", "label": "which?", "type": "choice",
+         "options": ["a", "b"]},
+        {"id": "go", "label": "proceed?", "type": "yes-no-other"},
+    ]
+    out = _call(mcp, "player_ask",
+                {"title": "which one?", "body": "pick",
+                 "fields": fields})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][1] == "/command"
+    assert posts[0][2] == {
+        "cmd": "__dialogue", "title": "which one?", "body": "pick",
+        "fields": fields, "timeout_secs": 300, "target": "desktop"}
+    assert out["ok"] is True
+    assert out["answers"]["name"] == "glitch hymn"
+    assert out["answers"]["go"]["other_kind"] == "yes-and"
+    assert out["executed"] is False
+
+
+def test_player_ask_timeout_clamped_and_target(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    fake = FakeClient(result={"id": "abc123", "kind": "dialogue",
+                              "decision": "timeout",
+                              "other_kind": None, "text": None,
+                              "answers": {}, "executed": False,
+                              "answered_via": "timeout"})
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_ask",
+                {"title": "t", "timeout_secs": 99999,
+                 "target": "desktop"})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][2]["timeout_secs"] == 900
+    assert posts[0][2]["fields"] == []
+    assert out["decision"] == "timeout"
+    assert out["executed"] is False
+
+
+VIEW_BLOCKS = [
+    {"type": "text", "text": "downloading 12/40"},
+    {"type": "progress", "label": "tracks", "value": 12, "max": 40},
+    {"type": "buttons", "buttons": [
+        {"id": "pause", "label": "pause ingest"},
+        {"id": "cancel", "label": "cancel", "danger": True}]},
+    {"type": "field",
+     "field": {"id": "note", "label": "note", "type": "text"}},
+]
+
+
+def test_player_view_waits_interaction(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    interaction = {"id": "abc123", "kind": "view",
+                   "view_id": "ingest-progress", "button": "pause",
+                   "answers": {"note": "slow down"}, "at": "iso"}
+    fake = FakeClient(result=interaction)
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_view",
+                {"view_id": "ingest-progress", "title": "pond ingest",
+                 "blocks": VIEW_BLOCKS, "present": True})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][2] == {
+        "cmd": "__view", "view_id": "ingest-progress",
+        "title": "pond ingest", "blocks": VIEW_BLOCKS,
+        "ttl_secs": 3600, "present": True, "target": "desktop"}
+    assert out["ok"] is True and out["kind"] == "view"
+    assert out["view_id"] == "ingest-progress"
+    assert out["button"] == "pause"
+    assert out["answers"] == {"note": "slow down"}
+
+
+def test_player_view_fire_and_forget_and_close(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    fake = FakeClient(result=None)  # would hang if it waited
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_view",
+                {"view_id": "ingest-progress", "title": "pond ingest",
+                 "blocks": VIEW_BLOCKS, "wait_secs": 0,
+                 "ttl_secs": 999999})
+    assert out["ok"] is True and out["decision"] == "pending"
+    out = _call(mcp, "player_view_close",
+                {"view_id": "ingest-progress"})
+    assert out["ok"] is True and out["decision"] == "pending"
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][2]["ttl_secs"] == 86400  # clamped to cap
+    assert posts[1][2] == {"cmd": "__view",
+                           "view_id": "ingest-progress",
+                           "close": True, "target": "desktop"}
+    # neither call polled the result channel
+    assert [c for c in fake.calls if c[0] == "GET"] == []

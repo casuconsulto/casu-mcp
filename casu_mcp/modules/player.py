@@ -15,7 +15,28 @@ env (send-only machine credential — it can never receive commands;
 receiving is oz's logged-in session only). Commands queue upstream
 (cap 20, ordered), oz's session polls ~5s, and anything older than
 60s never delivers.
+
+MCP dialogues + approval cards (oz, Dec 14 2026; contract:
+laplaya-remote/docs/mcp-dialogues.md): command-key posts are
+origin=mcp upstream, and oz's desktop daemon gates them behind an
+approval card (yes / no / other-with-text: "yes, and: ..." or
+"no, but instead: ...") instead of executing on arrival. So
+command tools here wait for the answer — poll GET
+/command/result?id= with the command key every 2s, budget
+PLAYER_COMMAND_WAIT_SECS (default 120) — and return the decision.
+A veto is a normal result, not an error. player_ask posts an
+arbitrary __dialogue (text/choice/yes-no-other fields) and
+returns oz's answers. The gate only exists on the desktop
+daemon: a command targeted at web/mobile executes there ungated,
+no result is ever posted, and the wait ends in an honest
+decision="unknown". Agent-presented views (oz ~14:06): player_view
+posts a persistent named panel (__view: text/progress/table/
+buttons/field blocks) oz can pin/move/close; button/field
+submissions return as kind="view" results, each update post gets
+a fresh command id and re-arms the wait, wait_secs=0 is
+fire-and-forget progress updates. player_view_close removes it.
 """
+import asyncio
 import os
 import time
 from typing import Literal, Optional
@@ -138,23 +159,132 @@ def build(client=None, library=None):
     # la.playa session receives commands (it polls ~5s); a command
     # nobody picks up within 60s expires undelivered. That expiry is
     # what makes a probe with no session active harmless.
+    # Since dec 14 the desktop daemon gates mcp-origin commands
+    # behind an approval card, so _command waits for the result
+    # instead of fire-and-forget (see module docstring).
     COMMAND_NOTE = (
         "Drives oz's logged-in la.playa session — only that session "
-        "receives commands. Delivery is by polling (~5s latency, "
-        "longer if the tab is backgrounded; iOS background tabs may "
-        "not poll until foregrounded) and commands expire after 60s "
-        "undelivered, so ok:true means queued, not necessarily "
-        "heard. A fresh page oz hasn't interacted with may block "
-        "autoplay. Only on oz's ask.")
+        "receives commands. An approval card may appear on oz's "
+        "machine (yes / no / other): this tool waits for his answer "
+        "and returns decision/other_kind/text/executed. A veto "
+        "(decision no, or other with other_kind no-instead) is a "
+        "normal result, not an error — read the other text, it "
+        "carries his counter-instruction ('no, but instead: ...') "
+        "or addition ('yes, and: ...'), and adjust. target: "
+        "desktop|mobile|web|<session_id>; omitted = most recent "
+        "session. Only the desktop daemon gates — a command that "
+        "lands on web/mobile executes there ungated and this wait "
+        "ends decision='unknown' (target desktop for the gated "
+        "path). Delivery is by polling (~5s latency, longer if "
+        "the tab is backgrounded) and commands expire after 60s "
+        "undelivered. A fresh page oz hasn't interacted with may "
+        "block autoplay. Only on oz's ask.")
 
-    async def _command(body):
+    def _wait_budget():
+        try:
+            return max(0.0, float(
+                os.environ.get("PLAYER_COMMAND_WAIT_SECS", "120")))
+        except ValueError:
+            return 120.0
+
+    def _poll_interval():
+        try:
+            return max(0.01, float(
+                os.environ.get("PLAYER_COMMAND_POLL_SECS", "2")))
+        except ValueError:
+            return 2.0
+
+    async def _wait_result(cmd_id, key, wait_secs):
+        """Poll /command/result until answered or budget spent.
+
+        Returns the result dict, or None on timeout. Poll errors
+        (upstream hiccup, result endpoint not deployed yet) don't
+        abort the wait — the card may still be answered."""
+        deadline = time.monotonic() + wait_secs
+        while True:
+            data = await client.get(
+                "/command/result", params={"id": cmd_id},
+                headers={"authorization": "Bearer " + key})
+            if isinstance(data, dict) and data.get("result"):
+                return data["result"]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(_poll_interval(), remaining))
+
+    async def _command(body, wait_secs=None):
         key = os.environ.get("PLAYER_COMMAND_KEY", "")
         if not key:
             return {"ok": False, "status": 0,
                     "error": "PLAYER_COMMAND_KEY not configured"}
-        return await client.post(
+        posted = await client.post(
             "/command", body,
             headers={"authorization": "Bearer " + key})
+        if not isinstance(posted, dict) or not posted.get("ok") \
+                or not posted.get("id"):
+            return posted
+        if wait_secs is None:
+            wait_secs = _wait_budget()
+        merged = {"ok": True, "id": posted["id"]}
+        for extra in ("queued", "target"):
+            if extra in posted:
+                merged[extra] = posted[extra]
+        if wait_secs <= 0:
+            # fire-and-forget (view progress updates, view close):
+            # posted, not answered — say so instead of unknown.
+            merged.update({
+                "decision": "pending", "other_kind": None,
+                "text": None, "executed": None,
+                "note": "posted fire-and-forget (wait_secs=0); "
+                        "no interaction waited on.",
+            })
+            return merged
+        result = await _wait_result(posted["id"], key, wait_secs)
+        if result is None:
+            # honest unknown: web/mobile execute ungated and post
+            # no result; desktop may still be showing the card;
+            # or nobody picked the command up before it expired.
+            merged.update({
+                "decision": "unknown", "other_kind": None,
+                "text": None, "executed": None,
+                "note": ("no result within %gs — the command may "
+                         "have executed ungated on web/mobile, the "
+                         "approval card may still be unanswered on "
+                         "oz's desktop, or no session picked it up "
+                         "before it expired. executed is unknown, "
+                         "not false." % wait_secs),
+            })
+            return merged
+        merged.update({
+            "decision": result.get("decision"),
+            "other_kind": result.get("other_kind"),
+            "text": result.get("text"),
+            "executed": result.get("executed"),
+        })
+        for extra in ("kind", "answers", "answered_at", "answered_via",
+                      "view_id", "button", "at"):
+            if extra in result:
+                merged[extra] = result[extra]
+        if merged.get("kind") == "view":
+            merged["note"] = ("oz interacted with the view — "
+                              "button/answers carry it. re-post "
+                              "the view to update it and re-arm "
+                              "the wait.")
+        elif merged["decision"] == "no" or (
+                merged["decision"] == "other"
+                and merged["other_kind"] == "no-instead"):
+            merged["note"] = ("oz vetoed this — a normal result, "
+                              "not an error. read text for his "
+                              "counter-instruction and adjust.")
+        elif merged["decision"] == "timeout":
+            merged["note"] = ("the card timed out unanswered; "
+                              "nothing executed.")
+        elif merged["other_kind"] == "yes-and":
+            merged["note"] = ("approved with an addition — read "
+                              "text and do that too.")
+        else:
+            merged["note"] = "answered by oz."
+        return merged
 
     @mcp.tool(description=(
         "Play a specific track now on oz's la.playa session "
@@ -164,10 +294,13 @@ def build(client=None, library=None):
         "with a toast in oz's session. title is display-only. "
         + COMMAND_NOTE))
     async def player_play_track(track_id: str,
-                                title: Optional[str] = None) -> dict:
+                                title: Optional[str] = None,
+                                target: Optional[str] = None) -> dict:
         body = {"cmd": "play-track", "track_id": track_id}
         if title:
             body["title"] = title
+        if target:
+            body["target"] = target
         return await _command(body)
 
     @mcp.tool(description=(
@@ -179,10 +312,13 @@ def build(client=None, library=None):
         "starts playing). " + COMMAND_NOTE))
     async def player_queue(track_id: str,
                            title: Optional[str] = None,
-                           next: bool = False) -> dict:
+                           next: bool = False,
+                           target: Optional[str] = None) -> dict:
         body = {"cmd": "queue", "track_id": track_id, "next": next}
         if title:
             body["title"] = title
+        if target:
+            body["target"] = target
         return await _command(body)
 
     @mcp.tool(description=(
@@ -228,5 +364,94 @@ def build(client=None, library=None):
         elif action == "repeat" and mode is not None:
             body["mode"] = mode
         return await _command(body)
+
+    @mcp.tool(description=(
+        "Ask oz a question as a dialogue card on his machine and "
+        "wait for the answers — use it when you need information "
+        "only oz has, instead of guessing or asking in chat and "
+        "hoping. title <=200 chars, body plain text <=4000 shown "
+        "verbatim. fields (<=12): each {id ([a-z0-9_-]{1,64}, "
+        "unique), label, type, required?} with type text "
+        "(optional placeholder, multiline), choice (options "
+        "required, <=24 strings, single-select), or yes-no-other "
+        "(yes / no / other-with-text; other carries other_kind "
+        "yes-and or no-instead). Returns answers keyed by field "
+        "id (yes-no-other answers are {decision, other_kind, "
+        "text}), plus decision/executed. A veto or counter-"
+        "instruction in other text is a normal result — read it "
+        "and adjust. timeout_secs default 300 (clamped 30-900); "
+        "on timeout decision='timeout', never silence. target "
+        "defaults to desktop (the only session that renders "
+        "dialogues). Nothing executes — the answers are the "
+        "product."))
+    async def player_ask(title: str,
+                         body: str = "",
+                         fields: Optional[list] = None,
+                         timeout_secs: int = 300,
+                         target: Optional[str] = None) -> dict:
+        effective_timeout = min(900, max(30, int(timeout_secs)))
+        payload = {
+            "cmd": "__dialogue",
+            "title": title,
+            "body": body,
+            "fields": fields or [],
+            "timeout_secs": effective_timeout,
+            "target": target or "desktop",
+        }
+        return await _command(payload,
+                              wait_secs=effective_timeout + 30)
+
+    @mcp.tool(description=(
+        "Present/update a persistent named panel on oz's machine "
+        "— scaffold your own local presentation of what you're "
+        "doing; no predefined ui. Re-posting the same view_id "
+        "replaces blocks in place (progress updates). blocks "
+        "(<=24), safe declarative only (no code/links/images): "
+        "{type:'text', text} | {type:'progress', label?, "
+        "value+max or percent} | {type:'table', columns (<=8), "
+        "rows (<=100, string cells <=200)} | {type:'buttons', "
+        "buttons:[{id, label, danger?}] (<=12)} | {type:'field', "
+        "field:{id,label,type:text|choice|yes-no-other,...}} "
+        "(one dialogue field). view_id [a-z0-9_-]{1,64}, title "
+        "<=200. ttl_secs default 3600, cap 86400; the panel "
+        "expires unless updated. present=true pops it / asks "
+        "for attention explicitly; default just flashes the "
+        "bar. Waits for oz's first button/field interaction "
+        "(returns kind='view', button, answers) up to wait_secs "
+        "(default PLAYER_COMMAND_WAIT_SECS, 120); wait_secs=0 "
+        "is fire-and-forget for progress updates. Buttons only "
+        "report — a view cannot execute anything by itself. "
+        "target defaults to desktop."))
+    async def player_view(view_id: str,
+                          title: str,
+                          blocks: list,
+                          ttl_secs: int = 3600,
+                          present: bool = False,
+                          wait_secs: Optional[float] = None,
+                          target: Optional[str] = None) -> dict:
+        payload = {
+            "cmd": "__view",
+            "view_id": view_id,
+            "title": title,
+            "blocks": blocks,
+            "ttl_secs": min(86400, max(30, int(ttl_secs))),
+            "present": present,
+            "target": target or "desktop",
+        }
+        return await _command(payload, wait_secs=wait_secs)
+
+    @mcp.tool(description=(
+        "Close/remove an agent-presented view panel by view_id. "
+        "Fire-and-forget. target defaults to desktop."))
+    async def player_view_close(
+            view_id: str,
+            target: Optional[str] = None) -> dict:
+        payload = {
+            "cmd": "__view",
+            "view_id": view_id,
+            "close": True,
+            "target": target or "desktop",
+        }
+        return await _command(payload, wait_secs=0)
 
     return mcp

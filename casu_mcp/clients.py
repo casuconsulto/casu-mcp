@@ -69,8 +69,9 @@ class PropertyClient:
             return {"ok": False, "status": resp.status_code, "error": data}
         return data
 
-    async def get(self, path, params=None):
-        return await self.request("GET", path, params=params)
+    async def get(self, path, params=None, headers=None):
+        return await self.request("GET", path, params=params,
+                                  headers=headers)
 
     async def post(self, path, json_body=None, headers=None):
         return await self.request("POST", path, json_body=json_body or {},
