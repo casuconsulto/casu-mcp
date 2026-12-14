@@ -1,7 +1,7 @@
 """Discord module — admin tools for oz's discord servers.
 
 Endpoint: POST https://mcp.casuconsulto.click/discord. Upstream: the
-casu-discord-admin go service on loopback :8010 (repo
+casu-discord-admin go service on loopback :8023 (repo
 ozmos343/casu-discord-admin), which holds the bot token. This module
 never sees the token; it hmac-signs requests with
 DISCORD_ADMIN_HMAC_SECRET from the service env.
@@ -44,7 +44,7 @@ class DiscordAdminClient:
 
     def __init__(self, base=None, secret=None, timeout=30.0):
         self.base = (base or os.environ.get(
-            "DISCORD_ADMIN_BASE", "http://127.0.0.1:8010")).rstrip("/")
+            "DISCORD_ADMIN_BASE", "http://127.0.0.1:8023")).rstrip("/")
         self.secret = secret if secret is not None else os.environ.get(
             "DISCORD_ADMIN_HMAC_SECRET", "")
         self.timeout = timeout

@@ -147,7 +147,7 @@ def test_signing_matches_go_service_scheme():
     # the go signer verifies hmac over "ts.nonce.POST.path.body";
     # recompute the module's construction independently.
     client = discord.DiscordAdminClient(
-        base="http://127.0.0.1:8010", secret="test-secret")
+        base="http://127.0.0.1:8023", secret="test-secret")
     body = json.dumps({"guild_id": "111"}, separators=(",", ":"),
                       sort_keys=True).encode()
     ts, nonce, path = "1700000000", "abc123", "/v1/tools/guild_get"
@@ -155,4 +155,4 @@ def test_signing_matches_go_service_scheme():
     mac.update((ts + "." + nonce + ".POST." + path + ".").encode())
     mac.update(body)
     assert len(mac.hexdigest()) == 64
-    assert client.base == "http://127.0.0.1:8010"
+    assert client.base == "http://127.0.0.1:8023"
