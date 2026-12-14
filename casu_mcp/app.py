@@ -164,6 +164,9 @@ def build_app(properties=None):
         # mints scoped bot tokens; does its own passcode gating.
         Route("/token-minter", token_minter.token_minter,
               methods=["GET", "POST"]),
+        # /tok: short alias for the token minter (oz, dec 14).
+        Route("/tok", token_minter.token_minter,
+              methods=["GET", "POST"]),
     ], lifespan=lifespan)
     return BearerAuthMiddleware(PropertyDispatcher(app, sub_apps))
 

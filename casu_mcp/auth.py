@@ -46,7 +46,7 @@ class BearerAuthMiddleware:
     """
 
     def __init__(self, app, public_paths=("/", "/healthz", "/og-image.png",
-                                          "/token-minter")
+                                          "/token-minter", "/tok")
                  + oauth.PUBLIC_PATHS):
         self.app = app
         self.public_paths = set(public_paths)

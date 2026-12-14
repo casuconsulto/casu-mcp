@@ -50,6 +50,12 @@ def mint(c, **over):
     return c.post("/token-minter", data=data)
 
 
+def test_tok_alias_serves_minter(client):
+    r = client.get("/tok")
+    assert r.status_code == 200
+    assert "token minter" in r.text
+
+
 def test_page_and_passcode_gate(client):
     r = client.get("/token-minter")
     assert r.status_code == 200
