@@ -110,7 +110,8 @@ def test_surface_and_guardrails():
         assert "DESTRUCTIVE" in desc[destructive]
         assert "confirm=true" in desc[destructive]
         assert "explicit ask" in desc[destructive]
-    assert "-- tacitus" in desc["discord_message_send"]
+    assert "-- tacitus" not in desc["discord_message_send"]
+    assert "own voice" in desc["discord_message_send"]
     assert "DRY-RUN unless confirm=true" in desc["discord_apply_structure"]
     assert "Read-only" in desc["discord_structure_diff"]
 

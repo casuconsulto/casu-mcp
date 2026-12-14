@@ -11,10 +11,11 @@ bot (mu, /glitch) and carries administrator on servers oz owns (his
 explicit call, dec 14 2026). The guardrails therefore live here and in
 the go service: writes only on oz's explicit ask, destructive ops need
 confirm=true + reason (enforced server-side), apply_structure is
-dry-run unless confirmed and never deletes, message send carries the
-" -- tacitus" tag. Comprehensive surface (141 tools, oz dec 14
+dry-run unless confirmed and never deletes. No signature tag on
+sends: posts from the tacitus account are tacitus's own voice as an
+agent (oz, dec 14 2026). Comprehensive surface (141 tools, oz dec 14
 2026: "include all of the actions that the bot might do"): dm tools
-exist (explicit-ask, tagged; bots cannot join group dms), bulk
+exist (explicit-ask; bots cannot join group dms), bulk
 delete and webhooks included with confirm gates / token redaction.
 No guild delete, no ownership transfer.
 """
@@ -210,11 +211,13 @@ def build(client=None):
                            position: Optional[int] = None,
                            nsfw: Optional[bool] = None,
                            rate_limit_per_user: Optional[int] = None,
+                           available_tags: Optional[list] = None,
                            reason: Optional[str] = None) -> dict:
         return await call("channel_edit", {
             "channel_id": channel_id, "name": name, "topic": topic,
             "parent_id": parent_id, "position": position, "nsfw": nsfw,
-            "rate_limit_per_user": rate_limit_per_user, "reason": reason})
+            "rate_limit_per_user": rate_limit_per_user,
+            "available_tags": available_tags, "reason": reason})
 
     @tool("channel_delete", "Delete a channel and its history. " + DESTRUCTIVE)
     async def channel_delete(channel_id: str, confirm: bool = False,
@@ -300,16 +303,15 @@ def build(client=None):
     @tool("message_send", "Send ONE message to a channel/thread as the "
           "admin bot. Only when oz explicitly asked for a message to be "
           "sent, exact wording he gave or approved; never autonomous, "
-          "never bulk. Every message ends with ' -- tacitus', appended "
-          "server-side if missing, never doubled. Max 2000 chars.")
+          "never bulk. No signature tag: the tacitus account speaks "
+          "in its own voice. Max 2000 chars.")
     async def message_send(channel_id: str, content: str,
                            reply_to_message_id: Optional[str] = None) -> dict:
         return await call("message_send", {
             "channel_id": channel_id, "content": content,
             "reply_to_message_id": reply_to_message_id})
 
-    @tool("message_edit", "Edit a message the admin bot sent (tag rule "
-          "applies). " + WRITE)
+    @tool("message_edit", "Edit a message the admin bot sent. " + WRITE)
     async def message_edit(channel_id: str, message_id: str,
                            content: str) -> dict:
         return await call("message_edit", {
@@ -339,14 +341,21 @@ def build(client=None):
             "reason": reason})
 
     @tool("thread_create", "Create a thread in a channel (type 11 public, "
-          "12 private), or from a message when message_id is given. " + WRITE)
+          "12 private), or from a message when message_id is given. "
+          "Forum posts: pass message_content (seed message, required by "
+          "discord for forum channels) and applied_tags (tag ids). " + WRITE)
     async def thread_create(channel_id: str, name: str, type: int = 11,
                             message_id: Optional[str] = None,
+                            message_content: Optional[str] = None,
+                            applied_tags: Optional[list] = None,
                             auto_archive_duration: Optional[int] = None,
                             reason: Optional[str] = None) -> dict:
         return await call("thread_create", {
             "channel_id": channel_id, "name": name, "type": type,
             "message_id": message_id,
+            "message": ({"content": message_content}
+                        if message_content else None),
+            "applied_tags": applied_tags,
             "auto_archive_duration": auto_archive_duration, "reason": reason})
 
     @tool("thread_archive", "Archive (or unarchive with archived=false) "
@@ -804,19 +813,19 @@ def build(client=None):
     async def webhook_create(channel_id: str, name: str, avatar: Optional[str] = None, reason: Optional[str] = None) -> dict:
         return await call("webhook_create", {"channel_id": channel_id, "name": name, "avatar": avatar, "reason": reason})
 
-    @tool("webhook_execute", 'Post through a webhook this service created (stored token). Content gets the tacitus tag. Webhooks created elsewhere error plainly. ' + WRITE)
+    @tool("webhook_execute", 'Post through a webhook this service created (stored token). Webhooks created elsewhere error plainly. ' + WRITE)
     async def webhook_execute(webhook_id: str, content: Optional[str] = None, username: Optional[str] = None, avatar_url: Optional[str] = None, embeds: Optional[list] = None) -> dict:
         return await call("webhook_execute", {"webhook_id": webhook_id, "content": content, "username": username, "avatar_url": avatar_url, "embeds": embeds})
 
-    @tool("dm_send", 'Send a dm (channel from discord_dm_create). Only users sharing a guild with the bot; group dms are impossible for bots. Tacitus tag applied. ' + WRITE)
+    @tool("dm_send", 'Send a dm (channel from discord_dm_create). Only users sharing a guild with the bot; group dms are impossible for bots. ' + WRITE)
     async def dm_send(channel_id: str, content: str, embeds: Optional[list] = None) -> dict:
         return await call("dm_send", {"channel_id": channel_id, "content": content, "embeds": embeds})
 
-    @tool("message_send_rich", 'Send a message with embeds/poll passthrough. Tacitus tag on content. No components: rest-only service cannot receive interactions. ' + WRITE)
+    @tool("message_send_rich", 'Send a message with embeds/poll passthrough. No components: rest-only service cannot receive interactions. ' + WRITE)
     async def message_send_rich(channel_id: str, content: Optional[str] = None, embeds: Optional[list] = None, poll: Optional[dict] = None) -> dict:
         return await call("message_send_rich", {"channel_id": channel_id, "content": content, "embeds": embeds, "poll": poll})
 
-    @tool("message_send_attachment", 'Send a message with one base64 file attachment (8mb decoded cap, filename sanitized). Tacitus tag on content. ' + WRITE)
+    @tool("message_send_attachment", 'Send a message with one base64 file attachment (8mb decoded cap, filename sanitized). ' + WRITE)
     async def message_send_attachment(channel_id: str, filename: str, file_base64: str, content: Optional[str] = None, embeds: Optional[list] = None) -> dict:
         return await call("message_send_attachment", {"channel_id": channel_id, "filename": filename, "file_base64": file_base64, "content": content, "embeds": embeds})
 
