@@ -35,6 +35,10 @@ buttons/field blocks) oz can pin/move/close; button/field
 submissions return as kind="view" results, each update post gets
 a fresh command id and re-arms the wait, wait_secs=0 is
 fire-and-forget progress updates. player_view_close removes it.
+mode (~14:17 immediate-mode): "replace" (default) redraws the
+panel; "append" composites blocks onto the existing surface
+(cap 24 daemon-side, oldest text drops, protected buttons/
+fields over cap refuse with an error result).
 """
 import asyncio
 import os
@@ -262,10 +266,15 @@ def build(client=None, library=None):
             "executed": result.get("executed"),
         })
         for extra in ("kind", "answers", "answered_at", "answered_via",
-                      "view_id", "button", "at"):
+                      "view_id", "button", "at", "error"):
             if extra in result:
                 merged[extra] = result[extra]
-        if merged.get("kind") == "view":
+        if merged.get("kind") == "view" and merged.get("error"):
+            merged["note"] = ("the daemon refused the view — "
+                              "error says why (e.g. append over "
+                              "the 24-block cap with protected "
+                              "buttons/fields). fix and re-post.")
+        elif merged.get("kind") == "view":
             merged["note"] = ("oz interacted with the view — "
                               "button/answers carry it. re-post "
                               "the view to update it and re-arm "
@@ -404,9 +413,19 @@ def build(client=None, library=None):
     @mcp.tool(description=(
         "Present/update a persistent named panel on oz's machine "
         "— scaffold your own local presentation of what you're "
-        "doing; no predefined ui. Re-posting the same view_id "
-        "replaces blocks in place (progress updates). blocks "
-        "(<=24), safe declarative only (no code/links/images): "
+        "doing; no predefined ui. mode='replace' (default): "
+        "re-posting the same view_id redraws blocks in place "
+        "(progress updates), title required. mode='append': "
+        "blocks composite onto the existing surface — emit one "
+        "line/progress tick/button without resending the whole "
+        "screen; title/ttl_secs/present optional and preserved "
+        "when omitted (append to a new view_id creates it, "
+        "title required then). Append cap is 24 blocks total: "
+        "oldest text blocks drop first; buttons/fields never "
+        "drop silently — over cap with protected blocks the "
+        "daemon refuses and the result carries error. blocks "
+        "(<=24 per post), safe declarative only (no "
+        "code/links/images): "
         "{type:'text', text} | {type:'progress', label?, "
         "value+max or percent} | {type:'table', columns (<=8), "
         "rows (<=100, string cells <=200)} | {type:'buttons', "
@@ -423,21 +442,29 @@ def build(client=None, library=None):
         "report — a view cannot execute anything by itself. "
         "target defaults to desktop."))
     async def player_view(view_id: str,
-                          title: str,
                           blocks: list,
-                          ttl_secs: int = 3600,
-                          present: bool = False,
+                          title: Optional[str] = None,
+                          mode: Literal["replace", "append"] = "replace",
+                          ttl_secs: Optional[int] = None,
+                          present: Optional[bool] = None,
                           wait_secs: Optional[float] = None,
                           target: Optional[str] = None) -> dict:
         payload = {
             "cmd": "__view",
             "view_id": view_id,
-            "title": title,
+            "mode": mode,
             "blocks": blocks,
-            "ttl_secs": min(86400, max(30, int(ttl_secs))),
-            "present": present,
             "target": target or "desktop",
         }
+        # omit unset optionals so append preserves the existing
+        # panel's title/ttl/present daemon-side; replace/create
+        # defaults (title required, ttl 3600) apply upstream.
+        if title:
+            payload["title"] = title
+        if ttl_secs is not None:
+            payload["ttl_secs"] = min(86400, max(30, int(ttl_secs)))
+        if present is not None:
+            payload["present"] = present
         return await _command(payload, wait_secs=wait_secs)
 
     @mcp.tool(description=(

@@ -293,8 +293,9 @@ def test_player_view_waits_interaction(monkeypatch):
     posts = [c for c in fake.calls if c[0] == "POST"]
     assert posts[0][2] == {
         "cmd": "__view", "view_id": "ingest-progress",
+        "mode": "replace",
         "title": "pond ingest", "blocks": VIEW_BLOCKS,
-        "ttl_secs": 3600, "present": True, "target": "desktop"}
+        "present": True, "target": "desktop"}
     assert out["ok"] is True and out["kind"] == "view"
     assert out["view_id"] == "ingest-progress"
     assert out["button"] == "pause"
@@ -320,3 +321,36 @@ def test_player_view_fire_and_forget_and_close(monkeypatch):
                            "close": True, "target": "desktop"}
     # neither call polled the result channel
     assert [c for c in fake.calls if c[0] == "GET"] == []
+
+
+def test_player_view_append_mode(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    fake = FakeClient(result=None)  # fire-and-forget append
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_view",
+                {"view_id": "log", "mode": "append",
+                 "blocks": [{"type": "text", "text": "one more line"}],
+                 "wait_secs": 0})
+    assert out["ok"] is True and out["decision"] == "pending"
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    # no title/ttl/present invented: append preserves daemon-side
+    assert posts[0][2] == {
+        "cmd": "__view", "view_id": "log", "mode": "append",
+        "blocks": [{"type": "text", "text": "one more line"}],
+        "target": "desktop"}
+
+
+def test_player_view_append_refusal_surfaces_error(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    refusal = {"id": "abc123", "kind": "view", "view_id": "full",
+               "error": "append over 24 blocks: protected "
+                        "buttons/fields never drop",
+               "at": "iso"}
+    fake = FakeClient(result=refusal)
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_view",
+                {"view_id": "full", "mode": "append",
+                 "blocks": [{"type": "text", "text": "x"}]})
+    assert out["kind"] == "view"
+    assert "protected" in out["error"]
+    assert "refused" in out["note"]
