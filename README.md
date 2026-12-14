@@ -33,6 +33,14 @@ records there. one door, many rooms, and every room has its own lock.
   sqlite under `state/` (mode 700/600), hashed at rest; codes are
   single-use, ≤5 min. The static bearer (`MCP_BEARER_TOKEN`, service env
   mode 600) still works alongside OAuth for box loopback tooling.
+- **token minter** (`casu_mcp/token_minter.py`): `GET/POST /token-minter`,
+  oz's passcode-gated web minter for scoped bot/agent tokens (oz dec 14
+  2026). same dashboard passcode hash as oauth consent, rate-limited,
+  every attempt audit-logged without token material. tokens are the
+  agent-onboarding `casu_tok_*` shape: shown once (no-store), sha256
+  hash + metadata in `state/token-grants.log` (600), same event shapes
+  as `agent-onboarding/tools/token_lib.py`; `tools/token.py sync` on
+  the vm merges them into the operator grants log.
   Unauthenticated MCP requests get 401 JSON with RFC 9728 resource
   metadata. Fails closed when neither credential is valid. Landing +
   healthz are public and carry no private data.

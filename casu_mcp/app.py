@@ -17,7 +17,7 @@ from starlette.applications import Starlette
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
-from . import oauth
+from . import oauth, token_minter
 from .auth import BearerAuthMiddleware
 from .modules import (bouncer, cads, discord, gigglebitch, kinesys,
                       player, pond, tasks, up)
@@ -160,6 +160,10 @@ def build_app(properties=None):
         Route("/register", oauth.register, methods=["POST"]),
         Route("/authorize", oauth.authorize, methods=["GET", "POST"]),
         Route("/token", oauth.token, methods=["POST"]),
+        # passcode-gated web token minter (token_minter.py): oz
+        # mints scoped bot tokens; does its own passcode gating.
+        Route("/token-minter", token_minter.token_minter,
+              methods=["GET", "POST"]),
     ], lifespan=lifespan)
     return BearerAuthMiddleware(PropertyDispatcher(app, sub_apps))
 

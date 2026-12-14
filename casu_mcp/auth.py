@@ -45,7 +45,8 @@ class BearerAuthMiddleware:
     discover the authorization server.
     """
 
-    def __init__(self, app, public_paths=("/", "/healthz", "/og-image.png")
+    def __init__(self, app, public_paths=("/", "/healthz", "/og-image.png",
+                                          "/token-minter")
                  + oauth.PUBLIC_PATHS):
         self.app = app
         self.public_paths = set(public_paths)
