@@ -76,6 +76,8 @@ for name, src, key in copies:
 # .env on this box): preserved across deploys, never regenerated here.
 # UPLOAD_TOKEN_SECRET + POND_MACHINE_TOKEN (Dec 11), PLAYER_COMMAND_KEY
 # (Dec 11, installed by the player chat; send-only command credential).
+# DISCORD_ADMIN_HMAC_SECRET (Dec 14): shared with casu-discord-admin's
+# env on this box (loopback :8010); twin installed there at its deploy.
 # BOUNCER_MCP_TOKEN (Dec 11): dedicated bearer the hub bouncer
 # api accepts for casu-mcp; twin lives in hub vercel env.
 # MCP_PASSCODE_HASH: sha256 of oz's DASHBOARD passcode, seeded Dec 11
@@ -85,7 +87,7 @@ for name, src, key in copies:
 # "same passcode as the dashboard" — copying tasks broke consent.
 preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "PLAYER_COMMAND_KEY", "MCP_PASSCODE_HASH",
-            "BOUNCER_MCP_TOKEN"]
+            "BOUNCER_MCP_TOKEN", "DISCORD_ADMIN_HMAC_SECRET"]
 for name in preserve:
     if existing.get(name):
         lines.append("%s=%s" % (name, existing[name]))

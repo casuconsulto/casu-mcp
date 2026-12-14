@@ -19,8 +19,8 @@ from starlette.routing import Route
 
 from . import oauth
 from .auth import BearerAuthMiddleware
-from .modules import (bouncer, cads, gigglebitch, kinesys, player,
-                      pond, tasks, up)
+from .modules import (bouncer, cads, discord, gigglebitch, kinesys,
+                      player, pond, tasks, up)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -35,6 +35,7 @@ PROPERTIES = {
     "gigglebitch": gigglebitch.build,
     "pond": pond.build,
     "bouncer": bouncer.build,
+    "discord": discord.build,
 }
 
 LANDING = """<!doctype html>
@@ -79,6 +80,7 @@ patch, check, dispatch, history. never delete.</p>
 <p><code>POST /up</code> — upload by url, clean modality urls back.</p>
 <p><code>POST /player</code> — la.playa library search, now playing, stats, playlists.</p>
 <p><code>POST /cads</code> — recovery check-ins: record, today, recent, latest.</p>
+<p><code>POST /discord</code> — admin tools for oz's discord servers: channels, roles, messages, threads, invites, moderation, declarative structure apply (dry-run first).</p>
 <p class="mut">more properties register here as modules (
 up-service, kinesys, gigglebitch, retention-pond — all live). each wraps its
 existing api; this chassis owns transport + auth.</p>
