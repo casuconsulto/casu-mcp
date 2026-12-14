@@ -20,9 +20,11 @@ APPROVED = {"id": "abc123", "kind": "approval", "decision": "yes",
 
 
 class FakeClient:
-    def __init__(self, post_result=None, result=APPROVED):
+    def __init__(self, post_result=None, result=APPROVED,
+                 result_error=None):
         self.calls = []
         self.post_result = post_result
+        self.result_error = result_error
         # result channel answer; None = never answered (wait
         # times out), a list = successive poll answers.
         self.result = result
@@ -30,6 +32,8 @@ class FakeClient:
     async def get(self, path, params=None, headers=None):
         self.calls.append(("GET", path, params, headers))
         if path == "/command/result":
+            if self.result_error is not None:
+                return self.result_error
             if isinstance(self.result, list):
                 answer = self.result.pop(0) if self.result else None
             else:
@@ -68,7 +72,8 @@ def test_surface_no_delete():
                      "player_playlist_create", "player_playlist_add",
                      "player_playlist_remove", "player_play_track",
                      "player_queue", "player_control", "player_ask",
-                     "player_view", "player_view_close"]
+                     "player_view", "player_view_close",
+                     "player_result"]
 
 
 def test_search_and_playlist_resolve():
@@ -311,6 +316,7 @@ def test_player_view_fire_and_forget_and_close(monkeypatch):
                  "blocks": VIEW_BLOCKS, "wait_secs": 0,
                  "ttl_secs": 999999})
     assert out["ok"] is True and out["decision"] == "pending"
+    assert "poll" not in out  # fire-and-forget never asks to poll
     out = _call(mcp, "player_view_close",
                 {"view_id": "ingest-progress"})
     assert out["ok"] is True and out["decision"] == "pending"
@@ -354,3 +360,67 @@ def test_player_view_append_refusal_surfaces_error(monkeypatch):
     assert out["kind"] == "view"
     assert "protected" in out["error"]
     assert "refused" in out["note"]
+
+
+def test_chunk_cap_returns_pending_poll_remaining(monkeypatch):
+    # dec 14: a tools/call held open ~275s was cut upstream;
+    # waits chunk at PLAYER_COMMAND_WAIT_CHUNK_SECS instead.
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    monkeypatch.setenv("PLAYER_COMMAND_WAIT_SECS", "10")
+    monkeypatch.setenv("PLAYER_COMMAND_WAIT_CHUNK_SECS", "0.05")
+    monkeypatch.setenv("PLAYER_COMMAND_POLL_SECS", "0.01")
+    fake = FakeClient(result=None)  # unanswered through the chunk
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_control", {"action": "pause"})
+    assert out["ok"] is True and out["id"] == "abc123"
+    assert out["decision"] == "pending"
+    assert out["poll"] is True
+    assert 9.0 < out["remaining_wait_secs"] <= 10.0
+    assert out["executed"] is None
+    assert "player_result" in out["note"]
+
+
+def test_player_result_answered_shape(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    monkeypatch.setenv("PLAYER_COMMAND_POLL_SECS", "0.01")
+    veto = {"id": "abc123", "kind": "approval", "decision": "other",
+            "other_kind": "no-instead", "text": "not now",
+            "executed": False, "answered_via": "wpf"}
+    fake = FakeClient(result=[None, veto])
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_result",
+                {"id": "abc123", "wait_secs": 5})
+    assert out["ok"] is True and out["id"] == "abc123"
+    assert out["decision"] == "other"
+    assert out["other_kind"] == "no-instead"
+    assert out["text"] == "not now" and out["executed"] is False
+    assert "veto" in out["note"] and "poll" not in out
+    polls = [c for c in fake.calls if c[1] == "/command/result"]
+    assert polls and all(c[2] == {"id": "abc123"} for c in polls)
+
+
+def test_player_result_still_pending_and_chunk_capped(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    monkeypatch.setenv("PLAYER_COMMAND_WAIT_CHUNK_SECS", "0.05")
+    monkeypatch.setenv("PLAYER_COMMAND_POLL_SECS", "0.01")
+    # unknown/expired ids look exactly like this upstream
+    # ({ok, result: null}) — pending, honestly, not unknown.
+    fake = FakeClient(result=None)
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_result",
+                {"id": "bogus123", "wait_secs": 10})
+    assert out["ok"] is True and out["id"] == "bogus123"
+    assert out["decision"] == "pending" and out["poll"] is True
+    assert 9.0 < out["remaining_wait_secs"] <= 10.0
+
+
+def test_player_result_malformed_id_surfaces_error(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    fake = FakeClient(result_error={"ok": False, "status": 400,
+                                    "error": "bad id"})
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_result",
+                {"id": "bad id!", "wait_secs": 10})
+    assert out["ok"] is False and out["status"] == 400
+    assert out["id"] == "bad id!"
+    assert out.get("decision") != "pending"

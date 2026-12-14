@@ -24,6 +24,15 @@ approval card (yes / no / other-with-text: "yes, and: ..." or
 command tools here wait for the answer — poll GET
 /command/result?id= with the command key every 2s, budget
 PLAYER_COMMAND_WAIT_SECS (default 120) — and return the decision.
+Waits are chunked (dec 14 ~14:52: a single tools/call held open
+~275s got cut upstream — json_response, no bytes flow while the
+server polls internally, so proxy/idle timeouts kill it): no
+single request waits longer than PLAYER_COMMAND_WAIT_CHUNK_SECS
+(default 100); if the budget remains unanswered the tool returns
+decision="pending", poll=true, id, remaining_wait_secs, and the
+caller keeps waiting via player_result(id, wait_secs) in further
+chunks. The bin/player.py helper auto-polls, so its callers still
+see plain blocking semantics.
 A veto is a normal result, not an error. player_ask posts an
 arbitrary __dialogue (text/choice/yes-no-other fields) and
 returns oz's answers. The gate only exists on the desktop
@@ -179,7 +188,13 @@ def build(client=None, library=None):
         "session. Only the desktop daemon gates — a command that "
         "lands on web/mobile executes there ungated and this wait "
         "ends decision='unknown' (target desktop for the gated "
-        "path). Delivery is by polling (~5s latency, longer if "
+        "path). Waits are chunked at ~100s per request (long "
+        "single requests get cut upstream): if the answer takes "
+        "longer this returns decision='pending' with poll=true, "
+        "the command id, and remaining_wait_secs — keep waiting "
+        "with player_result(id) until a non-pending decision. "
+        "(The bin/player.py helper auto-polls for you.) "
+        "Delivery is by polling (~5s latency, longer if "
         "the tab is backgrounded) and commands expire after 60s "
         "undelivered. A fresh page oz hasn't interacted with may "
         "block autoplay. Only on oz's ask.")
@@ -198,67 +213,47 @@ def build(client=None, library=None):
         except ValueError:
             return 2.0
 
+    def _chunk_secs():
+        """Max wait inside one tools/call (default 100s).
+
+        A request held open with no bytes flowing gets cut
+        upstream at ~275s (observed dec 14); 100s stays safely
+        under that and under typical proxy idle timeouts."""
+        try:
+            return max(0.01, float(os.environ.get(
+                "PLAYER_COMMAND_WAIT_CHUNK_SECS", "100")))
+        except ValueError:
+            return 100.0
+
     async def _wait_result(cmd_id, key, wait_secs):
         """Poll /command/result until answered or budget spent.
 
-        Returns the result dict, or None on timeout. Poll errors
-        (upstream hiccup, result endpoint not deployed yet) don't
-        abort the wait — the card may still be answered."""
+        Returns (result, None), (None, None) on timeout, or
+        (None, error_dict) on a permanent upstream refusal
+        (400 bad id / 401 / 403 — polling again won't fix it).
+        Transient poll errors (5xx, unreachable) don't abort the
+        wait — the card may still be answered. Note upstream
+        returns {ok, result: null} for unknown/expired ids
+        exactly as for unanswered ones; only a malformed id
+        400s, so unknown-vs-unanswered is indistinguishable."""
         deadline = time.monotonic() + wait_secs
         while True:
             data = await client.get(
                 "/command/result", params={"id": cmd_id},
                 headers={"authorization": "Bearer " + key})
             if isinstance(data, dict) and data.get("result"):
-                return data["result"]
+                return data["result"], None
+            if isinstance(data, dict) and data.get("ok") is False \
+                    and data.get("status") in (400, 401, 403):
+                return None, data
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return None
+                return None, None
             await asyncio.sleep(min(_poll_interval(), remaining))
 
-    async def _command(body, wait_secs=None):
-        key = os.environ.get("PLAYER_COMMAND_KEY", "")
-        if not key:
-            return {"ok": False, "status": 0,
-                    "error": "PLAYER_COMMAND_KEY not configured"}
-        posted = await client.post(
-            "/command", body,
-            headers={"authorization": "Bearer " + key})
-        if not isinstance(posted, dict) or not posted.get("ok") \
-                or not posted.get("id"):
-            return posted
-        if wait_secs is None:
-            wait_secs = _wait_budget()
-        merged = {"ok": True, "id": posted["id"]}
-        for extra in ("queued", "target"):
-            if extra in posted:
-                merged[extra] = posted[extra]
-        if wait_secs <= 0:
-            # fire-and-forget (view progress updates, view close):
-            # posted, not answered — say so instead of unknown.
-            merged.update({
-                "decision": "pending", "other_kind": None,
-                "text": None, "executed": None,
-                "note": "posted fire-and-forget (wait_secs=0); "
-                        "no interaction waited on.",
-            })
-            return merged
-        result = await _wait_result(posted["id"], key, wait_secs)
-        if result is None:
-            # honest unknown: web/mobile execute ungated and post
-            # no result; desktop may still be showing the card;
-            # or nobody picked the command up before it expired.
-            merged.update({
-                "decision": "unknown", "other_kind": None,
-                "text": None, "executed": None,
-                "note": ("no result within %gs — the command may "
-                         "have executed ungated on web/mobile, the "
-                         "approval card may still be unanswered on "
-                         "oz's desktop, or no session picked it up "
-                         "before it expired. executed is unknown, "
-                         "not false." % wait_secs),
-            })
-            return merged
+    def _merge_result(merged, result):
+        """Answered result -> merged tool result (shared by
+        _command and player_result so the shapes can't drift)."""
         merged.update({
             "decision": result.get("decision"),
             "other_kind": result.get("other_kind"),
@@ -294,6 +289,80 @@ def build(client=None, library=None):
         else:
             merged["note"] = "answered by oz."
         return merged
+
+    def _pending(merged, remaining_wait_secs):
+        """Chunk spent, budget remains: caller polls player_result."""
+        merged.update({
+            "decision": "pending", "poll": True,
+            "remaining_wait_secs": round(
+                max(0.0, remaining_wait_secs), 3),
+            "other_kind": None, "text": None, "executed": None,
+            "note": ("still waiting on oz — no single request "
+                     "waits longer than the ~%gs chunk (long "
+                     "requests get cut upstream). call "
+                     "player_result with this id to keep waiting; "
+                     "repeat until a non-pending decision."
+                     % _chunk_secs()),
+        })
+        return merged
+
+    def _unknown(merged, wait_secs):
+        # honest unknown: web/mobile execute ungated and post
+        # no result; desktop may still be showing the card;
+        # or nobody picked the command up before it expired.
+        merged.update({
+            "decision": "unknown", "other_kind": None,
+            "text": None, "executed": None,
+            "note": ("no result within %gs — the command may "
+                     "have executed ungated on web/mobile, the "
+                     "approval card may still be unanswered on "
+                     "oz's desktop, or no session picked it up "
+                     "before it expired. executed is unknown, "
+                     "not false." % wait_secs),
+        })
+        return merged
+
+    async def _command(body, wait_secs=None):
+        key = os.environ.get("PLAYER_COMMAND_KEY", "")
+        if not key:
+            return {"ok": False, "status": 0,
+                    "error": "PLAYER_COMMAND_KEY not configured"}
+        posted = await client.post(
+            "/command", body,
+            headers={"authorization": "Bearer " + key})
+        if not isinstance(posted, dict) or not posted.get("ok") \
+                or not posted.get("id"):
+            return posted
+        if wait_secs is None:
+            wait_secs = _wait_budget()
+        merged = {"ok": True, "id": posted["id"]}
+        for extra in ("queued", "target"):
+            if extra in posted:
+                merged[extra] = posted[extra]
+        if wait_secs <= 0:
+            # fire-and-forget (view progress updates, view close):
+            # posted, not answered — say so instead of unknown.
+            merged.update({
+                "decision": "pending", "other_kind": None,
+                "text": None, "executed": None,
+                "note": "posted fire-and-forget (wait_secs=0); "
+                        "no interaction waited on.",
+            })
+            return merged
+        started = time.monotonic()
+        chunk = min(wait_secs, _chunk_secs())
+        result, error = await _wait_result(posted["id"], key, chunk)
+        if result is not None:
+            return _merge_result(merged, result)
+        if error is not None:
+            merged["poll_error"] = error
+            return _unknown(merged, wait_secs)
+        remaining = wait_secs - (time.monotonic() - started)
+        if remaining > 0:
+            # budget remains past this chunk: hand back pending
+            # instead of holding the request open into the cut.
+            return _pending(merged, remaining)
+        return _unknown(merged, wait_secs)
 
     @mcp.tool(description=(
         "Play a specific track now on oz's la.playa session "
@@ -389,7 +458,12 @@ def build(client=None, library=None):
         "text}), plus decision/executed. A veto or counter-"
         "instruction in other text is a normal result — read it "
         "and adjust. timeout_secs default 300 (clamped 30-900); "
-        "on timeout decision='timeout', never silence. target "
+        "on timeout decision='timeout', never silence. The wait "
+        "is chunked (~100s per request): a slow answer returns "
+        "decision='pending', poll=true, id, remaining_wait_secs "
+        "— keep waiting with player_result(id) until a "
+        "non-pending decision (the bin/player.py helper "
+        "auto-polls). target "
         "defaults to desktop (the only session that renders "
         "dialogues). Nothing executes — the answers are the "
         "product."))
@@ -480,5 +554,43 @@ def build(client=None, library=None):
             "target": target or "desktop",
         }
         return await _command(payload, wait_secs=0)
+
+    @mcp.tool(description=(
+        "Keep waiting for the answer to a command/dialogue/view "
+        "whose tool call returned decision='pending' with "
+        "poll=true (chunked waits: no single request waits "
+        "longer than ~100s, long requests get cut upstream). "
+        "Polls the result channel for up to min(wait_secs, "
+        "chunk) and returns the same merged shape as the "
+        "original call when oz answers (decision/other_kind/"
+        "text/executed, answers for dialogues, kind='view' + "
+        "button/answers for views). Still unanswered: "
+        "decision='pending', poll=true, id — call again. "
+        "Upstream cannot tell an unknown/expired id from an "
+        "unanswered one (both result=null; results live 600s), "
+        "so a bogus id just stays pending — bound your total "
+        "wait by the original remaining_wait_secs. A malformed "
+        "id or bad credential returns the upstream error "
+        "instead of pending."))
+    async def player_result(id: str,
+                            wait_secs: float = 120) -> dict:
+        key = os.environ.get("PLAYER_COMMAND_KEY", "")
+        if not key:
+            return {"ok": False, "status": 0,
+                    "error": "PLAYER_COMMAND_KEY not configured"}
+        wait = max(0.0, float(wait_secs))
+        started = time.monotonic()
+        result, error = await _wait_result(
+            id, key, min(wait, _chunk_secs()))
+        if error is not None:
+            out = dict(error)
+            out.setdefault("ok", False)
+            out["id"] = id
+            return out
+        merged = {"ok": True, "id": id}
+        if result is not None:
+            return _merge_result(merged, result)
+        remaining = wait - (time.monotonic() - started)
+        return _pending(merged, remaining)
 
     return mcp
