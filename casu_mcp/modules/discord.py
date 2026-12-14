@@ -43,7 +43,7 @@ DESTRUCTIVE = ("DESTRUCTIVE write: only on oz's explicit ask in the "
 class DiscordAdminClient:
     """Hmac-signed client for the casu-discord-admin loopback service."""
 
-    def __init__(self, base=None, secret=None, timeout=30.0):
+    def __init__(self, base=None, secret=None, timeout=90.0):
         self.base = (base or os.environ.get(
             "DISCORD_ADMIN_BASE", "http://127.0.0.1:8023")).rstrip("/")
         self.secret = secret if secret is not None else os.environ.get(
