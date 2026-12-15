@@ -73,7 +73,7 @@ def test_surface_no_delete():
                      "player_playlist_remove", "player_play_track",
                      "player_queue", "player_control", "player_ask",
                      "player_view", "player_view_close",
-                     "player_result"]
+                     "player_result", "hub_update", "hub_reload"]
 
 
 def test_search_and_playlist_resolve():
@@ -424,3 +424,38 @@ def test_player_result_malformed_id_surfaces_error(monkeypatch):
     assert out["ok"] is False and out["status"] == 400
     assert out["id"] == "bad id!"
     assert out.get("decision") != "pending"
+
+
+def test_hub_update_shape_and_result(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    result = dict(APPROVED, action="update", phase="applying",
+                  detail="restarting into build 99")
+    fake = FakeClient(result=result)
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "hub_update", {"reason": "new build shipped"})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][1] == "/command"
+    assert posts[0][2] == {"cmd": "__hub", "action": "update",
+                           "reason": "new build shipped",
+                           "target": "desktop"}
+    assert out["decision"] == "yes" and out["executed"] is True
+    assert out["action"] == "update" and out["phase"] == "applying"
+    assert out["detail"] == "restarting into build 99"
+    assert "restarting" in out["note"]
+
+
+def test_hub_reload_veto_and_reason_cap(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    result = {"id": "abc123", "kind": "approval",
+              "decision": "other", "other_kind": "no-instead",
+              "text": "after this track", "executed": False,
+              "answered_via": "wpf"}
+    fake = FakeClient(result=result)
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "hub_reload", {"reason": "x" * 900})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][2]["action"] == "reload"
+    assert len(posts[0][2]["reason"]) == 500
+    assert out["executed"] is False
+    assert out["text"] == "after this track"
+    assert "vetoed" in out["note"]

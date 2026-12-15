@@ -48,6 +48,19 @@ mode (~14:17 immediate-mode): "replace" (default) redraws the
 panel; "append" composites blocks onto the existing surface
 (cap 24 daemon-side, oldest text drops, protected buttons/
 fields over cap refuse with an error result).
+
+Hub lifecycle (oz dec 15 2026 ~17:07): hub_update / hub_reload
+post __hub {action, reason} target=desktop. The daemon ALWAYS
+gates lifecycle behind an approval card (approval mode=auto
+and auto_approve never apply); on yes the shell executes in
+place -- self-update to latest edge (download+verify, restart
+ui+daemon, rollback on failure) or reload (manifests, config,
+keybinds, daemon config, no restart) -- and the result posts
+when the shell reports done, carrying action/detail (phase=
+"applying" for an update staged and restarting). Oz never
+touches the tray. Distinct from the manifest watcher, which
+only swaps presentation on file change and never triggers
+lifecycle.
 """
 import asyncio
 import os
@@ -261,7 +274,8 @@ def build(client=None, library=None):
             "executed": result.get("executed"),
         })
         for extra in ("kind", "answers", "answered_at", "answered_via",
-                      "view_id", "button", "at", "error"):
+                      "view_id", "button", "at", "error",
+                      "action", "detail", "phase"):
             if extra in result:
                 merged[extra] = result[extra]
         if merged.get("kind") == "view" and merged.get("error"):
@@ -283,6 +297,18 @@ def build(client=None, library=None):
         elif merged["decision"] == "timeout":
             merged["note"] = ("the card timed out unanswered; "
                               "nothing executed.")
+            if merged.get("detail"):
+                merged["note"] = merged["detail"]
+        elif merged.get("action") in ("update", "reload"):
+            merged["note"] = (
+                merged.get("detail")
+                or "hub %s done." % merged["action"])
+            if merged.get("phase") == "applying":
+                merged["note"] += (
+                    " the shell is restarting into the new "
+                    "build; give it a few seconds, then verify "
+                    "(e.g. hub_reload or player_now) instead "
+                    "of re-triggering update.")
         elif merged["other_kind"] == "yes-and":
             merged["note"] = ("approved with an addition — read "
                               "text and do that too.")
@@ -592,5 +618,54 @@ def build(client=None, library=None):
             return _merge_result(merged, result)
         remaining = wait - (time.monotonic() - started)
         return _pending(merged, remaining)
+
+    # -- hub lifecycle (oz dec 15 2026 ~17:07) -------------------
+    # explicit mcp-triggered update/reload in place. always
+    # approval-gated daemon-side; result carries detail.
+    HUB_NOTE = (
+        "An approval card appears on oz's machine (yes / no / "
+        "other) -- lifecycle always asks; approval auto mode "
+        "and auto_approve never apply. This tool waits "
+        "(chunked ~100s per request; decision='pending' + "
+        "poll=true means keep waiting with player_result(id)) "
+        "and returns decision/other_kind/text/executed plus "
+        "action/detail. A veto is a normal result -- read the "
+        "other text and adjust. reason (<=500 chars) is shown "
+        "on the card; say why. wait_secs default 600, clamped "
+        "30-900 (approval + download can take minutes). "
+        "Only on oz's ask or when he has authorized shipping "
+        "a build onto his machine.")
+
+    async def _hub(action, reason, wait_secs):
+        payload = {"cmd": "__hub", "action": action,
+                   "target": "desktop"}
+        if reason:
+            payload["reason"] = str(reason)[:500]
+        wait = min(900.0, max(30.0, float(wait_secs)))
+        return await _command(payload, wait_secs=wait)
+
+    @mcp.tool(description=(
+        "Update casu-deck/la.playa on oz's machine in place "
+        "to the latest edge build: download + sha256 verify, "
+        "restart ui + daemon into it, config/token preserved, "
+        "rollback if the new build dies. Oz never touches "
+        "the tray. On approval the result returns when the "
+        "update is staged and restarting (phase='applying', "
+        "detail names the builds) or immediately if already "
+        "current / the check or download failed (executed "
+        "says which). " + HUB_NOTE))
+    async def hub_update(reason: Optional[str] = None,
+                         wait_secs: float = 600) -> dict:
+        return await _hub("update", reason, wait_secs)
+
+    @mcp.tool(description=(
+        "Reload casu-deck on oz's machine in place without "
+        "restarting: interface manifests (validate-whole, "
+        "last-good stays on invalid), config, keybinds, and "
+        "daemon config. Result detail lists each part. "
+        + HUB_NOTE))
+    async def hub_reload(reason: Optional[str] = None,
+                         wait_secs: float = 600) -> dict:
+        return await _hub("reload", reason, wait_secs)
 
     return mcp
