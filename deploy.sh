@@ -130,8 +130,11 @@ for name, src, key in copies:
 # TACITUS_BOWNSER_TOKEN (Dec 16, f29): tacitus per-user token for
 # the bownser drive api; twin is api_token in bownser users.json on
 # the cloudzy box, installed blind box-to-box, never printed.
-# BOUNCER_MCP_TOKEN (Dec 11): dedicated bearer the hub bouncer
-# api accepts for casu-mcp; twin lives in hub vercel env.
+# BOUNCER_MCP_TOKEN (Dec 11; repointed Dec 16 vercel-exit):
+# dedicated bearer the bownser daemon api accepts for casu-mcp
+# (acts as oz); twin is BOWNSER_MCP_TOKEN in the daemon .env.
+# BOWNSER_API_BASE: api-host base shared by bouncer + tacitus
+# modules (default https://api.casuconsulto.click/bownser).
 # MCP_PASSCODE_HASH: sha256 of oz's DASHBOARD passcode, seeded Dec 11
 # from the dashboard's DASHBOARD_UI_PASSCODE_HASH (vercel config env).
 # NOT copied from the tasks env: tasks/bidipoqo carry a different
@@ -150,8 +153,11 @@ for name in preserve:
 # pass through any other pre-existing keys (future modules)
 known = {"MCP_BEARER_TOKEN", "LOCAL_AGENT_RELAY_KEY",
          "VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "VAPID_SUBJECT"} | {c[0] for c in copies} | set(preserve)
+# dec 16 vercel-exit: BOUNCER_API_BASE pointed at hardchats
+# vercel; nothing reads it now, drop it instead of passing through.
+drop = {"BOUNCER_API_BASE"}
 for k, v in existing.items():
-    if k not in known:
+    if k not in known and k not in drop:
         lines.append("%s=%s" % (k, v))
 
 open("/home/ubuntu/casu-mcp/.env", "w").write("\n".join(lines) + "\n")

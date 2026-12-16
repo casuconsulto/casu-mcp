@@ -1,20 +1,21 @@
-"""Bouncer module — oz's IRC presence (hardchats backend).
+"""Bouncer module — oz's IRC presence (bownser api host).
 
-Endpoint: POST https://mcp.casuconsulto.click/bouncer. Upstream: the
-hardchats bouncer API (hardchats.casuconsulto.click/api/bouncer/*, KV-backed log +
-outbox the cloudzy daemon drains), authenticated with the dedicated
-BOUNCER_MCP_TOKEN held server-side (Dec 11, 2026; distinct from the
-daemon's BOUNCER_API_TOKEN and the UI passcode session, so revoking
-MCP access touches neither).
+Endpoint: POST https://mcp.casuconsulto.click/bouncer. Upstream:
+the bownser daemon api (https://api.casuconsulto.click/bownser/*,
+dec 16 2026 vercel-exit — previously hardchats
+/api/bouncer/* on vercel/kv), authenticated with the dedicated
+BOUNCER_MCP_TOKEN held server-side (twin: BOWNSER_MCP_TOKEN in
+the daemon .env; acts as oz in bownser, revocable without
+touching the passcode session, machine token, or per-user
+tokens).
 
 Oz's shape for this surface: predominantly read-only. bouncer_send
 exists for the rare explicit ask and posts as oz, in his nick,
-indistinguishable from him typing — the tool description carries the
-guardrails cold.
-
-Tag rule (oz, Dec 11, 2026 ~18:46 CST: "anything you ever send
-should include the tacitus tag"): every sent message ends with
-" -- tacitus", enforced here in code, not left to the caller.
+indistinguishable from him typing — the tool description carries
+the guardrails cold. No "-- tacitus" tag (oz dec 16 2026,
+superseding dec 11): tacitus has his own persistently connected
+bownser user/nick — tacitus speaking as himself goes through
+the tacitus module, not oz's nick.
 """
 import re
 from typing import Optional
@@ -23,9 +24,7 @@ from fastmcp import FastMCP
 
 from ..clients import PropertyClient
 
-MAX_SEND_CHARS = 500  # matches hub MAX_TEXT / IRC line sanity
-TACITUS_TAG = " -- tacitus"  # oz's rule: every send carries it
-MAX_SEARCH_CHANNELS = 20
+MAX_SEND_CHARS = 500  # irc line sanity; overlong rejects, never truncates
 _TARGET_RE = re.compile(r"^[#&][A-Za-z0-9_\-\[\]\\`^{}|]{1,50}$|"
                         r"^[A-Za-z0-9_\-\[\]\\`^{}|]{1,32}$")
 
@@ -38,101 +37,106 @@ SEND_GUARDRAILS = (
     "reply to anyone on his behalf unprompted, never send bulk or "
     "follow-up messages. One message per call, single line, max "
     "500 chars. DM targets only when oz named that person. If oz "
-    "asked you to draft but not send, do not call this. Every "
-    "message sent ends with the tag ' -- tacitus' (oz's rule, "
-    "Dec 11, 2026) — the server appends it if missing and "
-    "truncates the body, never the tag, to fit the cap.")
-
-
-def apply_tacitus_tag(text):
-    """Return text ending with TACITUS_TAG, within MAX_SEND_CHARS.
-
-    Idempotent: an existing trailing tag is kept, never doubled.
-    Overlong bodies are truncated (then rstripped) so the tag
-    always survives intact.
-    """
-    body = text.strip()
-    if body.endswith(TACITUS_TAG.strip()):
-        body = body[: -len(TACITUS_TAG.strip())].rstrip()
-    budget = MAX_SEND_CHARS - len(TACITUS_TAG)
-    body = body[:budget].rstrip()
-    return body + TACITUS_TAG if body else TACITUS_TAG.strip()
+    "asked you to draft but not send, do not call this. Tacitus "
+    "speaking as himself uses tacitus_send (own nick), not this.")
 
 
 def build(client=None):
     """Return the bouncer FastMCP instance (mounted at /bouncer)."""
     client = client or PropertyClient(
-        "BOUNCER_API_BASE", "https://hardchats.casuconsulto.click",
+        "BOWNSER_API_BASE", "https://api.casuconsulto.click/bownser",
         "BOUNCER_MCP_TOKEN")
     mcp = FastMCP("casu-bouncer")
 
+    async def _conversation(channel):
+        """Resolve #chan/nick to oz's conversation id via /status.
+
+        The daemon owns user/server truth (irc:<user>:<server>:
+        <channel>); asking beats hardcoding a server that may move.
+        Returns (conversation_id, error_dict_or_None).
+        """
+        status = await client.get("/status")
+        if status.get("ok") is False:
+            return None, status
+        user = status.get("user") or "oz"
+        server = status.get("server") or ""
+        if not server:
+            return None, {"ok": False, "status": 502,
+                          "error": "bownser status has no server"}
+        return "irc:%s:%s:%s" % (user, server, channel), None
+
     async def _channels() -> dict:
-        status = await client.get("/api/bouncer/status")
-        boot = await client.get("/api/bouncer/messages")
+        status = await client.get("/status")
         if status.get("ok") is False:
             return status
+        convs = await client.get("/conversations")
+        if convs.get("ok") is False:
+            return convs
+        rows = convs.get("conversations", [])
         return {
             "ok": True,
-            "channels": status.get("channels", []),
-            "ui_conversations": boot.get("channels", []),
-            "status": status.get("status"),
+            "channels": [c["channel"] for c in rows if not c.get("dm")],
+            "ui_conversations": [c["channel"] for c in rows
+                                 if c.get("ui")],
+            "conversations": rows,
+            "status": status,
         }
 
     @mcp.tool(description=(
         "IRC conversations oz's bouncer is in: daemon channel list, "
         "the hardchats UI conversation list (channels + DMs oz "
-        "opened), and daemon heartbeat status. Read-only."))
+        "opened), full conversation rows, and daemon status. "
+        "Read-only."))
     async def bouncer_channels() -> dict:
         return await _channels()
 
     @mcp.tool(description=(
         "Recent messages in one IRC channel (#chan) or DM (bare "
-        "nick), oldest first, up to limit (max 200; the log keeps "
-        "the last 500 per conversation). Read-only."))
+        "nick), oldest first, up to limit (max 200), from the "
+        "bownser archive (tail-imported within seconds). "
+        "Read-only."))
     async def bouncer_history(channel: str, limit: int = 50) -> dict:
         limit = max(1, min(limit, 200))
-        data = await client.get("/api/bouncer/messages", params={
-            "channel": channel, "limit": limit})
+        conv, err = await _conversation(channel)
+        if err:
+            return err
+        data = await client.get("/history", params={
+            "conversation": conv, "limit": limit})
         if data.get("ok") is False:
             return data
-        return {"ok": True, "channel": data.get("channel", channel),
+        return {"ok": True, "channel": channel,
+                "conversation": conv,
                 "count": len(data.get("messages", [])),
                 "messages": data.get("messages", [])}
 
     @mcp.tool(description=(
-        "Substring search (case-insensitive) over recent IRC "
-        "history. Bounded scan: last 200 messages per conversation, "
-        "up to 20 conversations — one channel if named, else every "
-        "daemon channel + UI conversation. Matches text and nick. "
+        "Substring search (case-insensitive) over oz's IRC "
+        "archive via the bownser api: one channel/DM if named, "
+        "else every conversation. Matches text and nick. "
         "Read-only."))
     async def bouncer_search(query: str,
                              channel: Optional[str] = None,
                              limit: int = 50) -> dict:
-        limit = max(1, min(limit, 200))
+        limit = max(1, min(limit, 100))
+        if not (query or "").strip():
+            return {"ok": False, "status": 400,
+                    "error": "empty query"}
+        params = {"q": query, "limit": limit}
         if channel:
-            targets = [channel]
-        else:
-            listed = await _channels()
-            if listed.get("ok") is False:
-                return listed
-            targets = list(dict.fromkeys(
-                listed["channels"] + listed["ui_conversations"]
-            ))[:MAX_SEARCH_CHANNELS]
-        needle = query.lower()
-        matches = []
-        for target in targets:
-            data = await client.get("/api/bouncer/messages", params={
-                "channel": target, "limit": 200})
-            for msg in data.get("messages", []):
-                hay = ((msg.get("text") or "") + " "
-                       + (msg.get("nick") or "")).lower()
-                if needle in hay:
-                    matches.append({"channel": target, **msg})
-        matches.sort(key=lambda m: m.get("ts") or 0)
+            conv, err = await _conversation(channel)
+            if err:
+                return err
+            params["conversation"] = conv
+        data = await client.get("/search", params=params)
+        if data.get("ok") is False:
+            return data
+        matches = sorted(data.get("results", []),
+                         key=lambda m: m.get("ts") or 0)
         return {"ok": True, "query": query,
-                "searched": targets,
-                "count": len(matches[-limit:]),
-                "matches": matches[-limit:]}
+                "searched": [channel] if channel
+                else ["all conversations"],
+                "count": len(matches),
+                "matches": matches}
 
     @mcp.tool(description=SEND_GUARDRAILS)
     async def bouncer_send(channel: str, message: str) -> dict:
@@ -147,10 +151,14 @@ def build(client=None):
         if "\n" in text or "\r" in text:
             return {"ok": False, "status": 400,
                     "error": "one single-line message per call"}
-        # Tag rule enforced server-side; overlong bodies truncate,
-        # the tag never does.
-        text = apply_tacitus_tag(text)
-        return await client.post("/api/bouncer/send", {
-            "channel": target, "text": text, "kind": "message"})
+        if len(text) > MAX_SEND_CHARS:
+            return {"ok": False, "status": 400,
+                    "error": "message over %d chars" % MAX_SEND_CHARS}
+        conv, err = await _conversation(target)
+        if err:
+            return err
+        # exact wording, untagged (oz dec 16 2026)
+        return await client.post("/send", {
+            "conversation": conv, "text": text})
 
     return mcp
