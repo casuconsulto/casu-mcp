@@ -31,6 +31,14 @@ Storage is in-memory on purpose: entries live minutes, and a restart
 dropping the mailbox is the fail-closed outcome (pending proposals
 expire unanswered; oz re-asks). Nothing here is worth persisting.
 
+Signed self-update proposals (phase 2b.2) ride the same mailbox:
+proposal.kind is "grant" or "update" (absent = grant, back-compat);
+unknown kinds are refused at the door so a future kind never renders
+as a grant by accident. The relay still validates no signatures and
+stores the payload unchanged; the page renders from canonical bytes
+(action="update") and the agent verifies the signed kind inside the
+answer (answer kinds stay approval/denial here).
+
 Web push (phase 2b.1 slice B): on a NEW proposal the relay also sends
 a web-push notification to every registered subscription so oz's phone
 buzzes instead of him having to notice. Push is a doorbell, not a
@@ -417,6 +425,68 @@ def _truncate(text, limit):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def _expiry_text(payload):
+    expires_at = payload.get("expires_at")
+    if not isinstance(expires_at, str):
+        return ""
+    try:
+        dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return "expires %s utc" % dt.astimezone(
+            timezone.utc).strftime("%H:%M")
+    except ValueError:
+        return "expires " + _truncate(expires_at, 32)
+
+
+def _approval_url(payload):
+    url = payload.get("approval_url")
+    if not (isinstance(url, str)
+            and (url == APPROVE_ORIGIN
+                 or url.startswith(APPROVE_ORIGIN + "/"))):
+        url = "%s/?request=%s" % (APPROVE_ORIGIN,
+                                  payload.get("request_id", ""))
+    return url
+
+
+def _clean_version(value):
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(ch for ch in value.strip() if ord(ch) > 0x20)
+    return _truncate(cleaned, 64)
+
+
+def _update_push_payload(payload, prop):
+    """doorbell for a signed self-update proposal: version in the
+    title, expiry + from-version + rollback flag in the body, tap
+    opens the approval page. summary only; canonical bytes on the
+    page are what oz actually signs."""
+    version = _clean_version(prop.get("version")) or "?"
+    title = "local-agent update v%s proposed" % version
+    parts = []
+    expiry = _expiry_text(payload)
+    if expiry:
+        parts.append(expiry)
+    current = _clean_version(prop.get("current_version"))
+    if current:
+        parts.append("from v%s" % current)
+    if prop.get("rollback"):
+        parts.append("rollback/downgrade")
+    changelog = prop.get("changelog")
+    if isinstance(changelog, str) and changelog.strip():
+        parts.append(_truncate(" ".join(changelog.split()), 120))
+    node = payload.get("node_id")
+    if isinstance(node, str) and node.strip():
+        parts.append(_truncate(node.strip(), 40))
+    return {
+        "title": _truncate(title, 120),
+        "body": _truncate(" · ".join(parts), 280),
+        "url": _approval_url(payload),
+        "request_id": payload.get("request_id"),
+        "expires_at": payload.get("expires_at"),
+    }
+
+
 def _push_payload(payload):
     """Notification payload for a proposal: scope summary + expiry in
     the body, approval url as the tap target. Defensive about shapes:
@@ -424,6 +494,8 @@ def _push_payload(payload):
     bug must never break the doorbell, let alone the proposal."""
     prop = payload.get("proposal")
     prop = prop if isinstance(prop, dict) else {}
+    if prop.get("kind") == "update":
+        return _update_push_payload(payload, prop)
     parts = []
     for label in ("verbs", "tools"):
         values = prop.get(label)
@@ -448,27 +520,13 @@ def _push_payload(payload):
     if isinstance(reason, str) and reason.strip():
         parts.append("reason: " + _truncate(reason.strip(), 100))
     expires_at = payload.get("expires_at")
-    expiry = ""
-    if isinstance(expires_at, str):
-        try:
-            dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            expiry = "expires %s utc" % dt.astimezone(
-                timezone.utc).strftime("%H:%M")
-        except ValueError:
-            expiry = "expires " + _truncate(expires_at, 32)
+    expiry = _expiry_text(payload)
     body = " · ".join(([expiry] if expiry else []) + parts)
     node = payload.get("node_id")
     title = "approval requested"
     if isinstance(node, str) and node.strip():
         title += " · " + _truncate(node.strip(), 40)
-    url = payload.get("approval_url")
-    if not (isinstance(url, str)
-            and (url == APPROVE_ORIGIN
-                 or url.startswith(APPROVE_ORIGIN + "/"))):
-        url = "%s/?request=%s" % (APPROVE_ORIGIN,
-                                  payload.get("request_id", ""))
+    url = _approval_url(payload)
     return {
         "title": title,
         "body": _truncate(body, 280),
@@ -568,6 +626,17 @@ async def agent_post_proposal(request):
     request_id = payload.get("request_id")
     if not isinstance(request_id, str) or not _ID_RE.match(request_id):
         return _err("request_id required", 400)
+    # kind lives in the proposal summary; absent = grant (payloads
+    # predating 2b.2). a top-level kind, if the agent ever sends one,
+    # must agree. unknown kinds refuse here rather than rendering as
+    # a grant downstream. payload itself passes through unchanged.
+    prop = payload.get("proposal")
+    kinds = [payload.get("kind"),
+             prop.get("kind") if isinstance(prop, dict) else None]
+    kinds = [k for k in kinds if k is not None]
+    if any(k not in ("grant", "update") for k in kinds) \
+            or len(set(kinds)) > 1:
+        return _err("proposal kind must be grant or update", 400)
     deadline = _parse_expiry(payload)
     if deadline is None:
         return _err("expires_at missing, past, or too far out", 400)
