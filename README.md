@@ -61,7 +61,15 @@ records there. one door, many rooms, and every room has its own lock.
   live minutes, a restart dropping them fails closed. Key provisioning: the
   deploy-generated key is a placeholder; at enrollment the agent generates its
   own key (installer prints it once) and that value replaces
-  `LOCAL_AGENT_RELAY_KEY` in the box `.env` + restart.
+  `LOCAL_AGENT_RELAY_KEY` in the box `.env` + restart. Web push doorbell
+  (phase 2b.1 slice B, dec 16 2026): on a new proposal (not re-posts) the
+  relay sends a VAPID/aes128gcm push (scope summary + expiry + approval url)
+  to subscriptions the approval page registered with a one-time code the
+  agent posts by hash (`/push/code`, `/page/push/subscribe`,
+  `/page/push/vapid-public-key`, `DELETE /push/subscriptions` revokes all).
+  Subscriptions persist in `state/local-agent-push-subscriptions.json`
+  (mode 600; config-like, unlike the in-memory mailbox); VAPID keys are
+  generated once into `.env` by deploy.sh and preserved.
 
 ## endpoints
 

@@ -18,6 +18,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 
 echo "== rsync code =="
 ssh -i "$KEY" -o StrictHostKeyChecking=accept-new "$BOX" "mkdir -p $REMOTE"
+# state/ excluded (and --delete cannot reach it): oauth.db plus the
+# relay push subscriptions file (state/local-agent-push-
+# subscriptions.json, mode 600) live there and must survive deploys.
 rsync -az --delete \
   --exclude .venv/ --exclude __pycache__/ --exclude .git/ \
   --exclude deploy.sh --exclude .env --exclude state/ \
@@ -38,11 +41,13 @@ REMOTE_EOF
 echo "== .env (assembled on the box, nothing printed) =="
 ssh -i "$KEY" "$BOX" bash -s <<'REMOTE_EOF'
 set -euo pipefail
-python3 - <<'PYEOF'
+# venv python, not system python3: vapid keygen below needs
+# cryptography (requirements.txt, installed in the venv step above).
+/home/ubuntu/casu-mcp/venv/bin/python - <<'PYEOF'
 # Preserve the MCP bearer across deploys (generate once). Property
 # tokens are copied from each property's own .env on this box.
 # Values are never printed.
-import os, secrets
+import base64, os, secrets
 
 def parse_env(path):
     out = {}
@@ -68,6 +73,41 @@ lines.append("MCP_BEARER_TOKEN=" + bearer)
 # credential; leaking it mints nothing.
 relay_key = existing.get("LOCAL_AGENT_RELAY_KEY") or ("relay_" + secrets.token_hex(32))
 lines.append("LOCAL_AGENT_RELAY_KEY=%s" % relay_key)
+
+# web-push vapid keypair for the relay doorbell (phase 2b.1 slice B,
+# relay.py): base64url raw P-256 (private 32-byte scalar, public
+# 65-byte uncompressed point), same naming/format as hardchats.
+# Generated once here, preserved across deploys — regenerating would
+# silently kill every existing subscription, so a lone private key
+# gets its public half re-derived instead of replaced. Never printed.
+def _b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+vapid_priv = existing.get("VAPID_PRIVATE_KEY", "")
+vapid_pub = existing.get("VAPID_PUBLIC_KEY", "")
+if vapid_priv and vapid_pub:
+    vapid_state = "preserved"
+else:
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding, PublicFormat)
+    if vapid_priv:
+        raw = base64.urlsafe_b64decode(
+            vapid_priv + "=" * (-len(vapid_priv) % 4))
+        key = ec.derive_private_key(int.from_bytes(raw, "big"),
+                                    ec.SECP256R1())
+        vapid_state = "public re-derived"
+    else:
+        key = ec.generate_private_key(ec.SECP256R1())
+        vapid_priv = _b64url(
+            key.private_numbers().private_value.to_bytes(32, "big"))
+        vapid_state = "generated"
+    vapid_pub = _b64url(key.public_key().public_bytes(
+        Encoding.X962, PublicFormat.UncompressedPoint))
+lines.append("VAPID_PRIVATE_KEY=%s" % vapid_priv)
+lines.append("VAPID_PUBLIC_KEY=%s" % vapid_pub)
+lines.append("VAPID_SUBJECT=%s" % (
+    existing.get("VAPID_SUBJECT") or "https://approve.casuconsulto.click"))
 
 # property token copies: (env name here, source .env, source key)
 copies = [
@@ -104,16 +144,18 @@ for name in preserve:
         print("warning: %s missing from .env, not preserved" % name)
 
 # pass through any other pre-existing keys (future modules)
-known = {"MCP_BEARER_TOKEN", "LOCAL_AGENT_RELAY_KEY"} | {c[0] for c in copies} | set(preserve)
+known = {"MCP_BEARER_TOKEN", "LOCAL_AGENT_RELAY_KEY",
+         "VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "VAPID_SUBJECT"} | {c[0] for c in copies} | set(preserve)
 for k, v in existing.items():
     if k not in known:
         lines.append("%s=%s" % (k, v))
 
 open("/home/ubuntu/casu-mcp/.env", "w").write("\n".join(lines) + "\n")
 os.chmod("/home/ubuntu/casu-mcp/.env", 0o600)
-print(".env written, mode 600; bearer %s; relay key %s" %
+print(".env written, mode 600; bearer %s; relay key %s; vapid %s" %
       ("preserved" if "MCP_BEARER_TOKEN" in existing else "generated",
-       "preserved" if "LOCAL_AGENT_RELAY_KEY" in existing else "generated"))
+       "preserved" if "LOCAL_AGENT_RELAY_KEY" in existing else "generated",
+       vapid_state))
 PYEOF
 REMOTE_EOF
 
@@ -154,5 +196,8 @@ echo "caddy validated + reloaded"
 REMOTE_EOF
 
 echo "== smoke test (loopback on box; public needs DNS) =="
-ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s http://127.0.0.1:8007/.well-known/oauth-authorization-server; echo; curl -s http://127.0.0.1:8007/.well-known/oauth-protected-resource; echo; curl -s -o /dev/null -w "relay agent route, wrong key: %{http_code}\n" -H "authorization: Bearer wrong" "http://127.0.0.1:8007/local-agent/relay/v1/revocations?node_id=smoke"; curl -s -o /dev/null -w "relay page route, unknown id: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/proposals/req-smoke-none'
+# push subscribe smoke uses the P-256 generator point as a shape-valid
+# p256dh (public constant, not a real subscription) + a bad code, so
+# it must 404 without storing anything.
+ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s http://127.0.0.1:8007/.well-known/oauth-authorization-server; echo; curl -s http://127.0.0.1:8007/.well-known/oauth-protected-resource; echo; curl -s -o /dev/null -w "relay agent route, wrong key: %{http_code}\n" -H "authorization: Bearer wrong" "http://127.0.0.1:8007/local-agent/relay/v1/revocations?node_id=smoke"; curl -s -o /dev/null -w "relay page route, unknown id: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/proposals/req-smoke-none; curl -s -o /dev/null -w "relay push vapid-public-key: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/push/vapid-public-key; curl -s -o /dev/null -w "relay push subscribe, bad code: %{http_code}\n" -X POST http://127.0.0.1:8007/local-agent/relay/v1/page/push/subscribe -H "content-type: application/json" -d "{\"code\":\"smoke-bad-code\",\"subscription\":{\"endpoint\":\"https://push.example.test/smoke\",\"keys\":{\"p256dh\":\"BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\",\"auth\":\"AAAAAAAAAAAAAAAAAAAAAA\"}}}"; curl -s -o /dev/null -w "relay push code, wrong key: %{http_code}\n" -X POST -H "authorization: Bearer wrong" -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/local-agent/relay/v1/push/code'
 echo "deploy done"
