@@ -17,7 +17,7 @@ from starlette.applications import Starlette
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
-from . import oauth, relay, token_minter
+from . import deck_cards, oauth, relay, token_minter
 from .auth import BearerAuthMiddleware
 from .modules import (bouncer, cads, discord, gigglebitch, kinesys,
                       player, pond, tacitus, tasks, up)
@@ -172,7 +172,10 @@ def build_app(properties=None):
         # local-agent phone-approval relay mailbox (relay.py, phase 2b
         # slice 2): untrusted transport, agent bearer relay key on agent
         # routes, signature-gated page routes for approve.casuconsulto.click.
-    ] + relay.routes(), lifespan=lifespan)
+        # casu-deck card mailbox (deck_cards.py, dec 16): daemon
+        # live/resolved posts id-bound, phone routes passcode-session
+        # gated inside; shares relay push subscriptions.
+    ] + relay.routes() + deck_cards.routes(), lifespan=lifespan)
     return BearerAuthMiddleware(PropertyDispatcher(app, sub_apps))
 
 

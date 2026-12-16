@@ -70,6 +70,20 @@ records there. one door, many rooms, and every room has its own lock.
   Subscriptions persist in `state/local-agent-push-subscriptions.json`
   (mode 600; config-like, unlike the in-memory mailbox); VAPID keys are
   generated once into `.env` by deploy.sh and preserved.
+- **deck cards** (`casu_mcp/deck_cards.py`, dec 16 2026): phone surface for
+  casu-deck approval/dialogue cards at `/deck-cards/v1/*`, not an MCP
+  property. Contract: laplaya-remote/docs/phone-approvals.md. The player
+  module registers an expected card in-process for gateable commands
+  (playback, `__hub`, `__dialogue`); the daemon posts live/resolved by
+  command id (id-bound, unauthenticated — no new laptop credential), first
+  live rings the relay's web-push doorbell with a `?deck=<phone_id>` deep
+  link (summary only). The approve PWA logs in with the dashboard passcode
+  (`MCP_PASSCODE_HASH`) for a ~12h HMAC session bearer
+  (`DECK_CARD_SESSION_SECRET`, deploy-generated once, preserved; either
+  unset = phone routes 503 fail-closed, live/resolved still record, no
+  push). Phone answers/pauses forward server-side over the player command
+  channel as `__phone_answer`/`__phone_pause` (target desktop, hash-bound;
+  the daemon arbitrates first-answer-wins). In-memory like the relay.
 
 ## endpoints
 

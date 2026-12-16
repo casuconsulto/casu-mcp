@@ -51,7 +51,11 @@ class BearerAuthMiddleware:
                  # local-agent relay (relay.py): agent routes check their
                  # own bearer relay key, page routes are signature-gated
                  # agent-side; the chassis bearer must not gate either.
-                 public_prefixes=("/local-agent/relay/v1/",)):
+                 # deck cards (deck_cards.py): daemon live/resolved posts
+                 # are id-bound, phone routes check their own passcode
+                 # session inside.
+                 public_prefixes=("/local-agent/relay/v1/",
+                                  "/deck-cards/v1/")):
         self.app = app
         self.public_paths = set(public_paths)
         self.public_prefixes = tuple(public_prefixes)

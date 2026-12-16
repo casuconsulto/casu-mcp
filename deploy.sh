@@ -74,6 +74,15 @@ lines.append("MCP_BEARER_TOKEN=" + bearer)
 relay_key = existing.get("LOCAL_AGENT_RELAY_KEY") or ("relay_" + secrets.token_hex(32))
 lines.append("LOCAL_AGENT_RELAY_KEY=%s" % relay_key)
 
+# deck-card phone session secret (deck_cards.py, dec 16): HMAC key
+# for the approve PWA's passcode-login session bearer. Generated
+# once here, preserved across deploys (regenerating would log the
+# phone out; harmless but pointless). Never printed. Unset on the
+# box = deck phone routes 503 fail-closed; MCP_PASSCODE_HASH
+# (preserved below) is the other half of that gate.
+deck_secret = existing.get("DECK_CARD_SESSION_SECRET") or secrets.token_hex(32)
+lines.append("DECK_CARD_SESSION_SECRET=%s" % deck_secret)
+
 # web-push vapid keypair for the relay doorbell (phase 2b.1 slice B,
 # relay.py): base64url raw P-256 (private 32-byte scalar, public
 # 65-byte uncompressed point), same naming/format as hardchats.
@@ -152,6 +161,7 @@ for name in preserve:
 
 # pass through any other pre-existing keys (future modules)
 known = {"MCP_BEARER_TOKEN", "LOCAL_AGENT_RELAY_KEY",
+         "DECK_CARD_SESSION_SECRET",
          "VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "VAPID_SUBJECT"} | {c[0] for c in copies} | set(preserve)
 # dec 16 vercel-exit: BOUNCER_API_BASE pointed at hardchats
 # vercel; nothing reads it now, drop it instead of passing through.
@@ -162,9 +172,10 @@ for k, v in existing.items():
 
 open("/home/ubuntu/casu-mcp/.env", "w").write("\n".join(lines) + "\n")
 os.chmod("/home/ubuntu/casu-mcp/.env", 0o600)
-print(".env written, mode 600; bearer %s; relay key %s; vapid %s" %
+print(".env written, mode 600; bearer %s; relay key %s; deck secret %s; vapid %s" %
       ("preserved" if "MCP_BEARER_TOKEN" in existing else "generated",
        "preserved" if "LOCAL_AGENT_RELAY_KEY" in existing else "generated",
+       "preserved" if "DECK_CARD_SESSION_SECRET" in existing else "generated",
        vapid_state))
 PYEOF
 REMOTE_EOF
@@ -206,8 +217,11 @@ echo "caddy validated + reloaded"
 REMOTE_EOF
 
 echo "== smoke test (loopback on box; public needs DNS) =="
+# deck smoke: unauthenticated phone list must 401 (passcode session
+# gate inside deck_cards.py; 503 instead if MCP_PASSCODE_HASH went
+# missing), live post for an unregistered id must 404.
 # push subscribe smoke uses the P-256 generator point as a shape-valid
 # p256dh (public constant, not a real subscription) + a bad code, so
 # it must 404 without storing anything.
-ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s http://127.0.0.1:8007/.well-known/oauth-authorization-server; echo; curl -s http://127.0.0.1:8007/.well-known/oauth-protected-resource; echo; curl -s -o /dev/null -w "relay agent route, wrong key: %{http_code}\n" -H "authorization: Bearer wrong" "http://127.0.0.1:8007/local-agent/relay/v1/revocations?node_id=smoke"; curl -s -o /dev/null -w "relay page route, unknown id: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/proposals/req-smoke-none; curl -s -o /dev/null -w "relay push vapid-public-key: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/push/vapid-public-key; curl -s -o /dev/null -w "relay push subscribe, bad code: %{http_code}\n" -X POST http://127.0.0.1:8007/local-agent/relay/v1/page/push/subscribe -H "content-type: application/json" -d "{\"code\":\"smoke-bad-code\",\"subscription\":{\"endpoint\":\"https://push.example.test/smoke\",\"keys\":{\"p256dh\":\"BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\",\"auth\":\"AAAAAAAAAAAAAAAAAAAAAA\"}}}"; curl -s -o /dev/null -w "relay push code, wrong key: %{http_code}\n" -X POST -H "authorization: Bearer wrong" -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/local-agent/relay/v1/push/code'
+ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s http://127.0.0.1:8007/.well-known/oauth-authorization-server; echo; curl -s http://127.0.0.1:8007/.well-known/oauth-protected-resource; echo; curl -s -o /dev/null -w "relay agent route, wrong key: %{http_code}\n" -H "authorization: Bearer wrong" "http://127.0.0.1:8007/local-agent/relay/v1/revocations?node_id=smoke"; curl -s -o /dev/null -w "relay page route, unknown id: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/proposals/req-smoke-none; curl -s -o /dev/null -w "relay push vapid-public-key: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/push/vapid-public-key; curl -s -o /dev/null -w "relay push subscribe, bad code: %{http_code}\n" -X POST http://127.0.0.1:8007/local-agent/relay/v1/page/push/subscribe -H "content-type: application/json" -d "{\"code\":\"smoke-bad-code\",\"subscription\":{\"endpoint\":\"https://push.example.test/smoke\",\"keys\":{\"p256dh\":\"BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\",\"auth\":\"AAAAAAAAAAAAAAAAAAAAAA\"}}}"; curl -s -o /dev/null -w "relay push code, wrong key: %{http_code}\n" -X POST -H "authorization: Bearer wrong" -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/local-agent/relay/v1/push/code; curl -s -o /dev/null -w "deck cards list, unauthenticated: %{http_code}\n" http://127.0.0.1:8007/deck-cards/v1/cards; curl -s -o /dev/null -w "deck live post, unknown id: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/deck-cards/v1/cards/smoke-unknown/live'
 echo "deploy done"

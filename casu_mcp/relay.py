@@ -568,11 +568,12 @@ async def _send_one(sub, body_bytes, keys, ttl):
         return sub["endpoint"], None
 
 
-async def _fan_out(payload):
-    """Best-effort doorbell for a new proposal. Runs as a background
-    task: push latency/failure must never touch the proposal post
-    (the agent's relay client times out at 5s). Dead subscriptions
-    (404/410 from the push service) are pruned and persisted."""
+async def _fan_out_payload(note, ttl):
+    """Best-effort doorbell: encrypt ``note`` (a ready notification
+    payload dict) to every subscription. Runs as a background task:
+    push latency/failure must never touch the post that triggered
+    it. Dead subscriptions (404/410 from the push service) are
+    pruned and persisted."""
     try:
         keys = _vapid_keys()
         if keys is None:
@@ -580,12 +581,7 @@ async def _fan_out(payload):
         subs = list(_load_subs())
         if not subs:
             return
-        body = json.dumps(_push_payload(payload)).encode()
-        deadline = _parse_expiry(payload)
-        ttl = 300
-        if deadline is not None:
-            ttl = max(60, min(3600, int(deadline - GRACE_SECONDS
-                                        - now_fn())))
+        body = json.dumps(note).encode()
         results = await asyncio.gather(
             *(_send_one(sub, body, keys, ttl) for sub in subs))
         dead = {endpoint for endpoint, status in results
@@ -600,6 +596,34 @@ async def _fan_out(payload):
                             exc_info=True)
     except Exception:
         log.warning("web push fan-out failed", exc_info=True)
+
+
+async def _fan_out(payload):
+    """Doorbell for a new local-agent proposal (payload composed
+    here from the proposal summary; ttl from its expiry)."""
+    deadline = _parse_expiry(payload)
+    ttl = 300
+    if deadline is not None:
+        ttl = max(60, min(3600, int(deadline - GRACE_SECONDS
+                                    - now_fn())))
+    await _fan_out_payload(_push_payload(payload), ttl)
+
+
+def schedule_push_payload(payload_dict, ttl=300):
+    """Public doorbell for sibling mailboxes (deck_cards.py): send
+    a ready notification payload {title, body, url, request_id,
+    expires_at} to the same subscriptions/VAPID keys, in the
+    background. Summary + deep link only — callers must not put
+    answers or secrets in the payload. No-op without a running
+    loop or when push is unconfigured."""
+    try:
+        task = asyncio.get_running_loop().create_task(
+            _fan_out_payload(payload_dict,
+                             max(60, min(3600, int(ttl)))))
+    except RuntimeError:
+        return
+    _push_tasks.add(task)
+    task.add_done_callback(_push_tasks.discard)
 
 
 def _schedule_push(payload):

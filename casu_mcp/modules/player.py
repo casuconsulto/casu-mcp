@@ -85,6 +85,7 @@ from typing import Literal, Optional
 import httpx
 from fastmcp import FastMCP
 
+from .. import deck_cards
 from ..clients import PropertyClient
 
 BASE = os.environ.get("PLAYER_API_BASE",
@@ -227,6 +228,54 @@ def build(client=None, library=None):
         "undelivered. A fresh page oz hasn't interacted with may "
         "block autoplay. Only on oz's ask.")
 
+    # -- phone approvals (deck_cards.py) -------------------------
+    # Gateable = can park an approval/dialogue card daemon-side:
+    # playback commands, hub lifecycle, __dialogue. Diagnostics
+    # (read-only, ungated by oz's call), views, and read-only
+    # tools never register. An explicit web/mobile target never
+    # gates either; omitted/session-id targets might land on the
+    # desktop daemon, so they register (expected entries that
+    # never go live are swept, unseen).
+    GATEABLE_CMDS = frozenset({
+        "play-track", "queue", "play", "pause", "toggle", "stop",
+        "next", "prev", "seek", "volume", "mute", "shuffle",
+        "repeat", "__hub", "__dialogue",
+    })
+
+    async def _post_phone_command(cmd, args):
+        """deck_cards poster: forward __phone_answer/__phone_pause
+        over the command channel, targeted at desktop, with the
+        command key read at call time. wait_secs=0 semantics: post
+        only, never wait for a result (neither verb posts one; the
+        card's own result posts with answered_via "phone"). Args
+        ride both nested under "args" and flattened, matching the
+        flat shape every other command post here uses."""
+        key = os.environ.get("PLAYER_COMMAND_KEY", "")
+        if not key:
+            return {"ok": False, "status": 0,
+                    "error": "PLAYER_COMMAND_KEY not configured"}
+        body = {"cmd": cmd, "args": args, "target": "desktop"}
+        body.update(args)
+        return await client.post(
+            "/command", body,
+            headers={"authorization": "Bearer " + key})
+
+    deck_cards.set_command_poster(_post_phone_command)
+
+    def _register_expected_card(body, command_id):
+        cmd = body.get("cmd")
+        if cmd not in GATEABLE_CMDS:
+            return
+        if body.get("target") in ("web", "mobile"):
+            return
+        summary = cmd
+        if cmd == "__hub" and body.get("action"):
+            summary = "__hub %s" % body["action"]
+        detail = body.get("title") or body.get("reason")
+        if isinstance(detail, str) and detail.strip():
+            summary = "%s: %s" % (summary, detail.strip())
+        deck_cards.register_expected(command_id, cmd, summary)
+
     def _wait_budget():
         try:
             return max(0.0, float(
@@ -288,6 +337,13 @@ def build(client=None, library=None):
             "text": result.get("text"),
             "executed": result.get("executed"),
         })
+        # phone-approvals backstop: a seen result resolves the deck
+        # entry if the daemon's resolved post hasn't (first wins;
+        # no-op for commands that never registered a card).
+        if merged.get("id"):
+            deck_cards.mark_resolved(
+                merged["id"], via=result.get("answered_via"),
+                decision=result.get("decision"))
         for extra in ("kind", "answers", "answered_at", "answered_via",
                       "view_id", "button", "at", "error",
                       "action", "detail", "phase", "diagnostics"):
@@ -387,6 +443,7 @@ def build(client=None, library=None):
         if not isinstance(posted, dict) or not posted.get("ok") \
                 or not posted.get("id"):
             return posted
+        _register_expected_card(body, posted["id"])
         if wait_secs is None:
             wait_secs = _wait_budget()
         merged = {"ok": True, "id": posted["id"]}
