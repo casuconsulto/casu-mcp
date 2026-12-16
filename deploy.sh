@@ -127,6 +127,9 @@ for name, src, key in copies:
 # (Dec 11, installed by the player chat; send-only command credential).
 # DISCORD_ADMIN_HMAC_SECRET (Dec 14): shared with casu-discord-admin's
 # env on this box (loopback :8010); twin installed there at its deploy.
+# TACITUS_BOWNSER_TOKEN (Dec 16, f29): tacitus per-user token for
+# the bownser drive api; twin is api_token in bownser users.json on
+# the cloudzy box, installed blind box-to-box, never printed.
 # BOUNCER_MCP_TOKEN (Dec 11): dedicated bearer the hub bouncer
 # api accepts for casu-mcp; twin lives in hub vercel env.
 # MCP_PASSCODE_HASH: sha256 of oz's DASHBOARD passcode, seeded Dec 11
@@ -136,7 +139,8 @@ for name, src, key in copies:
 # "same passcode as the dashboard" — copying tasks broke consent.
 preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "PLAYER_COMMAND_KEY", "MCP_PASSCODE_HASH",
-            "BOUNCER_MCP_TOKEN", "DISCORD_ADMIN_HMAC_SECRET", "DISCORD_ADMIN_BASE"]
+            "BOUNCER_MCP_TOKEN", "DISCORD_ADMIN_HMAC_SECRET", "DISCORD_ADMIN_BASE",
+            "TACITUS_BOWNSER_TOKEN", "BOWNSER_API_BASE"]
 for name in preserve:
     if existing.get(name):
         lines.append("%s=%s" % (name, existing[name]))
