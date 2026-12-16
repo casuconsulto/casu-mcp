@@ -4,8 +4,12 @@ The relay is untrusted transport: these tests pin the mailbox contract
 (local-agent relay.go), the agent/page auth split, expiry, and caps.
 Signature verification is the agent's job and is tested there.
 """
+import base64
 import hashlib
+import json
 import os
+import stat
+import time
 from datetime import datetime, timedelta, timezone
 
 os.environ["MCP_BEARER_TOKEN"] = "test-bearer"
@@ -214,3 +218,331 @@ def test_no_listing():
     with client() as c:
         assert c.get(P + "/page/proposals", headers=PAGE).status_code in (404, 405)
         assert c.get(P + "/proposals", headers=AGENT).status_code in (404, 405)
+
+
+# --- web push (phase 2b.1 slice B) ----------------------------------------
+
+from cryptography.hazmat.primitives import hashes as _hashes
+from cryptography.hazmat.primitives.asymmetric import ec as _ec
+from cryptography.hazmat.primitives.asymmetric.utils import (
+    encode_dss_signature as _encode_dss)
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+from cryptography.hazmat.primitives.serialization import (
+    Encoding as _Encoding, PublicFormat as _PublicFormat)
+
+
+def _b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _unb64url(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _pub_bytes(key):
+    return key.public_key().public_bytes(
+        _Encoding.X962, _PublicFormat.UncompressedPoint)
+
+
+@pytest.fixture
+def push_env(tmp_path, monkeypatch):
+    """vapid keypair + tmp subscription state file, per test."""
+    priv = _ec.generate_private_key(_ec.SECP256R1())
+    monkeypatch.setenv("VAPID_PRIVATE_KEY", _b64url(
+        priv.private_numbers().private_value.to_bytes(32, "big")))
+    monkeypatch.setenv("VAPID_PUBLIC_KEY", _b64url(_pub_bytes(priv)))
+    monkeypatch.delenv("VAPID_SUBJECT", raising=False)
+    state = tmp_path / "push-subscriptions.json"
+    monkeypatch.setenv("LOCAL_AGENT_PUSH_STATE", str(state))
+    relay._reset_for_tests()
+    yield {"vapid_priv": priv, "state": state}
+    relay._reset_for_tests()
+
+
+def make_subscription(endpoint="https://push.example.test/send/abc123"):
+    receiver = _ec.generate_private_key(_ec.SECP256R1())
+    auth = os.urandom(16)
+    sub = {"endpoint": endpoint,
+           "keys": {"p256dh": _b64url(_pub_bytes(receiver)),
+                    "auth": _b64url(auth)}}
+    return sub, receiver, auth
+
+
+def register_code(c, code="abcde-fghjk", minutes=5):
+    payload = {
+        "code_hash": hashlib.sha256(
+            code.replace("-", "").replace(" ", "").lower()
+            .encode()).hexdigest(),
+        "expires_at": rfc3339(datetime.now(timezone.utc)
+                              + timedelta(minutes=minutes)),
+    }
+    return c.post(P + "/push/code", json=payload, headers=AGENT)
+
+
+def subscribe(c, code, sub):
+    return c.post(P + "/page/push/subscribe",
+                  json={"code": code, "subscription": sub}, headers=PAGE)
+
+
+def wait_for(predicate, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def decrypt_push(body, receiver, auth):
+    """receiver side of RFC 8291 aes128gcm, mirroring _push.js."""
+    salt, rs = body[:16], int.from_bytes(body[16:20], "big")
+    assert rs == 4096
+    key_len = body[20]
+    sender_pub = body[21:21 + key_len]
+    ciphertext = body[21 + key_len:]
+    sender_key = _ec.EllipticCurvePublicKey.from_encoded_point(
+        _ec.SECP256R1(), sender_pub)
+    shared = receiver.exchange(_ec.ECDH(), sender_key)
+    ikm = relay._hkdf_expand(
+        relay._hkdf_extract(auth, shared),
+        b"WebPush: info\x00" + _pub_bytes(receiver) + sender_pub, 32)
+    prk = relay._hkdf_extract(salt, ikm)
+    cek = relay._hkdf_expand(prk, b"Content-Encoding: aes128gcm\x00", 16)
+    nonce = relay._hkdf_expand(prk, b"Content-Encoding: nonce\x00", 12)
+    plaintext = _AESGCM(cek).decrypt(nonce, ciphertext, None)
+    assert plaintext[-1] == 0x02  # last-record delimiter
+    return json.loads(plaintext[:-1])
+
+
+def test_push_code_and_subscribe_flow(push_env):
+    sub, _, _ = make_subscription()
+    with client() as c:
+        # agent route needs the relay key; bad hash/expiry refused
+        assert c.post(P + "/push/code", json={}).status_code == 401
+        assert register_code(c).status_code == 200
+        bad = {"code_hash": "xyz", "expires_at": rfc3339(
+            datetime.now(timezone.utc) + timedelta(minutes=5))}
+        assert c.post(P + "/push/code", json=bad,
+                      headers=AGENT).status_code == 400
+        assert register_code(c, code="stale-code1",
+                             minutes=-5).status_code == 400
+        # wrong code and (later) reused code: same 404, same error
+        r = subscribe(c, "wrong-code1", sub)
+        assert r.status_code == 404
+        wrong_error = r.json()["error"]
+        # malformed subscription: 400, and does not burn the code
+        bad_sub = {"endpoint": "http://push.example.test/x",
+                   "keys": sub["keys"]}
+        assert subscribe(c, "abcde-fghjk", bad_sub).status_code == 400
+        # right code, typed with different case/spacing: stored
+        r = subscribe(c, "ABCDE FGHJK", sub)
+        assert r.status_code == 200
+        assert r.headers["access-control-allow-origin"] == \
+            "https://approve.casuconsulto.click"
+        # single use
+        r = subscribe(c, "abcde-fghjk", sub)
+        assert r.status_code == 404 and r.json()["error"] == wrong_error
+    # persisted mode 600, survives a cache reset (restart)
+    state = push_env["state"]
+    assert stat.S_IMODE(os.stat(state).st_mode) == 0o600
+    assert json.loads(state.read_text())["subscriptions"] == [sub]
+    relay._reset_for_tests()
+    assert relay._load_subs() == [sub]
+
+
+def test_push_code_expiry(push_env, monkeypatch):
+    sub, _, _ = make_subscription()
+    with client() as c:
+        assert register_code(c).status_code == 200
+        real_now = relay.now_fn
+        monkeypatch.setattr(relay, "now_fn", lambda: real_now() + 6 * 60)
+        assert subscribe(c, "abcde-fghjk", sub).status_code == 404
+
+
+def test_push_subscribe_validation_and_rate_limit(push_env):
+    sub, _, _ = make_subscription()
+    variants = [
+        {"endpoint": "https://push.example.test/x"},  # no keys
+        {"endpoint": "https://user:pw@push.example.test/x",
+         "keys": sub["keys"]},
+        {"endpoint": sub["endpoint"],
+         "keys": {"p256dh": _b64url(b"\x04" + b"\x00" * 64),
+                  "auth": sub["keys"]["auth"]}},  # not a curve point
+        {"endpoint": sub["endpoint"],
+         "keys": {"p256dh": sub["keys"]["p256dh"],
+                  "auth": _b64url(b"short")}},
+        {"endpoint": sub["endpoint"],
+         "keys": {"p256dh": "!!!not-base64!!!",
+                  "auth": sub["keys"]["auth"]}},
+    ]
+    with client() as c:
+        register_code(c)
+        for bad in variants:
+            assert subscribe(c, "abcde-fghjk", bad).status_code == 400
+        # code still good after shape failures
+        assert subscribe(c, "abcde-fghjk", sub).status_code == 200
+        # subscribe bucket: 20/min per IP (5 + 1 above, then bad codes)
+        codes = [subscribe(c, "nope-nope1", sub).status_code
+                 for _ in range(20)]
+        assert codes[13] == 404 and codes[-1] == 429
+
+
+def test_vapid_public_key_endpoint(push_env, monkeypatch):
+    with client() as c:
+        r = c.get(P + "/page/push/vapid-public-key", headers=PAGE)
+        assert r.status_code == 200
+        assert r.json()["public_key"] == os.environ["VAPID_PUBLIC_KEY"]
+        assert len(_unb64url(r.json()["public_key"])) == 65
+        assert r.headers["access-control-allow-origin"] == \
+            "https://approve.casuconsulto.click"
+        # unconfigured: fail closed, proposals unaffected
+        monkeypatch.delenv("VAPID_PRIVATE_KEY")
+        monkeypatch.delenv("VAPID_PUBLIC_KEY")
+        assert c.get(P + "/page/push/vapid-public-key",
+                     headers=PAGE).status_code == 503
+        assert c.post(P + "/proposals", json=proposal_payload(),
+                      headers=AGENT).status_code == 200
+
+
+def test_push_on_new_proposal_not_on_repost(push_env, monkeypatch):
+    sub, receiver, auth = make_subscription()
+    sent = []
+
+    async def transport(endpoint, headers, body):
+        sent.append((endpoint, headers, body))
+        return 201
+
+    monkeypatch.setattr(relay, "push_transport", transport)
+    payload = proposal_payload()
+    payload["proposal"] = {
+        "id": "grant-1", "verbs": ["D", "E"], "tools": ["exec"],
+        "paths": [r"C:\Users\oz\docs", r"C:\Users\oz\music",
+                  r"C:\Users\oz\secret"],
+        "reason": "tidy the docs folder", "hard_delete": True,
+    }
+    with client() as c:
+        register_code(c)
+        assert subscribe(c, "abcde-fghjk", sub).status_code == 200
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(sent) == 1)
+        # re-post of the same request_id must not re-buzz
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        time.sleep(0.3)
+        assert len(sent) == 1
+        # a genuinely new proposal pushes again
+        other = proposal_payload("req-20261215-180500-z9y8x7")
+        assert c.post(P + "/proposals", json=other,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(sent) == 2)
+
+    endpoint, headers, body = sent[0]
+    assert endpoint == sub["endpoint"]
+    assert headers["Content-Encoding"] == "aes128gcm"
+    assert headers["Urgency"] == "high"
+    assert 60 <= int(headers["TTL"]) <= 3600
+    # vapid jwt: signed by the env key, aud = push service origin
+    auth_header = headers["Authorization"]
+    assert auth_header.startswith("vapid t=")
+    jwt, _, k = auth_header[len("vapid t="):].partition(", k=")
+    assert k == os.environ["VAPID_PUBLIC_KEY"]
+    head, claims, sig = jwt.split(".")
+    assert json.loads(_unb64url(head)) == {"typ": "JWT", "alg": "ES256"}
+    claims = json.loads(_unb64url(claims))
+    assert claims["aud"] == "https://push.example.test"
+    assert claims["sub"] == "https://approve.casuconsulto.click"
+    assert claims["exp"] > time.time()
+    raw_sig = _unb64url(sig)
+    der = _encode_dss(int.from_bytes(raw_sig[:32], "big"),
+                      int.from_bytes(raw_sig[32:], "big"))
+    push_env["vapid_priv"].public_key().verify(
+        der, ("%s.%s" % (head, jwt.split(".")[1])).encode(),
+        _ec.ECDSA(_hashes.SHA256()))
+    # payload decrypts receiver-side and carries scope + expiry + url
+    note = decrypt_push(body, receiver, auth)
+    assert note["request_id"] == payload["request_id"]
+    assert note["url"] == payload["approval_url"]
+    assert note["expires_at"] == payload["expires_at"]
+    assert "flyusa-32" in note["title"]
+    for fragment in ("expires ", "verbs D,E", "tools exec",
+                     r"C:\Users\oz\docs", "(+1 more)", "hard delete",
+                     "reason: tidy the docs folder"):
+        assert fragment in note["body"], note["body"]
+
+
+def test_push_prunes_dead_and_failures_do_not_block(push_env, monkeypatch):
+    sub, _, _ = make_subscription()
+    sent = []
+
+    async def gone(endpoint, headers, body):
+        sent.append(endpoint)
+        return 410
+
+    monkeypatch.setattr(relay, "push_transport", gone)
+    with client() as c:
+        register_code(c)
+        subscribe(c, "abcde-fghjk", sub)
+        assert c.post(P + "/proposals", json=proposal_payload(),
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: json.loads(
+            push_env["state"].read_text())["subscriptions"] == [])
+
+        # transport blowing up: proposal still 200, sub kept
+        register_code(c, code="second-code")
+        subscribe(c, "second-code", sub)
+
+        async def boom(endpoint, headers, body):
+            sent.append(endpoint)
+            raise RuntimeError("push service unreachable")
+
+        monkeypatch.setattr(relay, "push_transport", boom)
+        assert c.post(P + "/proposals",
+                      json=proposal_payload("req-boom-1"),
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(sent) == 2)
+        time.sleep(0.2)
+        assert json.loads(push_env["state"].read_text())[
+            "subscriptions"] == [sub]
+
+
+def test_delete_subscriptions_revokes_all(push_env, monkeypatch):
+    sub, _, _ = make_subscription()
+    sent = []
+
+    async def transport(endpoint, headers, body):
+        sent.append(endpoint)
+        return 201
+
+    monkeypatch.setattr(relay, "push_transport", transport)
+    with client() as c:
+        register_code(c)
+        subscribe(c, "abcde-fghjk", sub)
+        register_code(c, code="later-code1")  # outstanding at revoke
+        assert c.delete(P + "/push/subscriptions").status_code == 401
+        r = c.delete(P + "/push/subscriptions", headers=AGENT)
+        assert r.status_code == 200 and r.json()["removed"] == 1
+        assert json.loads(push_env["state"].read_text())[
+            "subscriptions"] == []
+        # the pre-revoke code cannot quietly re-add a subscription
+        assert subscribe(c, "later-code1", sub).status_code == 404
+        # and proposals no longer push anywhere
+        assert c.post(P + "/proposals", json=proposal_payload(),
+                      headers=AGENT).status_code == 200
+        time.sleep(0.3)
+        assert sent == []
+
+
+def test_push_payload_summary_is_bounded():
+    payload = proposal_payload()
+    payload["proposal"] = {
+        "verbs": ["W"], "paths": ["C:\\" + "x" * 500],
+        "reason": "y" * 500,
+    }
+    note = relay._push_payload(payload)
+    assert len(note["body"]) <= 280
+    assert note["body"].startswith("expires ")
+    # approval_url off-origin is replaced, never relayed into a push
+    payload["approval_url"] = "https://evil.example.test/?request=x"
+    note = relay._push_payload(payload)
+    assert note["url"].startswith("https://approve.casuconsulto.click/")
