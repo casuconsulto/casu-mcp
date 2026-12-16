@@ -546,3 +546,138 @@ def test_push_payload_summary_is_bounded():
     payload["approval_url"] = "https://evil.example.test/?request=x"
     note = relay._push_payload(payload)
     assert note["url"].startswith("https://approve.casuconsulto.click/")
+
+
+# --- signed self-update proposals (phase 2b.2) -----------------------------
+
+def update_payload(request_id="req-update-1", minutes=5, rollback=False):
+    payload = proposal_payload(request_id, minutes=minutes)
+    payload["proposal"] = {
+        "kind": "update", "version": "0.3.3-phase2b2",
+        "current_version": "0.3.2-phase2b1",
+        "url": "https://github.com/ozmos343/local-agent/releases/"
+               "download/v0.3.3-phase2b2/local-agent-windows-amd64.zip",
+        "zip_sha256": "bb" * 32, "exe_sha256": "aa" * 32,
+        "changelog": "drill", "rollback": rollback,
+    }
+    payload["canonical_bytes"] = '{"action":"update"}'
+    payload["path_normalization"] = "windows"
+    return payload
+
+
+def test_update_proposal_round_trip_unchanged():
+    payload = update_payload()
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        r = c.get(P + f"/page/proposals/{rid}", headers=PAGE)
+        assert r.status_code == 200
+        body = r.json()
+        assert body.pop("answered") is False
+        assert body == payload  # mailbox passes it through unchanged
+        # approval answer kind is unchanged at the relay; the signed
+        # update kind inside the message is the agent's to verify.
+        msg = {"kind": "approval", "request_id": rid,
+               "update": {"action": "update", "version": "0.3.3-phase2b2"},
+               "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response", json=msg,
+                      headers=PAGE).status_code == 200
+        r = c.get(P + f"/proposals/{rid}/response", headers=AGENT)
+        assert r.status_code == 200 and r.json() == msg
+        # denial likewise
+        msg = {"kind": "denial", "request_id": rid, "denial_text": "no",
+               "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response", json=msg,
+                      headers=PAGE).status_code == 200
+        # a bare "update" answer kind is not a relay answer kind
+        r = c.post(P + f"/page/proposals/{rid}/response",
+                   json={"kind": "update", "request_id": rid}, headers=PAGE)
+        assert r.status_code == 400
+
+
+def test_proposal_kind_validation():
+    with client() as c:
+        # absent kind = grant (back-compat), explicit grant ok
+        assert c.post(P + "/proposals", json=proposal_payload("req-k1"),
+                      headers=AGENT).status_code == 200
+        grant = proposal_payload("req-k2")
+        grant["proposal"]["kind"] = "grant"
+        assert c.post(P + "/proposals", json=grant,
+                      headers=AGENT).status_code == 200
+        # unknown kind refused, nothing stored
+        bad = update_payload("req-k3")
+        bad["proposal"]["kind"] = "exec"
+        r = c.post(P + "/proposals", json=bad, headers=AGENT)
+        assert r.status_code == 400
+        assert c.get(P + "/page/proposals/req-k3",
+                     headers=PAGE).status_code == 404
+        # non-string kind refused
+        bad2 = update_payload("req-k4")
+        bad2["proposal"]["kind"] = 7
+        assert c.post(P + "/proposals", json=bad2,
+                      headers=AGENT).status_code == 400
+        # top-level kind disagreeing with summary refused
+        bad3 = update_payload("req-k5")
+        bad3["kind"] = "grant"
+        assert c.post(P + "/proposals", json=bad3,
+                      headers=AGENT).status_code == 400
+
+
+def test_update_push_payload_text():
+    payload = update_payload()
+    note = relay._push_payload(payload)
+    assert note["title"] == "local-agent update v0.3.3-phase2b2 proposed"
+    assert note["body"].startswith("expires ")
+    assert "from v0.3.2-phase2b1" in note["body"]
+    assert "drill" in note["body"]
+    assert note["url"] == payload["approval_url"]
+    assert note["request_id"] == payload["request_id"]
+    assert note["expires_at"] == payload["expires_at"]
+    # rollback is named in the doorbell
+    note = relay._push_payload(update_payload(rollback=True))
+    assert "rollback/downgrade" in note["body"]
+    # off-origin approval_url never relayed into a push
+    payload["approval_url"] = "https://evil.example.test/?request=x"
+    note = relay._push_payload(payload)
+    assert note["url"].startswith("https://approve.casuconsulto.click/")
+    # hostile summary shapes stay bounded and never crash the doorbell
+    payload = update_payload()
+    payload["proposal"]["version"] = "9" * 500 + "\n<script>"
+    payload["proposal"]["changelog"] = "y" * 500
+    note = relay._push_payload(payload)
+    assert len(note["title"]) <= 120 and len(note["body"]) <= 280
+    assert "\n" not in note["title"]
+
+
+def test_update_push_on_new_not_on_repost_restart_rebuzzes(push_env, monkeypatch):
+    sub, receiver, auth = make_subscription()
+    sent = []
+
+    async def transport(endpoint, headers, body):
+        sent.append((endpoint, headers, body))
+        return 201
+
+    monkeypatch.setattr(relay, "push_transport", transport)
+    payload = update_payload()
+    with client() as c:
+        register_code(c)
+        assert subscribe(c, "abcde-fghjk", sub).status_code == 200
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(sent) == 1)
+        note = decrypt_push(sent[0][2], receiver, auth)
+        assert note["title"] == \
+            "local-agent update v0.3.3-phase2b2 proposed"
+        assert note["url"] == payload["approval_url"]
+        # re-post: no re-buzz
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        time.sleep(0.3)
+        assert len(sent) == 1
+        # restart (mailbox forgotten, subscriptions persist): the
+        # agent's re-post is a new entry again, one buzz.
+        relay._proposals.clear()
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(sent) == 2)
