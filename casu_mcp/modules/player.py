@@ -61,6 +61,21 @@ when the shell reports done, carrying action/detail (phase=
 touches the tray. Distinct from the manifest watcher, which
 only swaps presentation on file change and never triggers
 lifecycle.
+
+Remote diagnostics (oz dec 16 2026 00:28): hub_diagnostics
+posts __diagnostics {log_lines, audit_limit, errors_only}
+target=desktop. Read-only and deliberately NOT approval-gated
+-- oz authorized remote error querying, so no card appears on
+his machine and nothing executes. The daemon answers with
+kind="diagnostics" and a diagnostics payload (schema
+casu-deck-diagnostics/v1: daemon/shell/approval/boots/logs/
+recent_errors), redacted daemon-side and capped at 80KB; the
+client-side clamps here are sanity only, the daemon cap is
+authoritative. If the daemon is down no result ever posts, so
+the wait ends decision="unknown" -- that is an unknown/stale
+signal (daemon offline, or no desktop session picked the
+command up before expiry), never evidence the machine is
+healthy or error-free.
 """
 import asyncio
 import os
@@ -275,10 +290,23 @@ def build(client=None, library=None):
         })
         for extra in ("kind", "answers", "answered_at", "answered_via",
                       "view_id", "button", "at", "error",
-                      "action", "detail", "phase"):
+                      "action", "detail", "phase", "diagnostics"):
             if extra in result:
                 merged[extra] = result[extra]
-        if merged.get("kind") == "view" and merged.get("error"):
+        if merged.get("kind") == "diagnostics" and merged.get("error"):
+            merged["note"] = ("the daemon could not collect "
+                              "diagnostics — error says why. "
+                              "read-only query; no approval card "
+                              "was shown and nothing executed.")
+        elif merged.get("kind") == "diagnostics":
+            merged["note"] = ("read-only diagnostics from oz's "
+                              "desktop daemon — no approval card "
+                              "was shown and nothing executed "
+                              "(oz authorized remote error "
+                              "querying dec 16). payload is "
+                              "redacted daemon-side; read "
+                              "recent_errors/logs first.")
+        elif merged.get("kind") == "view" and merged.get("error"):
             merged["note"] = ("the daemon refused the view — "
                               "error says why (e.g. append over "
                               "the 24-block cap with protected "
@@ -667,5 +695,69 @@ def build(client=None, library=None):
     async def hub_reload(reason: Optional[str] = None,
                          wait_secs: float = 600) -> dict:
         return await _hub("reload", reason, wait_secs)
+
+    # -- remote diagnostics (oz dec 16 2026 00:28) ---------------
+    # read-only error/state query against the desktop daemon.
+    # NO approval card: oz explicitly authorized remote error
+    # querying, and nothing executes. daemon redacts + caps the
+    # payload at 80KB; clamps here are client-side sanity only.
+    @mcp.tool(description=(
+        "Read-only diagnostics from casu-deck/la.playa on oz's "
+        "machine: daemon/shell/approval/boots state, recent log "
+        "lines, and recent errors (schema "
+        "casu-deck-diagnostics/v1, redacted daemon-side, "
+        "<=80KB), returned as kind='diagnostics' with the "
+        "payload under diagnostics. NO approval card appears "
+        "and nothing executes — oz authorized remote error "
+        "querying (dec 16), unlike every other command tool "
+        "here. log_lines default 60 (clamped 0-500), "
+        "audit_limit default 30 (clamped 0-200), "
+        "errors_only=true filters logs to errors. Waits "
+        "chunked (~100s per request; decision='pending' + "
+        "poll=true means keep waiting with player_result(id)); "
+        "wait_secs default 120, clamped 5-300. If the daemon "
+        "is down nothing answers and this ends "
+        "decision='unknown' — an unknown/stale signal, NOT "
+        "evidence the machine is healthy or error-free. Only "
+        "on oz's ask or when debugging an error he reported."))
+    async def hub_diagnostics(log_lines: int = 60,
+                              audit_limit: int = 30,
+                              errors_only: bool = False,
+                              wait_secs: float = 120) -> dict:
+        payload = {
+            "cmd": "__diagnostics",
+            "log_lines": min(500, max(0, int(log_lines))),
+            "audit_limit": min(200, max(0, int(audit_limit))),
+            "errors_only": bool(errors_only),
+            "target": "desktop",
+        }
+        wait = min(300.0, max(5.0, float(wait_secs)))
+        out = await _command(payload, wait_secs=wait)
+        # _command's generic pending/unknown notes talk about an
+        # approval card / ungated execution; neither applies to
+        # a read-only, card-less query — say what actually
+        # happened (waiting on the daemon, or daemon down).
+        if isinstance(out, dict) and out.get("decision") == "pending" \
+                and out.get("poll"):
+            out["note"] = (
+                "still waiting on oz's desktop daemon — no "
+                "approval card is involved (read-only query); "
+                "the wait just chunked at ~%gs so no single "
+                "request is held open into the upstream cut. "
+                "call player_result with this id to keep "
+                "waiting; repeat until a non-pending decision."
+                % _chunk_secs())
+        elif isinstance(out, dict) \
+                and out.get("decision") == "unknown":
+            out["note"] = (
+                "no diagnostics result within %gs — the "
+                "desktop daemon is likely down/offline, or no "
+                "desktop session picked the command up before "
+                "it expired. treat this as an unknown/stale "
+                "signal, not evidence the machine is healthy "
+                "or error-free. nothing executed: this query "
+                "is read-only and shows no approval card."
+                % wait)
+        return out
 
     return mcp

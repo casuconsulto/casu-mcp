@@ -73,7 +73,8 @@ def test_surface_no_delete():
                      "player_playlist_remove", "player_play_track",
                      "player_queue", "player_control", "player_ask",
                      "player_view", "player_view_close",
-                     "player_result", "hub_update", "hub_reload"]
+                     "player_result", "hub_update", "hub_reload",
+                     "hub_diagnostics"]
 
 
 def test_search_and_playlist_resolve():
@@ -459,3 +460,95 @@ def test_hub_reload_veto_and_reason_cap(monkeypatch):
     assert out["executed"] is False
     assert out["text"] == "after this track"
     assert "vetoed" in out["note"]
+
+
+DIAGNOSTICS = {
+    "schema": "casu-deck-diagnostics/v1",
+    "daemon": {"version": "test", "uptime_secs": 42},
+    "shell": {"build": "test"},
+    "approval": {"mode": "ask"},
+    "boots": [{"at": "iso", "result": "ok"}],
+    "logs": ["boot ok", "error: boom"],
+    "recent_errors": [{"at": "iso", "error": "boom"}],
+}
+
+DIAG_RESULT = {"id": "abc123", "kind": "diagnostics",
+               "decision": None, "other_kind": None, "text": None,
+               "executed": False, "diagnostics": DIAGNOSTICS}
+
+
+def test_hub_diagnostics_shape_and_passthrough(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    fake = FakeClient(result=DIAG_RESULT)
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "hub_diagnostics", {})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][1] == "/command"
+    assert posts[0][2] == {"cmd": "__diagnostics", "log_lines": 60,
+                           "audit_limit": 30, "errors_only": False,
+                           "target": "desktop"}
+    assert posts[0][3] == {"authorization": "Bearer test-key"}
+    assert out["ok"] is True and out["kind"] == "diagnostics"
+    assert out["diagnostics"] == DIAGNOSTICS
+    assert out["executed"] is False
+    assert "read-only" in out["note"]
+    assert "no approval card" in out["note"]
+
+
+def test_hub_diagnostics_clamps_and_pending_note(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    monkeypatch.setenv("PLAYER_COMMAND_WAIT_CHUNK_SECS", "0.05")
+    monkeypatch.setenv("PLAYER_COMMAND_POLL_SECS", "0.01")
+    # first call answered, second never (list exhausts to None)
+    fake = FakeClient(result=[DIAG_RESULT])
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "hub_diagnostics",
+                {"log_lines": 99999, "audit_limit": -5,
+                 "errors_only": True})
+    assert out["kind"] == "diagnostics"
+    out = _call(mcp, "hub_diagnostics",
+                {"log_lines": -1, "audit_limit": 99999,
+                 "wait_secs": 99999})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][2]["log_lines"] == 500  # clamped to cap
+    assert posts[0][2]["audit_limit"] == 0  # clamped to floor
+    assert posts[0][2]["errors_only"] is True
+    assert posts[1][2]["log_lines"] == 0
+    assert posts[1][2]["audit_limit"] == 200
+    # wait_secs clamped to 300: chunk spent, ~300s remains, and
+    # the pending note talks about the daemon, not a card.
+    assert out["decision"] == "pending" and out["poll"] is True
+    assert 290.0 < out["remaining_wait_secs"] <= 300.0
+    assert "daemon" in out["note"]
+    assert "no approval card" in out["note"]
+    assert "player_result" in out["note"]
+
+
+def test_hub_diagnostics_daemon_down_is_unknown_stale(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    monkeypatch.setenv("PLAYER_COMMAND_POLL_SECS", "0.01")
+    fake = FakeClient(result=None)  # daemon down: never answered
+    mcp = player.build(client=fake, library=fake_library)
+    # wait_secs below the floor clamps to 5
+    out = _call(mcp, "hub_diagnostics", {"wait_secs": 1})
+    assert out["ok"] is True and out["id"] == "abc123"
+    assert out["decision"] == "unknown"
+    assert out["executed"] is None
+    assert "diagnostics" not in out
+    assert "within 5s" in out["note"]
+    assert "unknown/stale" in out["note"]
+    assert "not evidence" in out["note"]
+    assert "no approval card" in out["note"]
+
+
+def test_diagnostics_passthrough_via_player_result(monkeypatch):
+    # _merge_result is shared: polling a diagnostics id through
+    # player_result carries kind + payload + the same note.
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    fake = FakeClient(result=DIAG_RESULT)
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "player_result",
+                {"id": "abc123", "wait_secs": 5})
+    assert out["ok"] is True and out["kind"] == "diagnostics"
+    assert out["diagnostics"] == DIAGNOSTICS
+    assert "read-only" in out["note"]
