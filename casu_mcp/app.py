@@ -17,7 +17,7 @@ from starlette.applications import Starlette
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
-from . import oauth, token_minter
+from . import oauth, relay, token_minter
 from .auth import BearerAuthMiddleware
 from .modules import (bouncer, cads, discord, gigglebitch, kinesys,
                       player, pond, tasks, up)
@@ -167,7 +167,10 @@ def build_app(properties=None):
         # /tok: short alias for the token minter (oz, dec 14).
         Route("/tok", token_minter.token_minter,
               methods=["GET", "POST"]),
-    ], lifespan=lifespan)
+        # local-agent phone-approval relay mailbox (relay.py, phase 2b
+        # slice 2): untrusted transport, agent bearer relay key on agent
+        # routes, signature-gated page routes for approve.casuconsulto.click.
+    ] + relay.routes(), lifespan=lifespan)
     return BearerAuthMiddleware(PropertyDispatcher(app, sub_apps))
 
 

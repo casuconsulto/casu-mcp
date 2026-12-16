@@ -50,6 +50,18 @@ records there. one door, many rooms, and every room has its own lock.
   own `.env` by `deploy.sh`, never printed.
 - **client helper** (`casu_mcp/clients.py`): base URL + token from env, JSON in/out,
   upstream errors returned as `{ok:false, status, error}` in the property's own words.
+- **local-agent relay** (`casu_mcp/relay.py`, phase 2b slice 2, dec 15 2026): the
+  untrusted phone-approval mailbox at `/local-agent/relay/v1/*`, not an MCP
+  property. The lenovo agent polls outbound (bearer `LOCAL_AGENT_RELAY_KEY`,
+  generated once into `.env` by deploy.sh, preserved across deploys) while a
+  grant proposal is pending or a passkey enrollment is open; the approval page
+  (approve.casuconsulto.click, repo ozmos343/approve) reads by unguessable id
+  and posts passkey-signed answers. The relay can drop/delay, never forge —
+  the agent verifies every signature. In-memory storage on purpose: entries
+  live minutes, a restart dropping them fails closed. Key provisioning: the
+  deploy-generated key is a placeholder; at enrollment the agent generates its
+  own key (installer prints it once) and that value replaces
+  `LOCAL_AGENT_RELAY_KEY` in the box `.env` + restart.
 
 ## endpoints
 

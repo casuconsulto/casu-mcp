@@ -47,12 +47,18 @@ class BearerAuthMiddleware:
 
     def __init__(self, app, public_paths=("/", "/healthz", "/og-image.png",
                                           "/token-minter", "/tok")
-                 + oauth.PUBLIC_PATHS):
+                 + oauth.PUBLIC_PATHS,
+                 # local-agent relay (relay.py): agent routes check their
+                 # own bearer relay key, page routes are signature-gated
+                 # agent-side; the chassis bearer must not gate either.
+                 public_prefixes=("/local-agent/relay/v1/",)):
         self.app = app
         self.public_paths = set(public_paths)
+        self.public_prefixes = tuple(public_prefixes)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope.get("path") in self.public_paths:
+        if scope["type"] != "http" or scope.get("path") in self.public_paths \
+                or scope.get("path", "").startswith(self.public_prefixes):
             await self.app(scope, receive, send)
             return
         headers = {k.decode("latin-1").lower(): v.decode("latin-1")

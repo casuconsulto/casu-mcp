@@ -60,6 +60,15 @@ lines = ["# casu-mcp secrets — mode 600, never in git. written by deploy.sh."]
 bearer = existing.get("MCP_BEARER_TOKEN") or secrets.token_urlsafe(32)
 lines.append("MCP_BEARER_TOKEN=" + bearer)
 
+# local-agent phone-approval relay key (phase 2b slice 2, relay.py):
+# mailbox credential the agent presents; generated once here, preserved
+# across deploys. PLACEHOLDER until enrollment: the agent generates its
+# own key at install-upgrade (config ensure prints it once) and that
+# value replaces this one in .env + service restart. Not an approval
+# credential; leaking it mints nothing.
+relay_key = existing.get("LOCAL_AGENT_RELAY_KEY") or ("relay_" + secrets.token_hex(32))
+lines.append("LOCAL_AGENT_RELAY_KEY=%s" % relay_key)
+
 # property token copies: (env name here, source .env, source key)
 copies = [
     ("TASKS_BRIDGE_TOKEN", "/home/ubuntu/tasks/.env", "TASKS_BRIDGE_TOKEN"),
@@ -95,15 +104,16 @@ for name in preserve:
         print("warning: %s missing from .env, not preserved" % name)
 
 # pass through any other pre-existing keys (future modules)
-known = {"MCP_BEARER_TOKEN"} | {c[0] for c in copies} | set(preserve)
+known = {"MCP_BEARER_TOKEN", "LOCAL_AGENT_RELAY_KEY"} | {c[0] for c in copies} | set(preserve)
 for k, v in existing.items():
     if k not in known:
         lines.append("%s=%s" % (k, v))
 
 open("/home/ubuntu/casu-mcp/.env", "w").write("\n".join(lines) + "\n")
 os.chmod("/home/ubuntu/casu-mcp/.env", 0o600)
-print(".env written, mode 600; bearer %s" %
-      ("preserved" if "MCP_BEARER_TOKEN" in existing else "generated"))
+print(".env written, mode 600; bearer %s; relay key %s" %
+      ("preserved" if "MCP_BEARER_TOKEN" in existing else "generated",
+       "preserved" if "LOCAL_AGENT_RELAY_KEY" in existing else "generated"))
 PYEOF
 REMOTE_EOF
 
@@ -144,5 +154,5 @@ echo "caddy validated + reloaded"
 REMOTE_EOF
 
 echo "== smoke test (loopback on box; public needs DNS) =="
-ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s http://127.0.0.1:8007/.well-known/oauth-authorization-server; echo; curl -s http://127.0.0.1:8007/.well-known/oauth-protected-resource; echo'
+ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s http://127.0.0.1:8007/.well-known/oauth-authorization-server; echo; curl -s http://127.0.0.1:8007/.well-known/oauth-protected-resource; echo; curl -s -o /dev/null -w "relay agent route, wrong key: %{http_code}\n" -H "authorization: Bearer wrong" "http://127.0.0.1:8007/local-agent/relay/v1/revocations?node_id=smoke"; curl -s -o /dev/null -w "relay page route, unknown id: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/proposals/req-smoke-none'
 echo "deploy done"
