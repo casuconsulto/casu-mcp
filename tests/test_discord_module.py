@@ -125,6 +125,17 @@ def test_call_shapes_and_none_dropping():
             await c.call_tool("discord_guild_get", {"guild_id": "111"})
             await c.call_tool("discord_message_send", {
                 "channel_id": "222", "content": "hi"})
+            # no signature tag anywhere (oz dec 14/16 2026): every send
+            # path passes content through exactly as written
+            await c.call_tool("discord_dm_send", {
+                "channel_id": "222", "content": "dm hi"})
+            await c.call_tool("discord_message_send_rich", {
+                "channel_id": "222", "content": "rich hi"})
+            await c.call_tool("discord_webhook_execute", {
+                "webhook_id": "444", "content": "hook hi"})
+            await c.call_tool("discord_message_edit", {
+                "channel_id": "222", "message_id": "555",
+                "content": "edit hi"})
             await c.call_tool("discord_member_ban", {
                 "guild_id": "111", "user_id": "333",
                 "confirm": True, "reason": "spam"})
@@ -138,10 +149,16 @@ def test_call_shapes_and_none_dropping():
     # None optionals dropped before signing/sending
     assert fake.calls[1] == ("message_send",
                              {"channel_id": "222", "content": "hi"})
-    assert fake.calls[2][1]["confirm"] is True
-    assert fake.calls[2][1]["reason"] == "spam"
+    sent = {tool: args.get("content") for tool, args in fake.calls}
+    assert sent["dm_send"] == "dm hi"
+    assert sent["message_send_rich"] == "rich hi"
+    assert sent["webhook_execute"] == "hook hi"
+    assert sent["message_edit"] == "edit hi"
+    assert all("-- tacitus" not in (c or "") for c in sent.values())
+    assert fake.calls[6][1]["confirm"] is True
+    assert fake.calls[6][1]["reason"] == "spam"
     # apply defaults to dry-run: confirm false unless oz approved
-    assert fake.calls[3][1]["confirm"] is False
+    assert fake.calls[7][1]["confirm"] is False
 
 
 def test_signing_matches_go_service_scheme():
