@@ -1,3 +1,6 @@
 fastmcp>=2.14,<3
 httpx>=0.27
 uvicorn[standard]>=0.30
+# direct pin for relay web push (ECDH/AES-GCM/ES256, relay.py);
+# already in the tree transitively via authlib/fastmcp
+cryptography>=42

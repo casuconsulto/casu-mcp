@@ -30,16 +30,58 @@ Auth split:
 Storage is in-memory on purpose: entries live minutes, and a restart
 dropping the mailbox is the fail-closed outcome (pending proposals
 expire unanswered; oz re-asks). Nothing here is worth persisting.
+
+Web push (phase 2b.1 slice B): on a NEW proposal the relay also sends
+a web-push notification to every registered subscription so oz's phone
+buzzes instead of him having to notice. Push is a doorbell, not a
+channel: the payload carries a scope summary + the approval url, and
+approval still happens on the page with the passkey. A compromised
+relay could already read proposals, so the summary leaks nothing new
+to it; the push service sees only aes128gcm ciphertext (RFC 8291)
+plus the endpoint it issued. Subscribing needs a one-time code the
+agent registers by hash (same normalized-code sha256 as enrollment),
+so strangers cannot point the doorbell at their own phone. Push
+failures never block or fail the proposal post.
+
+Subscriptions are the one persisted thing here, deliberately:
+they are config-like (a phone subscribes once and expects the
+doorbell to keep working across relay restarts/deploys), while the
+mailbox stays in-memory because its entries live minutes and losing
+them fails closed. They live in a mode-600 json file in the state
+dir (LOCAL_AGENT_PUSH_STATE, default state/local-agent-push-
+subscriptions.json); deploy.sh rsync excludes state/, so deploys
+never wipe it. VAPID keys come from the box .env
+(VAPID_PRIVATE_KEY/VAPID_PUBLIC_KEY, base64url raw P-256, generated
+once by deploy.sh, never printed). Unset = push off, proposals
+unaffected.
 """
+import asyncio
+import base64
+import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
+# cryptography is a direct pin in requirements.txt (already in the
+# tree via authlib/fastmcp): ECDH + AES-GCM + ES256 for web push.
+# Ported from bownser/web/api/bouncer/_push.js (hardchats), which is
+# the same RFC 8291 aes128gcm + RFC 8292 VAPID construction.
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import (
+    decode_dss_signature)
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.serialization import (
+    Encoding, PublicFormat)
 from starlette.responses import JSONResponse
+
+log = logging.getLogger(__name__)
 
 PREFIX = "/local-agent/relay/v1"
 APPROVE_ORIGIN = "https://approve.casuconsulto.click"
@@ -52,9 +94,15 @@ AGENT_BODY_CAP = 64 * 1024
 PAGE_BODY_CAP = 32 * 1024
 PAGE_RATE_PER_MIN = 120     # per IP, all page routes
 CODE_LOOKUP_PER_MIN = 20    # per IP, enrollment code-hash lookup
+PUSH_SUBSCRIBE_PER_MIN = 20  # per IP; code-guessing surface, same as above
+MAX_SUBSCRIPTIONS = 16      # one phone, maybe a spare; cap the fan-out
+PUSH_RECORD_SIZE = 4096     # aes128gcm rs, matches _push.js
+PUSH_TIMEOUT_SECONDS = 8
+VAPID_SUBJECT_DEFAULT = "https://approve.casuconsulto.click"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _CODE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 
 # clock is injectable for tests
 now_fn = time.time
@@ -63,13 +111,25 @@ _proposals = {}    # request_id -> {payload, expires, response}
 _enrollments = {}  # enrollment_id -> {payload, expires, response}
 _revocations = []  # [{id, node_id, message, expires}]
 _rate = {}         # (bucket, ip) -> [timestamps]
+_push_codes = {}   # code_hash -> expires epoch (hash only, single use)
+_subs_cache = None       # list of subscription dicts, loaded lazily
+_subs_cache_path = None  # path _subs_cache was loaded from
+_push_tasks = set()      # strong refs to in-flight fan-out tasks
+
+# transport seam for tests: async (endpoint, headers, body) -> status.
+# None = real httpx POST to the push service.
+push_transport = None
 
 
 def _reset_for_tests():
+    global _subs_cache, _subs_cache_path
     _proposals.clear()
     _enrollments.clear()
     _revocations.clear()
     _rate.clear()
+    _push_codes.clear()
+    _subs_cache = None
+    _subs_cache_path = None
 
 
 def _sweep():
@@ -78,6 +138,8 @@ def _sweep():
         for key in [k for k, v in store.items() if v["expires"] <= now]:
             del store[key]
     _revocations[:] = [r for r in _revocations if r["expires"] > now]
+    for key in [k for k, exp in _push_codes.items() if exp <= now]:
+        del _push_codes[key]
 
 
 def _json(obj, status=200, cors=False):
@@ -161,6 +223,336 @@ def _parse_expiry(payload):
     return deadline
 
 
+# --- web push (phase 2b.1 slice B) ----------------------------------------
+# Construction ported from bownser/web/api/bouncer/_push.js: RFC 8291
+# aes128gcm payload encryption + RFC 8292 VAPID ES256 jwt, one record.
+
+def _b64url_encode(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text):
+    """Strict-ish base64url -> bytes, or None. Padding optional."""
+    if not isinstance(text, str) or not _B64URL_RE.match(text):
+        return None
+    try:
+        return base64.urlsafe_b64decode(
+            text + "=" * (-len(text) % 4))
+    except ValueError:
+        return None
+
+
+def _normalize_code(code):
+    # mirror local-agent normalizeEnrollCode (approve.go) exactly:
+    # lowercase, trim, strip dashes and spaces. The agent registers
+    # enrollCodeHash(normalized) = hex sha256 of that form.
+    return code.strip().lower().replace("-", "").replace(" ", "")
+
+
+def _code_hash(code):
+    return hashlib.sha256(_normalize_code(code).encode()).hexdigest()
+
+
+def _push_state_path():
+    return os.environ.get(
+        "LOCAL_AGENT_PUSH_STATE",
+        os.path.join("state", "local-agent-push-subscriptions.json"))
+
+
+def _load_subs():
+    """Subscriptions from the state file (cached; path-aware so tests
+    can point LOCAL_AGENT_PUSH_STATE at a tmp file). Corrupt file =
+    empty + a warning, never a crash: the doorbell failing silent is
+    bad, the mailbox dying with it is worse."""
+    global _subs_cache, _subs_cache_path
+    path = _push_state_path()
+    if _subs_cache is not None and _subs_cache_path == path:
+        return _subs_cache
+    subs = []
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        for raw in data.get("subscriptions", []):
+            sub = _valid_subscription(raw)
+            if sub is not None:
+                subs.append(sub)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError):
+        log.warning("push subscriptions file unreadable; starting empty")
+    _subs_cache = subs[:MAX_SUBSCRIPTIONS]
+    _subs_cache_path = path
+    return _subs_cache
+
+
+def _persist_subs(subs):
+    """Atomic mode-600 write. Raises OSError to the caller."""
+    global _subs_cache, _subs_cache_path
+    path = _push_state_path()
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump({"subscriptions": subs}, fh)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+    _subs_cache = subs
+    _subs_cache_path = path
+
+
+def _valid_subscription(raw):
+    """Canonical {endpoint, keys:{p256dh, auth}} or None. Shape checks
+    bound abuse/storage; the push service is the real validator."""
+    if not isinstance(raw, dict):
+        return None
+    endpoint = raw.get("endpoint")
+    keys = raw.get("keys")
+    if not isinstance(endpoint, str) or not isinstance(keys, dict):
+        return None
+    if len(endpoint) > 2048 or not endpoint.startswith("https://"):
+        return None
+    if any(ord(ch) <= 0x20 for ch in endpoint):
+        return None
+    parsed = urlparse(endpoint)
+    if not parsed.netloc or parsed.username or parsed.password:
+        return None
+    p256dh, auth = keys.get("p256dh"), keys.get("auth")
+    if not isinstance(p256dh, str) or not isinstance(auth, str):
+        return None
+    if len(p256dh) > 256 or len(auth) > 256:
+        return None
+    pub = _b64url_decode(p256dh)
+    secret = _b64url_decode(auth)
+    if pub is None or len(pub) != 65 or pub[0] != 0x04:
+        return None
+    if secret is None or not 16 <= len(secret) <= 64:
+        return None
+    try:
+        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), pub)
+    except ValueError:
+        return None
+    return {"endpoint": endpoint,
+            "keys": {"p256dh": p256dh, "auth": auth}}
+
+
+def _vapid_keys():
+    """(private_key, public_bytes, subject) from env, or None when
+    push is unconfigured/misconfigured (fail closed: no doorbell,
+    proposals unaffected). Public key derives from the private scalar
+    when only that is set; deploy.sh writes both."""
+    priv_raw = _b64url_decode(os.environ.get("VAPID_PRIVATE_KEY", ""))
+    if priv_raw is None or len(priv_raw) != 32:
+        return None
+    try:
+        priv = ec.derive_private_key(
+            int.from_bytes(priv_raw, "big"), ec.SECP256R1())
+    except ValueError:
+        log.warning("VAPID_PRIVATE_KEY is not a valid P-256 scalar")
+        return None
+    pub = _b64url_decode(os.environ.get("VAPID_PUBLIC_KEY", ""))
+    if pub is None or len(pub) != 65 or pub[0] != 0x04:
+        pub = priv.public_key().public_bytes(
+            Encoding.X962, PublicFormat.UncompressedPoint)
+    subject = os.environ.get("VAPID_SUBJECT", "") or VAPID_SUBJECT_DEFAULT
+    return priv, pub, subject
+
+
+def _hkdf_extract(salt, ikm):
+    return hmac.new(salt, ikm, hashlib.sha256).digest()
+
+
+def _hkdf_expand(prk, info, length):
+    out, block, counter = b"", b"", 0
+    while len(out) < length:
+        counter += 1
+        block = hmac.new(prk, block + info + bytes([counter]),
+                         hashlib.sha256).digest()
+        out += block
+    return out[:length]
+
+
+def _encrypt_payload(sub, payload_bytes):
+    receiver_pub = _b64url_decode(sub["keys"]["p256dh"])
+    auth_secret = _b64url_decode(sub["keys"]["auth"])
+    receiver_key = ec.EllipticCurvePublicKey.from_encoded_point(
+        ec.SECP256R1(), receiver_pub)
+    sender_key = ec.generate_private_key(ec.SECP256R1())
+    sender_pub = sender_key.public_key().public_bytes(
+        Encoding.X962, PublicFormat.UncompressedPoint)
+    shared = sender_key.exchange(ec.ECDH(), receiver_key)
+    ikm = _hkdf_expand(
+        _hkdf_extract(auth_secret, shared),
+        b"WebPush: info\x00" + receiver_pub + sender_pub, 32)
+    salt = os.urandom(16)
+    prk = _hkdf_extract(salt, ikm)
+    cek = _hkdf_expand(prk, b"Content-Encoding: aes128gcm\x00", 16)
+    nonce = _hkdf_expand(prk, b"Content-Encoding: nonce\x00", 12)
+    ciphertext = AESGCM(cek).encrypt(nonce, payload_bytes + b"\x02", None)
+    header = (salt + PUSH_RECORD_SIZE.to_bytes(4, "big")
+              + bytes([len(sender_pub)]) + sender_pub)
+    return header + ciphertext
+
+
+def _vapid_auth_header(endpoint, keys):
+    priv, pub, subject = keys
+    parsed = urlparse(endpoint)
+    audience = "%s://%s" % (parsed.scheme, parsed.netloc)
+    header = _b64url_encode(json.dumps(
+        {"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode())
+    payload = _b64url_encode(json.dumps(
+        {"aud": audience, "exp": int(now_fn()) + 12 * 60 * 60,
+         "sub": subject}, separators=(",", ":")).encode())
+    signing_input = ("%s.%s" % (header, payload)).encode("ascii")
+    der = priv.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der)
+    sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    return "vapid t=%s.%s, k=%s" % (
+        signing_input.decode("ascii"), _b64url_encode(sig),
+        _b64url_encode(pub))
+
+
+def _truncate(text, limit):
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _push_payload(payload):
+    """Notification payload for a proposal: scope summary + expiry in
+    the body, approval url as the tap target. Defensive about shapes:
+    the agent's payload is trusted to be well-formed, but a summary
+    bug must never break the doorbell, let alone the proposal."""
+    prop = payload.get("proposal")
+    prop = prop if isinstance(prop, dict) else {}
+    parts = []
+    for label in ("verbs", "tools"):
+        values = prop.get(label)
+        if isinstance(values, list) and values:
+            parts.append("%s %s" % (label, ",".join(
+                str(v) for v in values[:8])))
+    paths = []
+    for label in ("paths", "recursive_paths"):
+        values = prop.get(label)
+        if isinstance(values, list):
+            paths.extend(str(v) for v in values)
+    if paths:
+        shown = ", ".join(_truncate(p, 80) for p in paths[:2])
+        if len(paths) > 2:
+            shown += " (+%d more)" % (len(paths) - 2)
+        parts.append("paths " + shown)
+    if prop.get("hard_delete"):
+        parts.append("hard delete")
+    if prop.get("headful"):
+        parts.append("headful")
+    reason = prop.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        parts.append("reason: " + _truncate(reason.strip(), 100))
+    expires_at = payload.get("expires_at")
+    expiry = ""
+    if isinstance(expires_at, str):
+        try:
+            dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            expiry = "expires %s utc" % dt.astimezone(
+                timezone.utc).strftime("%H:%M")
+        except ValueError:
+            expiry = "expires " + _truncate(expires_at, 32)
+    body = " · ".join(([expiry] if expiry else []) + parts)
+    node = payload.get("node_id")
+    title = "approval requested"
+    if isinstance(node, str) and node.strip():
+        title += " · " + _truncate(node.strip(), 40)
+    url = payload.get("approval_url")
+    if not (isinstance(url, str)
+            and (url == APPROVE_ORIGIN
+                 or url.startswith(APPROVE_ORIGIN + "/"))):
+        url = "%s/?request=%s" % (APPROVE_ORIGIN,
+                                  payload.get("request_id", ""))
+    return {
+        "title": title,
+        "body": _truncate(body, 280),
+        "url": url,
+        "request_id": payload.get("request_id"),
+        "expires_at": expires_at,
+    }
+
+
+async def _httpx_transport(endpoint, headers, body):
+    import httpx
+    async with httpx.AsyncClient(
+            timeout=PUSH_TIMEOUT_SECONDS,
+            follow_redirects=False) as client:
+        response = await client.post(endpoint, headers=headers,
+                                     content=body)
+        return response.status_code
+
+
+async def _send_one(sub, body_bytes, keys, ttl):
+    """-> (endpoint, status|None). Never raises; never logs the
+    endpoint (it is a capability url issued by the push service)."""
+    try:
+        headers = {
+            "TTL": str(ttl),
+            "Content-Type": "application/octet-stream",
+            "Content-Encoding": "aes128gcm",
+            # a proposal lives 5 minutes; normal urgency can sit in a
+            # doze queue past expiry, which defeats the doorbell.
+            "Urgency": "high",
+            "Authorization": _vapid_auth_header(sub["endpoint"], keys),
+        }
+        encrypted = _encrypt_payload(sub, body_bytes)
+        transport = push_transport or _httpx_transport
+        status = await transport(sub["endpoint"], headers, encrypted)
+        return sub["endpoint"], status
+    except Exception:
+        log.warning("web push send failed", exc_info=True)
+        return sub["endpoint"], None
+
+
+async def _fan_out(payload):
+    """Best-effort doorbell for a new proposal. Runs as a background
+    task: push latency/failure must never touch the proposal post
+    (the agent's relay client times out at 5s). Dead subscriptions
+    (404/410 from the push service) are pruned and persisted."""
+    try:
+        keys = _vapid_keys()
+        if keys is None:
+            return
+        subs = list(_load_subs())
+        if not subs:
+            return
+        body = json.dumps(_push_payload(payload)).encode()
+        deadline = _parse_expiry(payload)
+        ttl = 300
+        if deadline is not None:
+            ttl = max(60, min(3600, int(deadline - GRACE_SECONDS
+                                        - now_fn())))
+        results = await asyncio.gather(
+            *(_send_one(sub, body, keys, ttl) for sub in subs))
+        dead = {endpoint for endpoint, status in results
+                if status in (404, 410)}
+        if dead:
+            remaining = [s for s in _load_subs()
+                         if s["endpoint"] not in dead]
+            try:
+                _persist_subs(remaining)
+            except OSError:
+                log.warning("pruning dead push subscriptions failed",
+                            exc_info=True)
+    except Exception:
+        log.warning("web push fan-out failed", exc_info=True)
+
+
+def _schedule_push(payload):
+    try:
+        task = asyncio.get_running_loop().create_task(_fan_out(payload))
+    except RuntimeError:
+        return
+    _push_tasks.add(task)
+    task.add_done_callback(_push_tasks.discard)
+
+
 # --- agent routes (bearer relay key) -------------------------------------
 
 async def agent_post_proposal(request):
@@ -189,6 +581,10 @@ async def agent_post_proposal(request):
         # lost response makes this reachable).
         "response": existing["response"] if existing else None,
     }
+    if existing is None:
+        # new proposal only: a re-post (lost 2xx) must not re-buzz
+        # oz's phone. Background task; never blocks this response.
+        _schedule_push(payload)
     return _json({"ok": True, "request_id": request_id})
 
 
@@ -267,6 +663,50 @@ async def agent_delete_revocation(request):
     rid = request.path_params["revocation_id"]
     _revocations[:] = [r for r in _revocations if r["id"] != rid]
     return _json({"ok": True})
+
+
+async def agent_post_push_code(request):
+    """Register a one-time subscribe code by hash. The code itself
+    never transits agent->relay; oz types it on the approval page,
+    which posts it to the subscribe route for hash comparison."""
+    auth = _agent_authorized(request)
+    if auth is None:
+        return _err("relay key not configured", 503)
+    if not auth:
+        return _err("unauthorized", 401)
+    _sweep()
+    payload, err = await _read_json(request, AGENT_BODY_CAP)
+    if err:
+        return err
+    code_hash = payload.get("code_hash")
+    if not isinstance(code_hash, str) or not _CODE_HASH_RE.match(code_hash):
+        return _err("code_hash must be hex sha256", 400)
+    deadline = _parse_expiry(payload)
+    if deadline is None:
+        return _err("expires_at missing, past, or too far out", 400)
+    if code_hash not in _push_codes and len(_push_codes) >= MAX_ENTRIES:
+        return _err("mailbox full", 429)
+    _push_codes[code_hash] = deadline
+    return _json({"ok": True})
+
+
+async def agent_delete_push_subscriptions(request):
+    """Revoke every subscription (and any outstanding subscribe code,
+    so a code minted before the revoke cannot quietly re-add one)."""
+    auth = _agent_authorized(request)
+    if auth is None:
+        return _err("relay key not configured", 503)
+    if not auth:
+        return _err("unauthorized", 401)
+    _sweep()
+    removed = len(_load_subs())
+    try:
+        _persist_subs([])
+    except OSError:
+        log.warning("revoking push subscriptions failed", exc_info=True)
+        return _err("could not persist revocation", 500)
+    _push_codes.clear()
+    return _json({"ok": True, "removed": removed})
 
 
 # --- page routes (approval origin, no credential; signature is it) -------
@@ -397,6 +837,57 @@ async def page_post_revocation(request):
     return _json({"ok": True, "id": rid}, cors=True)
 
 
+async def page_get_vapid_public_key(request):
+    gate = _page_gate(request)
+    if gate:
+        return gate
+    keys = _vapid_keys()
+    if keys is None:
+        return _err("push not configured", 503, cors=True)
+    return _json({"public_key": _b64url_encode(keys[1])}, cors=True)
+
+
+async def page_post_push_subscribe(request):
+    # tighter bucket: this is a code-guessing surface, like the
+    # enrollment by-code lookup.
+    gate = _page_gate(request, bucket="push-subscribe",
+                      per_min=PUSH_SUBSCRIBE_PER_MIN)
+    if gate:
+        return gate
+    body, err = await _read_json(request, PAGE_BODY_CAP)
+    if err:
+        return err
+    # shape first: a malformed subscription is a 400 that says nothing
+    # about the code and does not burn it.
+    sub = _valid_subscription(body.get("subscription"))
+    if sub is None:
+        return _err("invalid subscription", 400, cors=True)
+    code = body.get("code")
+    presented = _code_hash(code) if isinstance(code, str) \
+        and 0 < len(code) <= 128 else ""
+    # one error for unknown, expired, and already-used codes alike.
+    # no awaits between check and burn: single-use holds on the loop.
+    matched = None
+    for code_hash, expires in _push_codes.items():
+        if hmac.compare_digest(code_hash, presented) \
+                and expires > now_fn():
+            matched = code_hash
+            break
+    if matched is None:
+        return _err("invalid or expired code", 404, cors=True)
+    subs = [s for s in _load_subs() if s["endpoint"] != sub["endpoint"]]
+    if len(subs) >= MAX_SUBSCRIPTIONS:
+        return _err("too many subscriptions", 429, cors=True)
+    subs.append(sub)
+    try:
+        _persist_subs(subs)
+    except OSError:
+        log.warning("storing push subscription failed", exc_info=True)
+        return _err("could not store subscription", 500, cors=True)
+    del _push_codes[matched]
+    return _json({"ok": True}, cors=True)
+
+
 def routes():
     """Starlette routes for the relay; mounted by app.py. Agent routes
     carry their own bearer check; the chassis auth middleware exempts
@@ -413,6 +904,9 @@ def routes():
         Route(p + "/revocations", agent_list_revocations, methods=["GET"]),
         Route(p + "/revocations/{revocation_id}",
               agent_delete_revocation, methods=["DELETE"]),
+        Route(p + "/push/code", agent_post_push_code, methods=["POST"]),
+        Route(p + "/push/subscriptions",
+              agent_delete_push_subscriptions, methods=["DELETE"]),
         # page-side
         Route(p + "/page/proposals/{request_id}", page_get_proposal,
               methods=["GET", "OPTIONS"]),
@@ -425,5 +919,9 @@ def routes():
         Route(p + "/page/enrollments/{enrollment_id}/response",
               page_post_enrollment_response, methods=["POST", "OPTIONS"]),
         Route(p + "/page/revocations", page_post_revocation,
+              methods=["POST", "OPTIONS"]),
+        Route(p + "/page/push/vapid-public-key",
+              page_get_vapid_public_key, methods=["GET", "OPTIONS"]),
+        Route(p + "/page/push/subscribe", page_post_push_subscribe,
               methods=["POST", "OPTIONS"]),
     ]
