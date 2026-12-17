@@ -85,7 +85,7 @@ from typing import Literal, Optional
 import httpx
 from fastmcp import FastMCP
 
-from .. import deck_cards
+from .. import card_bus, deck_cards
 from ..clients import PropertyClient
 
 BASE = os.environ.get("PLAYER_API_BASE",
@@ -262,6 +262,83 @@ def build(client=None, library=None):
 
     deck_cards.set_command_poster(_post_phone_command)
 
+    # card-bus classes, origin-assigned server-side from the
+    # command casu-mcp itself posted (mirror of daemon
+    # policy.go approvalClasses; the daemon re-verifies class
+    # vs held command before executing a bus resolution, and
+    # the requesting agent controls none of this).
+    BUS_CLASSES = {
+        "play": ["player.transport", "player.playback", "player"],
+        "pause": ["player.transport", "player.playback", "player"],
+        "toggle": ["player.transport", "player.playback", "player"],
+        "stop": ["player.transport", "player.playback", "player"],
+        "next": ["player.transport", "player.playback", "player"],
+        "prev": ["player.transport", "player.playback", "player"],
+        "seek": ["player.transport", "player.playback", "player"],
+        "volume": ["player.transport", "player.playback", "player"],
+        "mute": ["player.transport", "player.playback", "player"],
+        "shuffle": ["player.transport", "player.playback", "player"],
+        "repeat": ["player.transport", "player.playback", "player"],
+        "play-track": ["player.queue", "player.playback", "player"],
+        "queue": ["player.queue", "player.playback", "player"],
+    }
+
+    def _publish_bus_card(body, command_id, summary, phone_id):
+        """Publish to the card bus (card_bus.py) in parallel
+        with the build-91 expected card. The bus card is
+        expected/invisible until the daemon activates it by
+        parking the held command (bus_url set + bus reachable
+        daemon-side); otherwise it sweeps silently and the
+        build-91 relay flow is untouched. Publish failure
+        never breaks the command."""
+        cmd = body.get("cmd")
+        try:
+            if cmd == "__dialogue":
+                fields = body.get("fields") or []
+                defaults = {}
+                for field in fields:
+                    if isinstance(field, dict) \
+                            and isinstance(field.get("id"), str) \
+                            and "default" in field:
+                        # explicit declared defaults only: the
+                        # one way a dialogue gets a standing
+                        # auto-answer on the bus.
+                        defaults[field["id"]] = field["default"]
+                card_bus.publish_card({
+                    "id": command_id, "kind": "dialogue",
+                    "class": "dialogue", "classes": ["dialogue"],
+                    "title": str(body.get("title") or summary)[:500],
+                    "body": str(body.get("body") or "")[:8000],
+                    "fields": fields,
+                    "executor": "desktop", "summary": summary,
+                    "phone_id": phone_id,
+                    "default_answers": defaults or None,
+                    "ttl_secs": body.get("timeout_secs") or 300,
+                }, origin="casu-mcp")
+                return
+            if cmd == "__hub":
+                action = body.get("action")
+                classes = ["hub.%s" % action, "hub.lifecycle",
+                           "hub"] if action in ("update", "reload") \
+                    else ["hub.lifecycle", "hub"]
+                title = "mcp request: hub-%s" % action
+            else:
+                classes = BUS_CLASSES.get(
+                    cmd, ["player.playback", "player"])
+                title = "mcp request: %s" % cmd
+            card_bus.publish_card({
+                "id": command_id, "kind": "approval",
+                "class": classes[0], "classes": classes,
+                "title": title, "body": summary,
+                "fields": [{"id": "decision", "label": "approve?",
+                            "type": "yes-no-other",
+                            "required": True}],
+                "executor": "desktop", "summary": summary,
+                "phone_id": phone_id, "ttl_secs": 600,
+            }, origin="casu-mcp")
+        except Exception:
+            pass  # bus is parallel; command flow never breaks
+
     def _register_expected_card(body, command_id):
         cmd = body.get("cmd")
         if cmd not in GATEABLE_CMDS:
@@ -274,7 +351,9 @@ def build(client=None, library=None):
         detail = body.get("title") or body.get("reason")
         if isinstance(detail, str) and detail.strip():
             summary = "%s: %s" % (summary, detail.strip())
-        deck_cards.register_expected(command_id, cmd, summary)
+        phone_id = deck_cards.register_expected(
+            command_id, cmd, summary)
+        _publish_bus_card(body, command_id, summary, phone_id)
 
     def _wait_budget():
         try:

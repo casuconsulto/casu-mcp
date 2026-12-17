@@ -353,6 +353,14 @@ def _session_valid(request, secret):
     return hmac.compare_digest(expected, parts[3])
 
 
+def session_valid(request):
+    """Public seam for card_bus.py: the build-91 passcode
+    session is the phone surface credential on the bus too.
+    Unconfigured auth validates nothing (fail closed)."""
+    config = _auth_configured()
+    return config is not None and _session_valid(request, config[1])
+
+
 def _phone_gate(request):
     """Gate for authenticated phone routes: preflight/rate, then
     503 unconfigured, then 401 bad/expired session."""

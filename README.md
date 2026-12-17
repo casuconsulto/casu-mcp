@@ -70,6 +70,29 @@ records there. one door, many rooms, and every room has its own lock.
   Subscriptions persist in `state/local-agent-push-subscriptions.json`
   (mode 600; config-like, unlike the in-memory mailbox); VAPID keys are
   generated once into `.env` by deploy.sh and preserved.
+- **card bus** (`casu_mcp/card_bus.py`, phases 1-2 dec 16 2026):
+  `/cards/v1/*` beside the relay — api routes, surfaces answer.
+  Contract: laplaya-remote/docs/card-bus.md (+ amendment). The
+  player module publishes a card in parallel with the build-91
+  expected card (origin-assigned class, expected/invisible until
+  the daemon activates it by parking the held command); the
+  daemon is desktop surface + single executor (long-poll stream,
+  presence heartbeat, queue from bus state, hash-checked
+  execution), the approve PWA is the phone surface. Policy
+  resolution in exact spec order: global allow (notification
+  only, grant classes excluded) -> present surfaces (stale
+  180s) -> standing auto-yes/auto-no veto window (timer-zero
+  clamp min objection 10s) -> veto/escalate/pause -> ask expiry
+  -> resolution fan-out, honest `answered_via`, append-only
+  audit (`state/card-bus-audit.jsonl`). Auth fail-closed: phone
+  + global-allow admin = deck passcode session, desktop =
+  enrolled device token delivered over the command channel
+  (`__bus_enroll`, hash-only persistence in
+  `state/card-bus.json` mode 600, the admin config file), http
+  origin publish needs `CARD_BUS_ORIGIN_KEY`. Signing v1:
+  hash-bound signed-answer structure + executor re-verification,
+  signature null (named gap, never faked). Build-91 relay stays
+  the fallback until the bus is proven (`bus_url` empty/down).
 - **deck cards** (`casu_mcp/deck_cards.py`, dec 16 2026): phone surface for
   casu-deck approval/dialogue cards at `/deck-cards/v1/*`, not an MCP
   property. Contract: laplaya-remote/docs/phone-approvals.md. The player
