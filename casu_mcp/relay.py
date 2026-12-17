@@ -61,6 +61,20 @@ agent registers by hash (same normalized-code sha256 as enrollment),
 so strangers cannot point the doorbell at their own phone. Push
 failures never block or fail the proposal post.
 
+Deck fan-out (oz 2026-12-16 23:22 cst): the api delivers a NEW
+proposal to both surfaces -- phone web-push above AND casu-deck
+over the command channel (__local_proposal, toast tier in the
+approvals queue, deep-link only; contract
+laplaya-remote/docs/local-agent-proposals.md). Signing stays
+phone passkey on the approve origin; the deck entry never
+answers. Resolution (page answer) and expiry (sweep) publish
+__local_proposal_clear. Re-posts publish nothing (no re-toast,
+mirroring no re-buzz). Enrollment ceremonies are not proposals
+and do not fit the contract (no grant/update/exec kind, no
+approve_url), so they are not surfaced. Deck delivery is
+best-effort fire-and-forget: poster missing/failing logs and
+never touches the proposal or the phone doorbell.
+
 Subscriptions are the one persisted thing here, deliberately:
 they are config-like (a phone subscribes once and expects the
 doorbell to keep working across relay restarts/deploys), while the
@@ -133,6 +147,8 @@ _push_codes = {}   # code_hash -> expires epoch (hash only, single use)
 _subs_cache = None       # list of subscription dicts, loaded lazily
 _subs_cache_path = None  # path _subs_cache was loaded from
 _push_tasks = set()      # strong refs to in-flight fan-out tasks
+_deck_tasks = set()      # strong refs to in-flight deck publishes
+_deck_unconfigured_warned = False  # log poster-None once, not per proposal
 
 # transport seam for tests: async (endpoint, headers, body) -> status.
 # None = real httpx POST to the push service.
@@ -140,7 +156,7 @@ push_transport = None
 
 
 def _reset_for_tests():
-    global _subs_cache, _subs_cache_path
+    global _subs_cache, _subs_cache_path, _deck_unconfigured_warned
     _proposals.clear()
     _enrollments.clear()
     _revocations.clear()
@@ -148,13 +164,23 @@ def _reset_for_tests():
     _push_codes.clear()
     _subs_cache = None
     _subs_cache_path = None
+    _deck_unconfigured_warned = False
 
 
 def _sweep():
     now = now_fn()
-    for store in (_proposals, _enrollments):
-        for key in [k for k, v in store.items() if v["expires"] <= now]:
-            del store[key]
+    for key in [k for k, v in _proposals.items()
+                if v["expires"] <= now]:
+        entry = _proposals.pop(key)
+        # expiry is a resolution the deck must hear about, unless an
+        # answer already cleared its entry. Unknown id deck-side
+        # clears nothing, so a duplicate would be harmless; the
+        # flag just keeps the audit resolution truthful.
+        if not entry.get("deck_cleared"):
+            _schedule_deck_clear(key, "expired")
+    for key in [k for k, v in _enrollments.items()
+                if v["expires"] <= now]:
+        del _enrollments[key]
     _revocations[:] = [r for r in _revocations if r["expires"] > now]
     for key in [k for k, exp in _push_codes.items() if exp <= now]:
         del _push_codes[key]
@@ -707,6 +733,76 @@ def _schedule_push(payload):
     task.add_done_callback(_push_tasks.discard)
 
 
+# --- deck fan-out (api delivers phone + deck) ----------------------------
+# The command-channel poster lives in deck_cards.py (registered by
+# player.py); deck_cards imports this module for the push doorbell,
+# so the import here is lazy to avoid a cycle.
+
+def _proposal_kind(payload):
+    prop = payload.get("proposal")
+    for kind in (payload.get("kind"),
+                 prop.get("kind") if isinstance(prop, dict) else None):
+        if kind in ("grant", "update", "exec"):
+            return kind
+    return "grant"  # absent = grant, back-compat (validated upstream)
+
+
+def _deck_proposal_args(payload):
+    """__local_proposal args from the same summary the phone
+    doorbell carries: title + scope summary + approve deep link.
+    No canonical bytes, no nonce/challenge, nothing signable --
+    the deck entry is notification only."""
+    note = _push_payload(payload)
+    return {
+        "id": payload.get("request_id"),
+        "proposal_kind": _proposal_kind(payload),
+        "title": note["title"],
+        "scope_summary": note["body"] or note["title"],
+        "approve_url": note["url"],
+        "expires_at": payload.get("expires_at"),
+    }
+
+
+async def _publish_deck(cmd, args):
+    """Best-effort deck publish. Never raises: a missing/failing
+    command channel must not touch the proposal or phone push."""
+    global _deck_unconfigured_warned
+    try:
+        from . import deck_cards
+        poster = deck_cards._command_poster
+        if poster is None:
+            if not _deck_unconfigured_warned:
+                _deck_unconfigured_warned = True
+                log.warning("deck fan-out skipped: command channel "
+                            "poster not configured")
+            return
+        posted = await poster(cmd, args)
+        if isinstance(posted, dict) and posted.get("ok") is False:
+            log.warning("deck fan-out %s refused by command channel",
+                        cmd)
+    except Exception:
+        log.warning("deck fan-out %s failed", cmd, exc_info=True)
+
+
+def _schedule_deck(cmd, args):
+    try:
+        task = asyncio.get_running_loop().create_task(
+            _publish_deck(cmd, args))
+    except RuntimeError:
+        return
+    _deck_tasks.add(task)
+    task.add_done_callback(_deck_tasks.discard)
+
+
+def _schedule_deck_proposal(payload):
+    _schedule_deck("__local_proposal", _deck_proposal_args(payload))
+
+
+def _schedule_deck_clear(request_id, resolution):
+    _schedule_deck("__local_proposal_clear",
+                   {"id": request_id, "resolution": resolution})
+
+
 # --- agent routes (bearer relay key) -------------------------------------
 
 async def agent_post_proposal(request):
@@ -746,11 +842,16 @@ async def agent_post_proposal(request):
         # already landed (agent re-posts only until first 2xx, but a
         # lost response makes this reachable).
         "response": existing["response"] if existing else None,
+        "deck_cleared": existing.get("deck_cleared", False)
+        if existing else False,
     }
     if existing is None:
         # new proposal only: a re-post (lost 2xx) must not re-buzz
-        # oz's phone. Background task; never blocks this response.
+        # oz's phone or re-toast the deck. Api fan-out: phone push
+        # + deck queue/toast, both background, neither blocks this
+        # response or each other.
         _schedule_push(payload)
+        _schedule_deck_proposal(payload)
     return _json({"ok": True, "request_id": request_id})
 
 
@@ -922,6 +1023,13 @@ async def page_post_proposal_response(request):
     # denial-of-service either way (fails closed), and last-wins lets
     # oz's real answer replace garbage that landed first.
     entry["response"] = msg
+    if not entry.get("deck_cleared"):
+        # first answer resolves the deck entry; a raced second
+        # answer has nothing left to clear there.
+        entry["deck_cleared"] = True
+        _schedule_deck_clear(
+            request.path_params["request_id"],
+            "approved" if msg["kind"] == "approval" else "denied")
     return _json({"ok": True}, cors=True)
 
 

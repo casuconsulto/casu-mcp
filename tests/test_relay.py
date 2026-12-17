@@ -18,7 +18,7 @@ os.environ["LOCAL_AGENT_RELAY_KEY"] = "relay_testkey"
 import pytest
 from starlette.testclient import TestClient
 
-from casu_mcp import relay
+from casu_mcp import deck_cards, relay
 from casu_mcp.app import build_app
 
 P = "/local-agent/relay/v1"
@@ -848,3 +848,138 @@ def test_exec_push_on_new_not_on_repost_answer_preserved(
         assert c.post(P + "/proposals", json=payload,
                       headers=AGENT).status_code == 200
         assert wait_for(lambda: len(sent) == 2)
+
+
+# --- deck fan-out (api delivers phone + deck, oz dec 16 23:22) ----------
+
+def recording_poster(posted):
+    async def poster(cmd, args):
+        posted.append((cmd, args))
+        return {"ok": True}
+    return poster
+
+
+def test_deck_publish_on_new_proposal_not_on_repost(monkeypatch):
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    payload = exec_payload()
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(posted) == 1)
+        # re-post every poll cycle must not re-toast the deck
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        time.sleep(0.3)
+        assert len(posted) == 1
+    cmd, args = posted[0]
+    assert cmd == "__local_proposal"
+    assert args["id"] == rid
+    assert args["proposal_kind"] == "exec"
+    assert "python.exe" in args["title"]
+    assert args["scope_summary"]  # deck requires non-empty
+    assert "code execution" in args["scope_summary"]
+    assert args["approve_url"] == payload["approval_url"]
+    assert args["approve_url"].startswith("https://")
+    assert args["expires_at"] == payload["expires_at"]
+    # notification only: nothing signable rides to the deck
+    for leaked in ("canonical_bytes", "canonical_hash",
+                   "nonce_b64url", "challenge_b64url"):
+        assert leaked not in args
+
+
+def test_deck_publish_grant_kind_default(monkeypatch):
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    with client() as c:
+        assert c.post(P + "/proposals", json=proposal_payload(),
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(posted) == 1)
+    cmd, args = posted[0]
+    assert cmd == "__local_proposal"
+    assert args["proposal_kind"] == "grant"  # absent kind = grant
+    assert args["title"] and args["scope_summary"]
+
+
+def test_deck_clear_on_answer(monkeypatch):
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    payload = proposal_payload()
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(posted) == 1)
+        msg = {"kind": "denial", "request_id": rid,
+               "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response", json=msg,
+                      headers=PAGE).status_code == 200
+        assert wait_for(lambda: len(posted) == 2)
+        # raced second answer: deck entry already cleared, no repeat
+        msg2 = {"kind": "approval", "request_id": rid,
+                "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response", json=msg2,
+                      headers=PAGE).status_code == 200
+        time.sleep(0.3)
+        assert len(posted) == 2
+    assert posted[1] == ("__local_proposal_clear",
+                         {"id": rid, "resolution": "denied"})
+
+
+def test_deck_clear_on_expiry(monkeypatch):
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    payload = proposal_payload()
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(posted) == 1)
+        real_now = relay.now_fn
+        monkeypatch.setattr(relay, "now_fn", lambda: real_now() + 6 * 60)
+        # any route sweeps; expiry publishes the clear
+        assert c.get(P + f"/page/proposals/{rid}",
+                     headers=PAGE).status_code == 404
+        assert wait_for(lambda: len(posted) == 2)
+    assert posted[1] == ("__local_proposal_clear",
+                         {"id": rid, "resolution": "expired"})
+
+
+def test_deck_poster_failure_and_none_do_not_block(monkeypatch):
+    async def boom(cmd, args):
+        raise RuntimeError("command channel down")
+
+    monkeypatch.setattr(deck_cards, "_command_poster", boom)
+    payload = proposal_payload()
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        time.sleep(0.3)  # publish task fails in background, logged
+        # proposal flow unaffected: page reads, answer lands
+        assert c.get(P + f"/page/proposals/{rid}",
+                     headers=PAGE).status_code == 200
+        msg = {"kind": "approval", "request_id": rid,
+               "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response", json=msg,
+                      headers=PAGE).status_code == 200
+        # refused post (ok False) is also just a log line
+        async def refused(cmd, args):
+            return {"ok": False, "error": "no session"}
+        monkeypatch.setattr(deck_cards, "_command_poster", refused)
+        other = proposal_payload("req-deck-refused")
+        assert c.post(P + "/proposals", json=other,
+                      headers=AGENT).status_code == 200
+        time.sleep(0.3)
+        # poster None: skip silently, proposal still posts
+        monkeypatch.setattr(deck_cards, "_command_poster", None)
+        third = proposal_payload("req-deck-none")
+        assert c.post(P + "/proposals", json=third,
+                      headers=AGENT).status_code == 200
+        assert c.get(P + "/page/proposals/req-deck-none",
+                     headers=PAGE).status_code == 200
