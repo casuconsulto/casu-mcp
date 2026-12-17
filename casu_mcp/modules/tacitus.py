@@ -28,6 +28,7 @@ from typing import Optional
 from fastmcp import FastMCP
 
 from ..clients import PropertyClient
+from ._predicate import guard_predicate
 
 MAX_SEND_CHARS = 500
 _CHANNEL_RE = re.compile(r"^[#&][A-Za-z0-9_\-\[\]\\`^{}|]{1,50}$")
@@ -119,6 +120,9 @@ def build(client=None):
         if query:
             body["q"] = query
         if predicate:
+            predicate, err = guard_predicate(predicate)
+            if err:
+                return err
             body["predicate"] = predicate
         if before_ts is not None:
             body["before_ts"] = before_ts
