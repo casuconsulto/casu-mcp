@@ -779,8 +779,14 @@ async def _publish_deck(cmd, args):
             return
         posted = await poster(cmd, args)
         if isinstance(posted, dict) and posted.get("ok") is False:
-            log.warning("deck fan-out %s refused by command channel",
-                        cmd)
+            # status + upstream error words: a bare "refused"
+            # cost a debug cycle dec 17 (ingress verbs missing
+            # from deployed player-api, indistinguishable from
+            # validation/auth refusal in the log).
+            log.warning("deck fan-out %s refused by command "
+                        "channel: status=%s error=%s", cmd,
+                        posted.get("status"),
+                        str(posted.get("error"))[:200])
     except Exception:
         log.warning("deck fan-out %s failed", cmd, exc_info=True)
 
