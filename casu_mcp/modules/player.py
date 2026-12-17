@@ -800,9 +800,11 @@ def build(client=None, library=None):
         "Only on oz's ask or when he has authorized shipping "
         "a build onto his machine.")
 
-    async def _hub(action, reason, wait_secs):
+    async def _hub(action, reason, wait_secs, settings=None):
         payload = {"cmd": "__hub", "action": action,
                    "target": "desktop"}
+        if settings is not None:
+            payload["settings"] = settings
         if reason:
             payload["reason"] = str(reason)[:500]
         wait = min(900.0, max(30.0, float(wait_secs)))
@@ -831,6 +833,20 @@ def build(client=None, library=None):
     async def hub_reload(reason: Optional[str] = None,
                          wait_secs: float = 600) -> dict:
         return await _hub("reload", reason, wait_secs)
+
+    @mcp.tool(description=(
+        "Set casu-deck config keys on oz's machine: "
+        "settings = 1-16 {section, key, value} ini entries, "
+        "approval-gated (default veto:120), validated "
+        "against the options registry; secrets refused. "
+        "Restart-tier keys restart the daemon once "
+        "(phase='applying', verify after). Only on oz's ask. "
+        + HUB_NOTE))
+    async def hub_config_set(settings: list,
+                             reason: Optional[str] = None,
+                             wait_secs: float = 600) -> dict:
+        return await _hub("config-set", reason, wait_secs,
+                          settings=settings)
 
     # -- remote diagnostics (oz dec 16 2026 00:28) ---------------
     # read-only error/state query against the desktop daemon.

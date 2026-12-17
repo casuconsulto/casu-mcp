@@ -73,7 +73,7 @@ def test_surface_no_delete():
                      "player_playlist_remove", "player_play_track",
                      "player_queue", "player_control", "player_ask",
                      "player_view", "player_view_close",
-                     "player_result", "hub_update", "hub_reload",
+                     "player_result", "hub_update", "hub_reload", "hub_config_set",
                      "hub_diagnostics"]
 
 
