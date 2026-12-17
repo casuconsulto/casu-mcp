@@ -1,0 +1,830 @@
+"""api-originated local-agent proposal intents (dec 17 2026).
+
+The origination gap this closes: exec proposals used to originate
+only from inside the lenovo agent (its exec_propose tool over the
+inbound connector), so an agent that could not reach the laptop
+could not even ask. Now a proposal *intent* originates here, at the
+casu-mcp api (MCP property /local, modules/local.py): creating one
+queues it durably and rings oz's phone immediately with a
+"queued for laptop pickup" doorbell. The lenovo agent polls
+outbound over the relay routes below (same relay key as the
+approval mailbox), claims the oldest queued intent (FIFO), builds
+the exact canonical exec proposal itself, posts it to the relay as
+today -- which sends the signable push + deck toast as today --
+then completes the intent with the outcome (approved / denied /
+expired / refused, plus job ids when approved).
+
+Authority stays exactly where it was: this module issues nothing,
+signs nothing, and its validation is shape/size/shell-form hygiene
+mirroring the agent's caps so obvious junk fails fast at propose
+time instead of after a phone buzz. The agent re-validates
+everything against its allow roots, existing-program checks, caps,
+and canonical encoding, and only oz's passkey signature over the
+agent-built canonical bytes issues a grant. An intent is a request
+to ask, never an approval. The creation doorbell therefore carries
+no signable link (bare approve origin only, body says queued / not
+signable yet); the signable link arrives with the agent's proposal
+push, as before. No deck fan-out at intent time: the deck contract
+(__local_proposal, laplaya-remote/docs/local-agent-proposals.md)
+requires an https approve_url and one pending entry replaces the
+prior, so an intent toast would need a fake link and could clobber
+a real proposal entry. The deck hears about it when the real
+proposal posts, through the existing fan-out.
+
+Storage is durable on purpose, unlike the relay mailbox: an intent
+may sit queued while the laptop is asleep/offline, and losing it
+on a casu-mcp restart would silently drop oz's queued ask (the
+phone already buzzed). One json file under state/
+(LOCAL_INTENT_STATE, default state/local-proposal-intents.json),
+mode 600, atomic tmp+replace writes, reloaded on every operation
+(the file is small; no cache to go stale). deploy.sh rsync
+excludes state/, so deploys never wipe it. A corrupt file fails
+closed (propose/status/routes error) rather than silently
+starting empty and dropping queued intents.
+
+Lifecycle: queued -> claimed -> approved|denied|expired|refused,
+queued -> cancelled (MCP cancel, only before claim: once claimed
+the signable proposal may already be live, and withdrawing it is
+the agent's/oz's call, not this queue's), queued -> expired
+(intent_ttl_seconds elapsed unclaimed), claimed -> expired
+(proposal_expires_at + grace elapsed without a completion).
+"""
+import json
+import logging
+import os
+import re
+import secrets
+import threading
+import time
+from datetime import datetime, timezone
+
+from starlette.responses import JSONResponse
+
+from . import relay
+
+log = logging.getLogger(__name__)
+
+PREFIX = relay.PREFIX  # /local-agent/relay/v1
+
+STATUSES = ("queued", "claimed", "approved", "denied", "expired",
+            "refused", "cancelled")
+TERMINAL = ("approved", "denied", "expired", "refused", "cancelled")
+COMPLETE_STATUSES = ("approved", "denied", "expired", "refused")
+
+# shape caps mirror local-agent exec.go where they exist there;
+# the agent remains the authority and re-checks all of them.
+MAX_ENTRIES = 8
+MAX_ARGS_PER_ENTRY = 64
+MAX_ENV_NAMES = 32
+MAX_ENUM_VALUES = 64
+MAX_JOB_SECONDS = 14400
+MAX_CONCURRENT = 2
+ARG_MAX_LEN = 4096
+ENUM_VALUE_MAX_LEN = 1024
+INT_SLOT_BOUND = 9007199254740991  # 2^53-1, exact in js numbers
+REASON_MAX_LEN = 512
+PATH_MAX_LEN = 1024
+DETAIL_MAX_LEN = 1000
+MAX_JOBS = 32
+INTENT_JSON_CAP = 32 * 1024     # serialized intent ceiling
+COMPLETE_BODY_CAP = 32 * 1024
+CLAIM_BODY_CAP = 16 * 1024
+MAX_ACTIVE = 16                 # queued+claimed; one node, fifo
+MAX_RETAINED = 128              # total records kept (terminal pruned)
+DEFAULT_INTENT_TTL = 3600       # laptop pickup window
+MIN_INTENT_TTL = 60
+MAX_INTENT_TTL = 24 * 3600
+MIN_TTL_SECONDS = 60            # grant ttl (window to start jobs)
+MAX_TTL_SECONDS = 24 * 3600     # agent config max ceiling; its own
+                                # configured max may be lower (refused)
+CLAIMED_GRACE_SECONDS = 600     # completion may lag proposal expiry
+CLAIM_FALLBACK_SECONDS = 15 * 60  # claimed w/o proposal_expires_at
+MAX_PROPOSAL_TTL = 15 * 60      # mirrors relay MAX_TTL_SECONDS
+
+# mirror local-agent execShellBasenames / execScriptExtensions:
+# a shell entry is generic command execution with extra steps.
+_SHELL_BASENAMES = {
+    "cmd", "powershell", "pwsh", "bash", "sh", "wsl", "cscript",
+    "wscript", "mshta", "rundll32", "regsvr32",
+    "dash", "ash", "zsh", "fish", "ksh", "mksh", "csh", "tcsh",
+}
+_SCRIPT_EXTENSIONS = {".bat", ".cmd", ".ps1"}
+
+_SLOT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+# clock is injectable for tests
+now_fn = time.time
+_lock = threading.Lock()
+
+
+class IntentError(ValueError):
+    """Validation / state error with a caller-safe message."""
+
+
+class StoreError(RuntimeError):
+    """Durable state unreadable/unwritable: fail closed."""
+
+
+def _iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso(raw):
+    if not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _state_path():
+    return os.environ.get(
+        "LOCAL_INTENT_STATE",
+        os.path.join("state", "local-proposal-intents.json"))
+
+
+# --- durable store ---------------------------------------------------------
+
+def _load():
+    path = _state_path()
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        log.warning("local intent state unreadable: %s", exc)
+        raise StoreError("intent state unreadable; failing closed")
+    intents = data.get("intents") if isinstance(data, dict) else None
+    if not isinstance(intents, list) or not all(
+            isinstance(i, dict) and isinstance(i.get("intent_id"), str)
+            and i.get("status") in STATUSES for i in intents):
+        log.warning("local intent state malformed")
+        raise StoreError("intent state malformed; failing closed")
+    return intents
+
+
+def _save(intents):
+    path = _state_path()
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"version": 1, "intents": intents}, fh)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        log.warning("local intent state write failed: %s", exc)
+        raise StoreError("intent state unwritable; failing closed")
+
+
+def _sweep(intents):
+    """Expire queued/claimed intents past their windows. Returns
+    True when anything changed (caller persists)."""
+    now = now_fn()
+    changed = False
+    for intent in intents:
+        if intent["status"] == "queued":
+            deadline = _parse_iso(intent.get("intent_expires_at"))
+            if deadline is not None and deadline <= now:
+                intent["status"] = "expired"
+                intent["detail"] = intent.get("detail") or \
+                    "intent expired before laptop pickup"
+                intent["completed_at"] = _iso(now)
+                intent["updated_at"] = _iso(now)
+                changed = True
+        elif intent["status"] == "claimed":
+            deadline = _parse_iso(intent.get("proposal_expires_at"))
+            if deadline is not None:
+                deadline += CLAIMED_GRACE_SECONDS
+            else:
+                claimed = _parse_iso(intent.get("claimed_at"))
+                deadline = (claimed + CLAIM_FALLBACK_SECONDS
+                            if claimed is not None else None)
+            if deadline is not None and deadline <= now:
+                intent["status"] = "expired"
+                intent["detail"] = intent.get("detail") or \
+                    "proposal window elapsed without completion"
+                intent["completed_at"] = _iso(now)
+                intent["updated_at"] = _iso(now)
+                changed = True
+    return changed
+
+
+def _prune(intents):
+    """Bound retained history: oldest terminal records go first.
+    Active records are never pruned here (MAX_ACTIVE bounds them)."""
+    while len(intents) > MAX_RETAINED:
+        for idx, intent in enumerate(intents):
+            if intent["status"] in TERMINAL:
+                del intents[idx]
+                break
+        else:
+            break
+
+
+def _transact(mutator):
+    """Load, sweep, mutate, persist under the lock. ``mutator``
+    receives the list and returns (result, dirty). Sweep/prune
+    changes persist even when the mutator itself only reads."""
+    with _lock:
+        intents = _load()
+        dirty = _sweep(intents)
+        result, mut_dirty = mutator(intents)
+        if dirty or mut_dirty:
+            _prune(intents)
+            _save(intents)
+        return result
+
+
+def _find(intents, intent_id):
+    for intent in intents:
+        if intent["intent_id"] == intent_id:
+            return intent
+    return None
+
+
+def _public(intent):
+    return json.loads(json.dumps(intent))
+
+
+# --- validation (shape/size/shell-form; agent is the authority) ------------
+
+def _clean_text(value):
+    return not any(ord(ch) < 0x20 or ord(ch) in (0x2028, 0x2029)
+                   for ch in value)
+
+
+def _is_absolute(path):
+    return path.startswith("/") or bool(_WIN_ABS_RE.match(path)) \
+        or path.startswith("\\\\")
+
+
+def _check_path(value, label):
+    if not isinstance(value, str) or not value.strip():
+        raise IntentError("%s is required" % label)
+    value = value.strip()
+    if len(value) > PATH_MAX_LEN or not _clean_text(value):
+        raise IntentError("%s is too long or contains control "
+                          "characters" % label)
+    if not _is_absolute(value):
+        raise IntentError("%s must be an absolute path" % label)
+    return value
+
+
+def _shell_refusal(program):
+    base = program.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    base = base.lower()
+    stem, dot, ext = base.rpartition(".")
+    ext = "." + ext if dot else ""
+    if ext in _SCRIPT_EXTENSIONS:
+        return "program %r is a shell script (%s); shell forms " \
+               "refuse" % (program, ext)
+    if base in _SHELL_BASENAMES or (stem and stem in _SHELL_BASENAMES):
+        return "program %r is a shell interpreter; shells refuse " \
+               "outright" % program
+    return ""
+
+
+def _check_arg(arg, index):
+    if isinstance(arg, str):
+        if len(arg) > ARG_MAX_LEN or not _clean_text(arg):
+            raise IntentError(
+                "arg %d literal too long or unclean" % index)
+        return arg
+    if not isinstance(arg, dict):
+        raise IntentError(
+            "arg %d must be a literal string or a slot object" % index)
+    unknown = set(arg) - {"slot", "kind", "values", "min", "max",
+                          "under"}
+    if unknown:
+        raise IntentError("arg %d has unknown fields: %s"
+                          % (index, ", ".join(sorted(unknown))))
+    slot, kind = arg.get("slot"), arg.get("kind")
+    if not isinstance(slot, str) or not _SLOT_RE.match(slot):
+        raise IntentError("arg %d slot name invalid" % index)
+    if kind == "enum":
+        if set(arg) - {"slot", "kind", "values"}:
+            raise IntentError("enum slot %r carries int/path fields"
+                              % slot)
+        values = arg.get("values")
+        if not isinstance(values, list) \
+                or not 1 <= len(values) <= MAX_ENUM_VALUES:
+            raise IntentError("enum slot %r must name 1..%d values"
+                              % (slot, MAX_ENUM_VALUES))
+        seen = set()
+        for value in values:
+            if not isinstance(value, str) or not value \
+                    or len(value) > ENUM_VALUE_MAX_LEN \
+                    or not _clean_text(value):
+                raise IntentError(
+                    "enum slot %r has an empty, over-long, or "
+                    "unclean value" % slot)
+            if value in seen:
+                raise IntentError("enum slot %r value %r is "
+                                  "duplicated" % (slot, value))
+            seen.add(value)
+        return {"slot": slot, "kind": "enum", "values": list(values)}
+    if kind == "int":
+        if set(arg) - {"slot", "kind", "min", "max"}:
+            raise IntentError("int slot %r carries enum/path fields"
+                              % slot)
+        lo, hi = arg.get("min"), arg.get("max")
+        if not _is_int(lo) or not _is_int(hi):
+            raise IntentError("int slot %r must name integer min "
+                              "and max" % slot)
+        if lo > hi:
+            raise IntentError("int slot %r min exceeds max" % slot)
+        if lo < -INT_SLOT_BOUND or hi > INT_SLOT_BOUND:
+            raise IntentError("int slot %r bounds exceed the "
+                              "exact-integer range" % slot)
+        return {"slot": slot, "kind": "int", "min": lo, "max": hi}
+    if kind == "path":
+        if set(arg) - {"slot", "kind", "under"}:
+            raise IntentError("path slot %r carries enum/int fields"
+                              % slot)
+        under = _check_path(arg.get("under"),
+                            "path slot %r under" % slot)
+        return {"slot": slot, "kind": "path", "under": under}
+    raise IntentError("arg %d slot kind %r unknown (want enum, int, "
+                      "or path; no free-string slot)" % (index, kind))
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_entries(entries):
+    if not isinstance(entries, list) \
+            or not 1 <= len(entries) <= MAX_ENTRIES:
+        raise IntentError("entries must name 1..%d programs"
+                          % MAX_ENTRIES)
+    checked = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise IntentError("entry %d must be an object" % i)
+        unknown = set(entry) - {"program", "args", "env"}
+        if unknown:
+            raise IntentError("entry %d has unknown fields: %s"
+                              % (i, ", ".join(sorted(unknown))))
+        program = _check_path(entry.get("program"),
+                              "entry %d program" % i)
+        refusal = _shell_refusal(program)
+        if refusal:
+            raise IntentError("entry %d: %s" % (i, refusal))
+        args = entry.get("args") or []
+        if not isinstance(args, list) \
+                or len(args) > MAX_ARGS_PER_ENTRY:
+            raise IntentError("entry %d args must be a list of at "
+                              "most %d" % (i, MAX_ARGS_PER_ENTRY))
+        checked_args, slots = [], set()
+        for j, arg in enumerate(args):
+            checked_arg = _check_arg(arg, j)
+            if isinstance(checked_arg, dict):
+                if checked_arg["slot"] in slots:
+                    raise IntentError(
+                        "entry %d slot %r is defined twice"
+                        % (i, checked_arg["slot"]))
+                slots.add(checked_arg["slot"])
+            checked_args.append(checked_arg)
+        env = entry.get("env") or []
+        if not isinstance(env, list) or len(env) > MAX_ENV_NAMES:
+            raise IntentError("entry %d env must be a list of at "
+                              "most %d names" % (i, MAX_ENV_NAMES))
+        seen = set()
+        for name in env:
+            if not isinstance(name, str) or not _ENV_RE.match(name):
+                raise IntentError(
+                    "entry %d env name %r is not a valid environment "
+                    "variable name" % (i, name))
+            if name.upper() in seen:
+                raise IntentError("entry %d env name %r is "
+                                  "duplicated" % (i, name))
+            seen.add(name.upper())
+        checked.append({"program": program, "args": checked_args,
+                        "env": list(env)})
+    return checked
+
+
+def _check_optional_int(value, label, lo, hi):
+    if value is None:
+        return None
+    if not _is_int(value) or not lo <= value <= hi:
+        raise IntentError("%s must be an integer in %d..%d"
+                          % (label, lo, hi))
+    return value
+
+
+def validate_intent(entries, cwd, reason, max_job_seconds=None,
+                    max_concurrent=None, ttl_seconds=None,
+                    intent_ttl_seconds=None):
+    """Shape-check a proposed intent; returns the normalized fields
+    dict. Raises IntentError. This is hygiene only -- the agent
+    re-validates against allow roots / existing files / its caps
+    and may still refuse, which lands as status refused."""
+    checked_entries = _check_entries(entries)
+    checked_cwd = _check_path(cwd, "cwd")
+    if not isinstance(reason, str) or not reason.strip():
+        raise IntentError("reason is required")
+    reason = reason.strip()
+    if len(reason) > REASON_MAX_LEN or not _clean_text(reason):
+        raise IntentError("reason too long (max %d) or unclean"
+                          % REASON_MAX_LEN)
+    fields = {
+        "entries": checked_entries,
+        "cwd": checked_cwd,
+        "reason": reason,
+        "max_job_seconds": _check_optional_int(
+            max_job_seconds, "max_job_seconds", 1, MAX_JOB_SECONDS),
+        "max_concurrent": _check_optional_int(
+            max_concurrent, "max_concurrent", 1, MAX_CONCURRENT),
+        "ttl_seconds": _check_optional_int(
+            ttl_seconds, "ttl_seconds", MIN_TTL_SECONDS,
+            MAX_TTL_SECONDS),
+        "intent_ttl_seconds": _check_optional_int(
+            intent_ttl_seconds, "intent_ttl_seconds", MIN_INTENT_TTL,
+            MAX_INTENT_TTL) or DEFAULT_INTENT_TTL,
+    }
+    if len(json.dumps(fields).encode()) > INTENT_JSON_CAP:
+        raise IntentError("intent too large (max %d bytes)"
+                          % INTENT_JSON_CAP)
+    return fields
+
+
+# --- doorbell ---------------------------------------------------------------
+
+def _push_payload(intent):
+    """Creation doorbell: queued wording, program basenames, reason,
+    intent expiry, bare approve origin as tap target. Deliberately
+    no request_id and no ?request= link -- nothing is signable yet;
+    the signable push follows when the agent posts the proposal."""
+    names = []
+    for entry in intent["entries"]:
+        name = relay._program_basename(entry["program"])
+        if name and name not in names:
+            names.append(name)
+    title = "local-agent exec queued"
+    if names:
+        title += ": " + ", ".join(names[:3])
+        if len(names) > 3:
+            title += " (+%d more)" % (len(names) - 3)
+    parts = ["queued for laptop pickup",
+             "not signable yet -- a second push carries the "
+             "approval link"]
+    expiry = relay._expiry_text(
+        {"expires_at": intent["intent_expires_at"]})
+    if expiry:
+        parts.append("intent " + expiry)
+    parts.append("cwd " + relay._truncate(
+        " ".join(intent["cwd"].split()), 80))
+    parts.append("reason: " + relay._truncate(
+        " ".join(intent["reason"].split()), 100))
+    return {
+        "title": relay._truncate(title, 120),
+        "body": relay._truncate(" · ".join(parts), 280),
+        "url": relay.APPROVE_ORIGIN + "/",
+        "intent_id": intent["intent_id"],
+        "expires_at": intent["intent_expires_at"],
+    }
+
+
+def _doorbell(intent):
+    ttl = max(60, min(3600, int(
+        (_parse_iso(intent["intent_expires_at"]) or now_fn())
+        - now_fn())))
+    relay.schedule_push_payload(_push_payload(intent), ttl)
+
+
+# --- operations (MCP tools + agent routes share these) ----------------------
+
+def create(entries, cwd, reason, max_job_seconds=None,
+           max_concurrent=None, ttl_seconds=None,
+           intent_ttl_seconds=None):
+    """Validate, queue durably (FIFO), ring the phone. Returns the
+    stored intent. Raises IntentError / StoreError."""
+    fields = validate_intent(entries, cwd, reason, max_job_seconds,
+                             max_concurrent, ttl_seconds,
+                             intent_ttl_seconds)
+    now = now_fn()
+    intent = dict(fields)
+    intent.update({
+        "intent_id": "intent-%s-%s" % (
+            datetime.fromtimestamp(now, timezone.utc).strftime(
+                "%Y%m%d-%H%M%S"), secrets.token_hex(8)),
+        "kind": "exec",
+        "status": "queued",
+        "created_at": _iso(now),
+        "updated_at": _iso(now),
+        "intent_expires_at": _iso(now + fields["intent_ttl_seconds"]),
+        "claimed_at": None,
+        "request_id": None,
+        "approval_url": None,
+        "proposal_expires_at": None,
+        "completed_at": None,
+        "detail": None,
+        "jobs": [],
+    })
+
+    def mutate(intents):
+        active = sum(1 for i in intents
+                     if i["status"] in ("queued", "claimed"))
+        if active >= MAX_ACTIVE:
+            raise IntentError(
+                "intent queue full (%d active); wait for pickup or "
+                "cancel one" % MAX_ACTIVE)
+        intents.append(intent)
+        return _public(intent), True
+
+    created = _transact(mutate)
+    # doorbell only after the intent is durably queued; push
+    # failure never un-queues it (schedule is fire-and-forget).
+    _doorbell(created)
+    return created
+
+
+def status(intent_id=None):
+    """One intent by id, or the latest when omitted. Returns
+    (intent|None, queued_count). Raises IntentError for an
+    unknown explicit id."""
+    def mutate(intents):
+        queued = sum(1 for i in intents if i["status"] == "queued")
+        if intent_id is not None:
+            intent = _find(intents, intent_id)
+            if intent is None:
+                raise IntentError("unknown intent_id %r" % intent_id)
+            return (_public(intent), queued), False
+        latest = _public(intents[-1]) if intents else None
+        return (latest, queued), False
+    return _transact(mutate)
+
+
+def cancel(intent_id):
+    """Cancel a queued intent. Claimed refuses: the signable
+    proposal may already be live and this queue cannot withdraw
+    it. Already-cancelled is idempotent ok."""
+    def mutate(intents):
+        intent = _find(intents, intent_id)
+        if intent is None:
+            raise IntentError("unknown intent_id %r" % intent_id)
+        if intent["status"] == "cancelled":
+            return _public(intent), False
+        if intent["status"] == "claimed":
+            raise IntentError(
+                "intent already claimed by the laptop; the signable "
+                "proposal may be live and cannot be cancelled here "
+                "(deny it on the approval page, or let it expire)")
+        if intent["status"] in TERMINAL:
+            raise IntentError("intent already %s" % intent["status"])
+        intent["status"] = "cancelled"
+        intent["completed_at"] = _iso(now_fn())
+        intent["updated_at"] = _iso(now_fn())
+        return _public(intent), True
+    return _transact(mutate)
+
+
+def list_for_agent(status_filter="queued"):
+    """FIFO pickup list for the agent. Default queued only;
+    status_filter claimed|all for reconciliation after a restart."""
+    def mutate(intents):
+        if status_filter == "all":
+            picked = intents
+        else:
+            picked = [i for i in intents
+                      if i["status"] == status_filter]
+        return [_public(i) for i in picked], False
+    return _transact(mutate)
+
+
+def _check_claim_fields(body):
+    """Validate optional claim/complete linkage fields. Returns the
+    provided subset. Approval url must sit on the approve origin,
+    same pin as the relay doorbell."""
+    fields = {}
+    if body.get("request_id") is not None:
+        request_id = body["request_id"]
+        if not isinstance(request_id, str) \
+                or not relay._ID_RE.match(request_id):
+            raise IntentError("request_id malformed")
+        fields["request_id"] = request_id
+    if body.get("approval_url") is not None:
+        url = body["approval_url"]
+        if not isinstance(url, str) or not (
+                url == relay.APPROVE_ORIGIN
+                or url.startswith(relay.APPROVE_ORIGIN + "/")):
+            raise IntentError("approval_url must be on %s"
+                              % relay.APPROVE_ORIGIN)
+        fields["approval_url"] = url
+    if body.get("proposal_expires_at") is not None:
+        raw = body["proposal_expires_at"]
+        deadline = _parse_iso(raw)
+        now = now_fn()
+        if deadline is None or deadline <= now \
+                or deadline > now + MAX_PROPOSAL_TTL + 60:
+            raise IntentError(
+                "proposal_expires_at missing, past, or too far out")
+        fields["proposal_expires_at"] = _iso(deadline)
+    return fields
+
+
+def _apply_linkage(intent, fields):
+    for key, value in fields.items():
+        existing = intent.get(key)
+        if existing is not None and existing != value:
+            raise IntentError(
+                "%s already recorded as %r; refusing to rebind"
+                % (key, existing))
+        intent[key] = value
+
+
+def claim(intent_id, body):
+    """queued -> claimed (agent pickup). Linkage fields
+    (request_id/approval_url/proposal_expires_at) are optional so
+    the agent may claim before or after posting the proposal;
+    re-claiming a claimed intent fills them in. Terminal or
+    expired intents refuse with their status."""
+    fields = _check_claim_fields(body or {})
+
+    def mutate(intents):
+        intent = _find(intents, intent_id)
+        if intent is None:
+            raise IntentError("unknown intent_id %r" % intent_id)
+        if intent["status"] in TERMINAL:
+            raise IntentError("intent already %s" % intent["status"])
+        _apply_linkage(intent, fields)
+        if intent["status"] == "queued":
+            intent["status"] = "claimed"
+            intent["claimed_at"] = _iso(now_fn())
+        intent["updated_at"] = _iso(now_fn())
+        return _public(intent), True
+    return _transact(mutate)
+
+
+def complete(intent_id, body):
+    """claimed (or queued, for an agent-side refusal before claim)
+    -> approved|denied|expired|refused, with optional detail and
+    jobs. Re-completing with the same status is idempotent; a
+    different terminal status conflicts."""
+    body = body or {}
+    new_status = body.get("status")
+    if new_status not in COMPLETE_STATUSES:
+        raise IntentError("status must be one of %s"
+                          % ", ".join(COMPLETE_STATUSES))
+    detail = body.get("detail")
+    if detail is not None and (not isinstance(detail, str)
+                               or len(detail) > DETAIL_MAX_LEN):
+        raise IntentError("detail must be a string of at most %d "
+                          "chars" % DETAIL_MAX_LEN)
+    jobs = body.get("jobs")
+    if jobs is not None:
+        if not isinstance(jobs, list) or len(jobs) > MAX_JOBS \
+                or not all(isinstance(j, dict) for j in jobs):
+            raise IntentError("jobs must be a list of at most %d "
+                              "objects" % MAX_JOBS)
+        if len(json.dumps(jobs).encode()) > COMPLETE_BODY_CAP:
+            raise IntentError("jobs too large")
+    fields = _check_claim_fields(body)
+
+    def mutate(intents):
+        intent = _find(intents, intent_id)
+        if intent is None:
+            raise IntentError("unknown intent_id %r" % intent_id)
+        if intent["status"] in TERMINAL:
+            if intent["status"] == new_status:
+                return _public(intent), False
+            raise IntentError("intent already %s" % intent["status"])
+        _apply_linkage(intent, fields)
+        intent["status"] = new_status
+        if detail is not None:
+            intent["detail"] = detail
+        if jobs is not None:
+            intent["jobs"] = jobs
+        intent["completed_at"] = _iso(now_fn())
+        intent["updated_at"] = _iso(now_fn())
+        return _public(intent), True
+    return _transact(mutate)
+
+
+# --- agent routes (relay key, beside the approval mailbox) ------------------
+
+def _json(obj, status=200):
+    return JSONResponse(obj, status_code=status,
+                        headers={"cache-control": "no-store"})
+
+
+def _err(message, status):
+    return _json({"ok": False, "error": message}, status)
+
+
+def _agent_gate(request):
+    auth = relay._agent_authorized(request)
+    if auth is None:
+        return _err("relay key not configured", 503)
+    if not auth:
+        return _err("unauthorized", 401)
+    return None
+
+
+async def _read_body(request, cap, required=False):
+    raw = await request.body()
+    if len(raw) > cap:
+        return None, _err("body too large", 413)
+    if not raw:
+        if required:
+            return None, _err("body must be a json object", 400)
+        return {}, None
+    try:
+        obj = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None, _err("body is not json", 400)
+    if not isinstance(obj, dict):
+        return None, _err("body must be a json object", 400)
+    return obj, None
+
+
+def _intent_error_status(exc):
+    message = str(exc)
+    if message.startswith("unknown intent_id"):
+        return 404
+    if "already" in message:
+        return 409
+    return 400
+
+
+async def agent_list_intents(request):
+    gate = _agent_gate(request)
+    if gate:
+        return gate
+    status_filter = request.query_params.get("status", "queued")
+    if status_filter not in ("queued", "claimed", "all"):
+        return _err("status must be queued, claimed, or all", 400)
+    try:
+        intents = list_for_agent(status_filter)
+    except StoreError as exc:
+        return _err(str(exc), 500)
+    return _json({"ok": True, "intents": intents})
+
+
+async def agent_claim_intent(request):
+    gate = _agent_gate(request)
+    if gate:
+        return gate
+    body, err = await _read_body(request, CLAIM_BODY_CAP)
+    if err:
+        return err
+    try:
+        intent = claim(request.path_params["intent_id"], body)
+    except IntentError as exc:
+        return _err(str(exc), _intent_error_status(exc))
+    except StoreError as exc:
+        return _err(str(exc), 500)
+    return _json({"ok": True, "intent": intent})
+
+
+async def agent_complete_intent(request):
+    gate = _agent_gate(request)
+    if gate:
+        return gate
+    body, err = await _read_body(request, COMPLETE_BODY_CAP,
+                                 required=True)
+    if err:
+        return err
+    try:
+        intent = complete(request.path_params["intent_id"], body)
+    except IntentError as exc:
+        return _err(str(exc), _intent_error_status(exc))
+    except StoreError as exc:
+        return _err(str(exc), 500)
+    return _json({"ok": True, "intent": intent})
+
+
+def routes():
+    """Starlette routes for agent intent pickup; mounted by app.py.
+    Same prefix + relay-key auth as the approval mailbox, so the
+    chassis auth exemption already covers them."""
+    from starlette.routing import Route
+    p = PREFIX
+    return [
+        Route(p + "/intents", agent_list_intents, methods=["GET"]),
+        Route(p + "/intents/{intent_id}/claim", agent_claim_intent,
+              methods=["POST"]),
+        Route(p + "/intents/{intent_id}/complete",
+              agent_complete_intent, methods=["POST"]),
+    ]
+
+
+def _reset_for_tests():
+    # state lives in the file (tests point LOCAL_INTENT_STATE at a
+    # tmp path); nothing cached to clear.
+    pass

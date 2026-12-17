@@ -17,11 +17,11 @@ from starlette.applications import Starlette
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
-from . import (approval_ledger, card_bus, deck_cards, oauth, relay,
-               token_minter)
+from . import (approval_ledger, card_bus, deck_cards, local_intents,
+               oauth, relay, token_minter)
 from .auth import BearerAuthMiddleware
 from .modules import (bouncer, cads, discord, gigglebitch, kinesys,
-                      player, pond, tacitus, tasks, up)
+                      local, player, pond, tacitus, tasks, up)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -38,6 +38,7 @@ PROPERTIES = {
     "bouncer": bouncer.build,
     "tacitus": tacitus.build,
     "discord": discord.build,
+    "local": local.build,
 }
 
 LANDING = """<!doctype html>
@@ -83,6 +84,7 @@ patch, check, dispatch, history. never delete.</p>
 <p><code>POST /player</code> — la.playa library search, now playing, stats, playlists.</p>
 <p><code>POST /cads</code> — recovery check-ins: record, today, recent, latest.</p>
 <p><code>POST /tacitus</code> — tacitus's own irc identity via the bownser drive api: status, channels, history, search, send, join, part. oz holds the kill switch.</p>
+<p><code>POST /local</code> — local-agent proposal intents: queue an exact exec proposal at the api, phone doorbell immediately, laptop claims it outbound and posts the signable proposal for oz's passkey. issues nothing by itself.</p>
 <p><code>POST /discord</code> — admin tools for oz's discord servers: channels, roles, messages, threads, invites, moderation, declarative structure apply (dry-run first).</p>
 <p class="mut">more properties register here as modules (
 up-service, kinesys, gigglebitch, retention-pond — all live). each wraps its
@@ -173,13 +175,17 @@ def build_app(properties=None):
         # local-agent phone-approval relay mailbox (relay.py, phase 2b
         # slice 2): untrusted transport, agent bearer relay key on agent
         # routes, signature-gated page routes for approve.casuconsulto.click.
+        # api-originated proposal intents (local_intents.py,
+        # dec 17): agent pickup routes under the same relay prefix
+        # + relay key; MCP tools on the /local property above.
         # casu-deck card mailbox (deck_cards.py, dec 16): daemon
         # live/resolved posts id-bound, phone routes passcode-session
         # gated inside; shares relay push subscriptions.
         # card bus (card_bus.py, phases 1-2 dec 16): /cards/v1
         # beside the relay; surfaces answer, daemon is desktop
         # surface + executor, build-91 relay stays fallback.
-    ] + relay.routes() + deck_cards.routes() + card_bus.routes()
+    ] + relay.routes() + local_intents.routes() \
+        + deck_cards.routes() + card_bus.routes()
         + approval_ledger.routes(),
         lifespan=lifespan)
     return BearerAuthMiddleware(PropertyDispatcher(app, sub_apps))

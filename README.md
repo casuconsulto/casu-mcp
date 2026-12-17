@@ -113,6 +113,46 @@ records there. one door, many rooms, and every room has its own lock.
   push). Phone answers/pauses forward server-side over the player command
   channel as `__phone_answer`/`__phone_pause` (target desktop, hash-bound;
   the daemon arbitrates first-answer-wins). In-memory like the relay.
+- **local proposal intents** (`casu_mcp/local_intents.py` +
+  `casu_mcp/modules/local.py`, dec 17 2026): api-originated exec
+  proposals. `POST /local` tools `local_exec_propose(entries, cwd,
+  reason, max_job_seconds?, max_concurrent?, ttl_seconds?,
+  intent_ttl_seconds?)`, `local_proposal_status(intent_id?)`
+  (omitted = latest), `local_proposal_cancel(intent_id)`. Creating
+  an intent issues nothing: it queues durably (FIFO,
+  `state/local-proposal-intents.json`, mode 600, atomic writes,
+  `LOCAL_INTENT_STATE` override; corrupt file fails closed) and
+  immediately rings the relay web-push doorbell with queued
+  wording — program basenames + reason + intent expiry, bare
+  approve origin, **no signable link and no request_id**. The
+  lenovo agent picks intents up outbound under the relay key:
+  `GET /local-agent/relay/v1/intents` (queued FIFO;
+  `?status=claimed|all` for reconciliation),
+  `POST /local-agent/relay/v1/intents/{id}/claim` (optional
+  `request_id`/`approval_url`/`proposal_expires_at` linkage, so
+  the agent may claim before or after posting the proposal;
+  approval_url pinned to the approve origin),
+  `POST /local-agent/relay/v1/intents/{id}/complete`
+  (`status` approved|denied|expired|refused, optional `detail`,
+  `jobs`, linkage; same-status re-complete is idempotent).
+  Statuses: `queued|claimed|approved|denied|expired|refused|
+  cancelled`. Queued intents expire after `intent_ttl_seconds`
+  (default 3600, 60..86400); claimed ones expire at
+  `proposal_expires_at` + 600s completion grace (15min fallback
+  when unlinked). Cancel works only while queued — once claimed
+  the signable proposal may be live and this queue cannot
+  withdraw it. Validation here is shape/size/shell-form hygiene
+  mirroring the agent's caps (1-8 entries, absolute non-shell
+  programs, typed slots, env names, `max_job_seconds` ≤14400,
+  `max_concurrent` 1-2, grant `ttl_seconds` 60..86400, reason
+  ≤512, 32KiB serialized cap, ≤16 active); the agent remains the
+  authority (allow roots, existing programs, its configured caps,
+  canonical bytes) and may refuse, which lands as `refused`. The
+  agent's proposal post then sends the signable phone push + deck
+  toast exactly as before. No deck fan-out at intent time: the
+  `__local_proposal` contract requires an https approve_url and
+  one pending entry replaces the prior, so an intent toast would
+  need a fake link and could clobber a real proposal.
 
 ## endpoints
 
@@ -128,6 +168,7 @@ records there. one door, many rooms, and every room has its own lock.
 | `POST /tacitus` | tacitus irc identity (bownser drive api, api.casuconsulto.click/bownser) | `tacitus_status` `tacitus_channels` `tacitus_history` `tacitus_search` `tacitus_send` `tacitus_join` `tacitus_part` — tacitus's own nick (f28/f29), scoped per-user token `TACITUS_BOWNSER_TOKEN` (twin: api_token in bownser users.json on cloudzy); no `-- tacitus` tag (own nick); conduct defaults in tool descriptions (speak when mentioned/dm, explicit agent, privacy boundary, daemon flood caps); oz holds the kill switch (bownser `POST /user-state`), deliberately no enable/disable tool here |
 | `POST /tasks` | durable task store (api.casuconsulto.click/tasks, loopback :8005) | `tasks_list` `tasks_get` `tasks_create` `tasks_patch` `tasks_check` `tasks_dispatch` `tasks_history` — deliberately no export, no delete (tasks are never deleted) |
 
+| `POST /local` | local-agent proposal intents (queue in this service, `state/local-proposal-intents.json`) | `local_exec_propose` `local_proposal_status` `local_proposal_cancel` — api-originated exec asks: queue + immediate queued-doorbell push (no signable link), laptop claims outbound via relay intents routes and posts the signable proposal; issues nothing by itself, agent + oz's passkey stay the authority |
 | `POST /discord` | discord admin (casu-discord-admin go service, loopback :8023) | 141 `discord_*` tools mirroring the go service: guilds/channels/roles/overwrites/messages/threads/invites/members/moderation, guild/self edit, reactions/pins/bulk-delete, webhooks (tokens stored service-side, redacted), emojis/stickers, events/stages, automod, welcome/onboarding/templates, dm (explicit-ask; group dms impossible for bots), application-command registration (rest-only: no interaction receipt), `apply_structure` (dry-run unless confirm, never deletes); destructive tools require confirm=true + reason, enforced in the go service; no guild delete / ownership transfer. separate discord app from the public gigglebitch bot, administrator per oz dec 14 2026; token lives only in the go service env, this module hmac-signs with `DISCORD_ADMIN_HMAC_SECRET`; no signature tag on sends (oz dec 14/16 2026: the tacitus account speaks in its own voice, content passes through as written) |
 
 The audit queue (tasks, cads, player, up, kinesys, gigglebitch, pond) is all live as of Dec 11, 2026. Bouncer joined the same evening on oz's
