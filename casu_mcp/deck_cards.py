@@ -35,7 +35,11 @@ Auth split:
   relay already holds), rate-limited per IP, issuing a short-lived
   (~12h) HMAC session bearer keyed by ``DECK_CARD_SESSION_SECRET``
   (deploy-generated once, preserved). CORS pinned to the approve
-  origin, like relay.py.
+  origin, like relay.py. passkey login (dec 17, webauthn.py) is an
+  alternative to the passcode on the same routes: rp_id
+  approve.casuconsulto.click, enrollment gated by the passcode,
+  assertion mints the identical session bearer (so the card bus,
+  which accepts this session, accepts passkey logins unchanged).
 - fail closed: unset/malformed ``MCP_PASSCODE_HASH`` or unset
   ``DECK_CARD_SESSION_SECRET`` -> phone routes 503. The daemon
   live/resolved posts still record state in that case (so the
@@ -64,12 +68,14 @@ from datetime import datetime, timezone
 
 from starlette.responses import JSONResponse
 
-from . import relay
+from . import relay, webauthn
 
 log = logging.getLogger(__name__)
 
 PREFIX = "/deck-cards/v1"
 APPROVE_ORIGIN = relay.APPROVE_ORIGIN
+PASSKEY_RP_ID = "approve.casuconsulto.click"
+PASSKEY_SURFACE = "deck-cards"
 
 EXPECTED_TTL = 20 * 60      # registered but never parked: sweep
 RESOLVED_TTL = 60 * 60      # recently-resolved list linger
@@ -327,9 +333,15 @@ def _auth_configured():
     return passcode_hash, secret
 
 
-def _issue_session(secret):
+def _issue_session(secret, auth_method="passcode"):
+    # same v1 token format either way; a passkey login (passkey_
+    # auth.py, dec 17) marks the nonce with a "pk" prefix inside
+    # the HMAC'd payload, so session_auth_method can name how the
+    # session was minted without trusting a client-sent label.
     expires = int(now_fn()) + SESSION_TTL
-    payload = "v1.%d.%s" % (expires, secrets.token_hex(8))
+    nonce = "pk" + secrets.token_hex(7) if auth_method == "passkey" \
+        else secrets.token_hex(8)
+    payload = "v1.%d.%s" % (expires, nonce)
     sig = hmac.new(secret.encode(), payload.encode(),
                    hashlib.sha256).hexdigest()
     return "%s.%s" % (payload, sig), expires
@@ -359,6 +371,20 @@ def session_valid(request):
     Unconfigured auth validates nothing (fail closed)."""
     config = _auth_configured()
     return config is not None and _session_valid(request, config[1])
+
+
+def session_auth_method(request):
+    """ "passkey-session" | "passcode-session" for a valid deck
+    session, else None. The method rides in the HMAC'd nonce
+    (see _issue_session), so the bus audit names it from the
+    credential itself, not from a client-asserted label."""
+    if not session_valid(request):
+        return None
+    token = request.headers.get("authorization", "")[len("Bearer "):]
+    parts = token.split(".")
+    if len(parts) == 4 and parts[2].startswith("pk"):
+        return "passkey-session"
+    return "passcode-session"
 
 
 def _phone_gate(request):
@@ -405,6 +431,121 @@ async def phone_auth(request):
         "token_type": "Bearer",
         "expires_at": _iso(expires),
         "expires_in": SESSION_TTL,
+        "auth_method": "passcode",
+    })
+
+
+# --- phone passkey auth (alternative to the passcode, dec 17) --------------
+# webauthn.py owns verification + the per-rp credential registry
+# (state/passkeys.json); this layer owns gating, rate limits, and
+# the session. enrollment is passcode-gated (bootstrap); a login
+# assertion mints the identical session bearer phone_auth mints,
+# marked passkey in the token nonce like passkey_auth.py's login.
+
+def _passkey_gate(request):
+    """(error_response, config): preflight/rate, 503 unconfigured,
+    429 when the shared auth-failure bucket is full."""
+    gate = _gate(request)
+    if gate:
+        return gate, None
+    config = _auth_configured()
+    if config is None:
+        return _err("deck card phone auth not configured", 503), None
+    ip = _client_ip(request)
+    now = now_fn()
+    failures = [t for t in _auth_failures.get(ip, []) if now - t < 600]
+    _auth_failures[ip] = failures
+    if len(failures) >= AUTH_FAILURES_PER_10MIN:
+        return _err("rate limited", 429), None
+    return None, config
+
+
+def _record_auth_failure(request):
+    _auth_failures.setdefault(_client_ip(request), []).append(now_fn())
+
+
+def _passcode_ok(body, config):
+    passcode = body.get("passcode")
+    presented = hashlib.sha256(passcode.encode()).hexdigest() \
+        if isinstance(passcode, str) and 0 < len(passcode) <= 256 else ""
+    return bool(presented) and hmac.compare_digest(presented, config[0])
+
+
+async def passkey_enroll_options(request):
+    gate, config = _passkey_gate(request)
+    if gate:
+        return gate
+    body, err = await _read_json(request, PHONE_BODY_CAP)
+    if err:
+        return err
+    if not _passcode_ok(body, config):
+        _record_auth_failure(request)
+        return _err("unauthorized", 401)
+    try:
+        options = webauthn.creation_options(
+            PASSKEY_RP_ID, "casuconsulto approve", PASSKEY_SURFACE)
+    except webauthn.RegistryError:
+        return _err("passkey registry unavailable", 503)
+    return _json({"ok": True, "publicKey": options})
+
+
+async def passkey_enroll_finish(request):
+    gate, config = _passkey_gate(request)
+    if gate:
+        return gate
+    body, err = await _read_json(request, PHONE_BODY_CAP)
+    if err:
+        return err
+    try:
+        record = webauthn.finish_enrollment(
+            PASSKEY_RP_ID, APPROVE_ORIGIN, PASSKEY_SURFACE,
+            body.get("credential"))
+    except webauthn.RegistryError:
+        return _err("passkey registry unavailable", 503)
+    except webauthn.WebAuthnError as exc:
+        _record_auth_failure(request)
+        return _err(str(exc), 401)
+    return _json({"ok": True, "enrolled": True,
+                  "credential_id": record["credential_id"]})
+
+
+async def passkey_login_options(request):
+    gate, config = _passkey_gate(request)
+    if gate:
+        return gate
+    try:
+        options = webauthn.request_options(PASSKEY_RP_ID, PASSKEY_SURFACE)
+        enrolled = webauthn.enrolled_count(PASSKEY_RP_ID) > 0
+    except webauthn.RegistryError:
+        return _err("passkey registry unavailable", 503)
+    return _json({"ok": True, "enrolled": enrolled,
+                  "publicKey": options})
+
+
+async def passkey_login_finish(request):
+    gate, config = _passkey_gate(request)
+    if gate:
+        return gate
+    body, err = await _read_json(request, PHONE_BODY_CAP)
+    if err:
+        return err
+    try:
+        webauthn.finish_login(PASSKEY_RP_ID, APPROVE_ORIGIN,
+                              PASSKEY_SURFACE, body.get("credential"))
+    except webauthn.RegistryError:
+        return _err("passkey registry unavailable", 503)
+    except webauthn.WebAuthnError as exc:
+        _record_auth_failure(request)
+        return _err(str(exc), 401)
+    token, expires = _issue_session(config[1], auth_method="passkey")
+    return _json({
+        "ok": True,
+        "token": token,
+        "session_token": token,
+        "token_type": "Bearer",
+        "expires_at": _iso(expires),
+        "expires_in": SESSION_TTL,
+        "auth_method": "passkey",
     })
 
 
@@ -761,6 +902,14 @@ def routes():
     p = PREFIX
     return [
         Route(p + "/auth", phone_auth, methods=["POST", "OPTIONS"]),
+        Route(p + "/passkey/enroll/options", passkey_enroll_options,
+              methods=["POST", "OPTIONS"]),
+        Route(p + "/passkey/enroll/finish", passkey_enroll_finish,
+              methods=["POST", "OPTIONS"]),
+        Route(p + "/passkey/login/options", passkey_login_options,
+              methods=["POST", "OPTIONS"]),
+        Route(p + "/passkey/login/finish", passkey_login_finish,
+              methods=["POST", "OPTIONS"]),
         Route(p + "/cards", phone_list, methods=["GET", "OPTIONS"]),
         Route(p + "/cards/{phone_id}", phone_detail,
               methods=["GET", "OPTIONS"]),

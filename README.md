@@ -113,6 +113,31 @@ records there. one door, many rooms, and every room has its own lock.
   push). Phone answers/pauses forward server-side over the player command
   channel as `__phone_answer`/`__phone_pause` (target desktop, hash-bound;
   the daemon arbitrates first-answer-wins). In-memory like the relay.
+- **passkey alternative** (`casu_mcp/webauthn.py`, dec 17 2026):
+  passcode stays an alternative everywhere; a webauthn passkey
+  assertion is another way in on three surfaces — deck phone auth
+  (`POST /deck-cards/v1/passkey/{enroll,login}/{options,finish}`,
+  rp_id `approve.casuconsulto.click`), oauth consent
+  (`POST /authorize/passkey/{enroll,login}/{options,finish}`) and
+  token minter (`POST /token-minter/passkey/{enroll,login}/
+  {options,finish}`), both rp_id `mcp.casuconsulto.click`.
+  enrollment is gated by the existing passcode (bootstrap); login
+  mints exactly what the passcode mints (deck session bearer —
+  marked passkey in the token nonce — oauth authorization code
+  bound to the params the challenge was issued for, token-minter
+  30-min session the forms accept in place of the passcode, keyed
+  by `TOKEN_MINTER_SESSION_SECRET`). verifier is hand-rolled on
+  `cryptography`: ES256/EdDSA/RS256, attestation `none` + packed
+  self only (x5c refused), clientData type/challenge/origin/
+  crossOrigin, rpIdHash, UP+UV required, signCount clone check.
+  challenges single-use, 180s, bound to rp+purpose+surface+
+  context. registry `state/passkeys.json` (mode 600, atomic,
+  per rp_id; corrupt fails closed, passcode unaffected).
+  consent + minter pages carry passkey/enroll buttons with
+  passcode fallback; the approve PWA deck login button is the
+  sibling passkey_auth slice (`/deck-cards/v1/passkey/{challenge,
+  register,login}`, own registry) — two deck enroll flows exist
+  until reconciled, see that module.
 - **local proposal intents** (`casu_mcp/local_intents.py` +
   `casu_mcp/modules/local.py`, dec 17 2026): api-originated exec
   proposals. `POST /local` tools `local_exec_propose(entries, cwd,

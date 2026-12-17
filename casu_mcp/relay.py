@@ -57,8 +57,10 @@ approval still happens on the page with the passkey. A compromised
 relay could already read proposals, so the summary leaks nothing new
 to it; the push service sees only aes128gcm ciphertext (RFC 8291)
 plus the endpoint it issued. Subscribing needs a one-time code the
-agent registers by hash (same normalized-code sha256 as enrollment),
-so strangers cannot point the doorbell at their own phone. Push
+agent registers by hash (same normalized-code sha256 as enrollment)
+— or, since dec 17, a registered dashboard passkey assertion
+(passkey_auth.py, purpose=subscribe) — so strangers cannot point
+the doorbell at their own phone. Push
 failures never block or fail the proposal post.
 
 Deck fan-out (oz 2026-12-16 23:22 cst): the api delivers a NEW
@@ -1188,6 +1190,27 @@ async def page_post_push_subscribe(request):
     sub = _valid_subscription(body.get("subscription"))
     if sub is None:
         return _err("invalid subscription", 400, cors=True)
+    # passkey alternative (dec 17, "passkey everywhere passcode
+    # required, passcode stays"): a registered dashboard passkey
+    # assertion (purpose=subscribe challenge from passkey_auth)
+    # stands in for the one-time code. Code path below unchanged.
+    if body.get("assertion") is not None:
+        from . import passkey_auth
+        if passkey_auth.verify_assertion(
+                request, body["assertion"], "subscribe") is None:
+            return _err("passkey assertion refused", 401, cors=True)
+        subs = [s for s in _load_subs()
+                if s["endpoint"] != sub["endpoint"]]
+        if len(subs) >= MAX_SUBSCRIPTIONS:
+            return _err("too many subscriptions", 429, cors=True)
+        subs.append(sub)
+        try:
+            _persist_subs(subs)
+        except OSError:
+            log.warning("storing push subscription failed",
+                        exc_info=True)
+            return _err("could not store subscription", 500, cors=True)
+        return _json({"ok": True, "auth_method": "passkey"}, cors=True)
     code = body.get("code")
     presented = _code_hash(code) if isinstance(code, str) \
         and 0 < len(code) <= 128 else ""

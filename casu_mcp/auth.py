@@ -56,7 +56,13 @@ class BearerAuthMiddleware:
                  # session inside.
                  # card bus (card_bus.py): per-surface/origin
                  # credentials checked inside, fail closed.
-                 public_prefixes=("/local-agent/relay/v1/",
+                 # passkey json endpoints (dec 17): oauth consent
+                 # + token minter alternatives; each gates itself
+                 # (passcode-gated enrollment, assertion login,
+                 # shared failure buckets).
+                 public_prefixes=("/authorize/passkey/",
+                                  "/token-minter/passkey/",
+                                  "/local-agent/relay/v1/",
                                   "/deck-cards/v1/",
                                   "/cards/v1/",
                                   # approval history (approval_ledger.py):

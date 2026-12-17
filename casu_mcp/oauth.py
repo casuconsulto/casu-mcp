@@ -13,7 +13,10 @@ Shape:
   when the client asks for a confidential auth method. Public
   clients (``token_endpoint_auth_method: none``) rely on PKCE.
 - ``GET/POST /authorize``: consent page gated by oz's existing
-  passcode, verified against its sha256 hash (``MCP_PASSCODE_HASH``,
+  passcode (or, dec 17, a webauthn passkey assertion against
+  rp_id mcp.casuconsulto.click — enrollment passcode-gated,
+  assertion mints the same authorization code; see webauthn.py),
+  verified against its sha256 hash (``MCP_PASSCODE_HASH``,
   seeded from the dashboard's ``DASHBOARD_UI_PASSCODE_HASH`` and
   preserved across deploys by deploy.sh — the dashboard passcode,
   which is NOT the tasks/bidipoqo passcode; plaintext is never
@@ -43,6 +46,8 @@ from urllib.parse import urlencode, urlparse
 
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+from . import webauthn
+
 ISSUER = os.environ.get("MCP_ISSUER", "https://mcp.casuconsulto.click")
 RESOURCE = ISSUER
 SCOPE = "mcp"
@@ -58,6 +63,14 @@ PUBLIC_PATHS = (
     "/authorize",
     "/token",
 )
+
+# passkey alternative to the consent passcode (dec 17): rp_id is
+# the issuer host (mcp.casuconsulto.click in prod), origin the
+# issuer itself. enrollment gated by the passcode; a login
+# assertion mints the same single-use code the passcode mints.
+PASSKEY_RP_ID = urlparse(ISSUER).hostname or "mcp.casuconsulto.click"
+PASSKEY_ORIGIN = ISSUER.rstrip("/")
+PASSKEY_SURFACE = "oauth-consent"
 
 
 def _hash(value):
@@ -394,9 +407,72 @@ background:#123d16;color:#7dff8a;border:2px solid #2a4a2a;border-radius:6px}}
 autofocus required></label>
 <button type="submit">authorize</button>
 </form>
+<div id="passkey-ui" hidden>
+<button type="button" id="passkey-login">authorize with passkey</button>
+<button type="button" id="passkey-enroll">enroll a passkey
+(uses the passcode above)</button>
+<p class="mut" id="passkey-msg"></p>
+</div>
 <p class="mut">same passcode as the dashboard. this grants the client
 an access token; no secret changes hands.</p>
-</div></main></body></html>
+</div></main>
+<script>{passkey_js}</script>
+<script>
+(function(){{
+  if(!pkSupported())return;
+  document.getElementById("passkey-ui").hidden=false;
+  var msg=document.getElementById("passkey-msg");
+  function params(){{var out={{}};
+    document.querySelectorAll("form input[type=hidden]").forEach(
+      function(el){{if(el.name!=="username")out[el.name]=el.value;}});
+    return out;}}
+  function fail(text){{msg.textContent=text+
+    " the passcode form above still works.";}}
+  document.getElementById("passkey-login").addEventListener(
+    "click",async function(){{
+    msg.textContent="waiting for passkey…";
+    try{{
+      var opt=await pkPost("/authorize/passkey/login/options",params());
+      if(opt.status!==200||!opt.data||!opt.data.publicKey)
+        return fail("passkey options refused ("+opt.status+").");
+      if(!opt.data.enrolled)
+        return fail("no passkey enrolled for this site yet — "+
+          "enroll one below first.");
+      var cred=await pkGet(opt.data.publicKey);
+      var fin=await pkPost("/authorize/passkey/login/finish",
+        {{credential:cred}});
+      if(fin.status===200&&fin.data&&fin.data.redirect_uri){{
+        window.location=fin.data.redirect_uri;return;}}
+      fail("passkey refused ("+fin.status+")"+
+        (fin.data&&fin.data.error?": "+fin.data.error:"")+".");
+    }}catch(e){{fail("passkey prompt cancelled or unavailable.");}}
+  }});
+  document.getElementById("passkey-enroll").addEventListener(
+    "click",async function(){{
+    var passcode=document.querySelector(
+      "input[name=passcode]").value;
+    if(!passcode){{msg.textContent=
+      "type the passcode first — enrollment is gated by it.";return;}}
+    msg.textContent="waiting for passkey…";
+    try{{
+      var opt=await pkPost("/authorize/passkey/enroll/options",
+        {{passcode:passcode}});
+      if(opt.status!==200||!opt.data||!opt.data.publicKey)
+        return fail("enrollment options refused ("+opt.status+")"+
+          (opt.data&&opt.data.error?": "+opt.data.error:"")+".");
+      var cred=await pkCreate(opt.data.publicKey);
+      var fin=await pkPost("/authorize/passkey/enroll/finish",
+        {{credential:cred}});
+      if(fin.status===200){{
+        msg.textContent="passkey enrolled. now tap "+
+          "'authorize with passkey'.";return;}}
+      fail("enrollment refused ("+fin.status+")"+
+        (fin.data&&fin.data.error?": "+fin.data.error:"")+".");
+    }}catch(e){{fail("passkey prompt cancelled or unavailable.");}}
+  }});
+}})();
+</script>
+</body></html>
 """
 
 
@@ -408,7 +484,7 @@ def _consent_page(params, client_name, error="", status=200):
     body = _CONSENT.format(
         client_name=html.escape(client_name or "a client"),
         error='<p class="err">%s</p>' % html.escape(error) if error else "",
-        hidden=hidden)
+        hidden=hidden, passkey_js=webauthn.PASSKEY_JS)
     return HTMLResponse(body, status_code=status,
                         headers={"cache-control": "no-store"})
 
@@ -495,6 +571,133 @@ async def authorize(request):
     sep = "&" if "?" in params["redirect_uri"] else "?"
     return RedirectResponse(
         params["redirect_uri"] + sep + urlencode(query), status_code=302,
+        headers={"cache-control": "no-store"})
+
+
+# ------------------------------------------------------- passkey consent
+# json endpoints behind the consent page buttons. login options
+# validate the authorize params exactly like GET/POST /authorize
+# and bind them into the challenge server-side; finish mints the
+# code from that bound context, never from client-sent params.
+
+def _passkey_error(status, message):
+    return JSONResponse({"ok": False, "error": message},
+                        status_code=status,
+                        headers={"cache-control": "no-store"})
+
+
+async def _json_body(request):
+    try:
+        body = await request.json()
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+async def passkey_login_options(request):
+    ip = _client_ip(request)
+    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
+        return _passkey_error(429, "too many attempts — wait a bit")
+    body = await _json_body(request)
+    if body is None:
+        return _passkey_error(400, "json body required")
+    params = {k: body.get(k, "") if isinstance(body.get(k, ""), str)
+              else "" for k in (
+                  "client_id", "redirect_uri", "response_type", "state",
+                  "scope", "code_challenge", "code_challenge_method",
+                  "resource")}
+    client, error = _validate_authorize(params)
+    if error is not None:
+        return _passkey_error(400, "unknown client or redirect_uri")
+    problem = _check_authorize_params(params)
+    if problem:
+        return _passkey_error(400, problem)
+    try:
+        options = webauthn.request_options(
+            PASSKEY_RP_ID, PASSKEY_SURFACE, context=params)
+        enrolled = webauthn.enrolled_count(PASSKEY_RP_ID) > 0
+    except webauthn.RegistryError:
+        return _passkey_error(503, "passkey registry unavailable")
+    return JSONResponse({"ok": True, "enrolled": enrolled,
+                         "publicKey": options},
+                        headers={"cache-control": "no-store"})
+
+
+async def passkey_login_finish(request):
+    ip = _client_ip(request)
+    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
+        return _passkey_error(429, "too many attempts — wait a bit")
+    body = await _json_body(request)
+    if body is None:
+        return _passkey_error(400, "json body required")
+    try:
+        _record, params = webauthn.finish_login(
+            PASSKEY_RP_ID, PASSKEY_ORIGIN, PASSKEY_SURFACE,
+            body.get("credential"))
+    except webauthn.RegistryError:
+        return _passkey_error(503, "passkey registry unavailable")
+    except webauthn.WebAuthnError as exc:
+        _record_failure(ip)
+        return _passkey_error(401, str(exc))
+    # params come from the server-bound challenge context; validate
+    # again anyway — a client deleted mid-ceremony mints nothing.
+    client, error = _validate_authorize(params)
+    if error is not None or _check_authorize_params(params):
+        return _passkey_error(400, "authorize params no longer valid")
+    code = secrets.token_urlsafe(32)
+    store().add_code(code, client["client_id"], params["redirect_uri"],
+                     params["code_challenge"],
+                     params["scope"] or SCOPE)
+    query = {"code": code}
+    if params.get("state"):
+        query["state"] = params["state"]
+    sep = "&" if "?" in params["redirect_uri"] else "?"
+    return JSONResponse(
+        {"ok": True,
+         "redirect_uri": params["redirect_uri"] + sep + urlencode(query)},
+        headers={"cache-control": "no-store"})
+
+
+async def passkey_enroll_options(request):
+    ip = _client_ip(request)
+    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
+        return _passkey_error(429, "too many attempts — wait a bit")
+    body = await _json_body(request)
+    if body is None:
+        return _passkey_error(400, "json body required")
+    if not _passcode_matches(body.get("passcode", "")
+                             if isinstance(body.get("passcode"), str)
+                             else ""):
+        _record_failure(ip)
+        return _passkey_error(401, "wrong passcode")
+    try:
+        options = webauthn.creation_options(
+            PASSKEY_RP_ID, "casu mcp", PASSKEY_SURFACE)
+    except webauthn.RegistryError:
+        return _passkey_error(503, "passkey registry unavailable")
+    return JSONResponse({"ok": True, "publicKey": options},
+                        headers={"cache-control": "no-store"})
+
+
+async def passkey_enroll_finish(request):
+    ip = _client_ip(request)
+    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
+        return _passkey_error(429, "too many attempts — wait a bit")
+    body = await _json_body(request)
+    if body is None:
+        return _passkey_error(400, "json body required")
+    try:
+        record = webauthn.finish_enrollment(
+            PASSKEY_RP_ID, PASSKEY_ORIGIN, PASSKEY_SURFACE,
+            body.get("credential"))
+    except webauthn.RegistryError:
+        return _passkey_error(503, "passkey registry unavailable")
+    except webauthn.WebAuthnError as exc:
+        _record_failure(ip)
+        return _passkey_error(401, str(exc))
+    return JSONResponse(
+        {"ok": True, "enrolled": True,
+         "credential_id": record["credential_id"]},
         headers={"cache-control": "no-store"})
 
 

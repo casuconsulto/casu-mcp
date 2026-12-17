@@ -445,11 +445,16 @@ def _principal(request):
         return {"kind": "admin", "surface_id": None,
                 "auth_method": "admin-key", "admin": True}
     if deck_cards.session_valid(request):
-        # build-91 passcode session = phone surface, and the
-        # global-allow admin behind the passcode (resolved
-        # default: pwa settings behind passcode).
+        # build-91 dashboard session = phone surface, and the
+        # global-allow admin behind it (resolved default: pwa
+        # settings behind passcode). dec 17: the session may be
+        # passkey-minted (passkey_auth.py) — the token itself
+        # says which, so the signed_answer audit names
+        # passkey-session honestly. signature stays null either
+        # way: per-card passkey signing is still the named gap.
         return {"kind": "surface", "surface_id": "phone",
-                "auth_method": "passcode-session", "admin": True}
+                "auth_method": deck_cards.session_auth_method(request)
+                or "passcode-session", "admin": True}
     return None
 
 
