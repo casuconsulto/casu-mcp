@@ -607,7 +607,7 @@ def test_proposal_kind_validation():
                       headers=AGENT).status_code == 200
         # unknown kind refused, nothing stored
         bad = update_payload("req-k3")
-        bad["proposal"]["kind"] = "exec"
+        bad["proposal"]["kind"] = "shell"
         r = c.post(P + "/proposals", json=bad, headers=AGENT)
         assert r.status_code == 400
         assert c.get(P + "/page/proposals/req-k3",
@@ -675,6 +675,173 @@ def test_update_push_on_new_not_on_repost_restart_rebuzzes(push_env, monkeypatch
                       headers=AGENT).status_code == 200
         time.sleep(0.3)
         assert len(sent) == 1
+        # restart (mailbox forgotten, subscriptions persist): the
+        # agent's re-post is a new entry again, one buzz.
+        relay._proposals.clear()
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(sent) == 2)
+
+
+# --- exec proposals (phase 3) ----------------------------------------------
+
+def exec_payload(request_id="req-exec-1", minutes=5):
+    payload = proposal_payload(request_id, minutes=minutes)
+    payload["kind"] = "exec"
+    payload["exec"] = {
+        "entries": [
+            {"program": "C:\\Python312\\python.exe",
+             "args": ["train.py", {"slot": "epochs", "kind": "int",
+                                   "min": 1, "max": 200},
+                      {"slot": "mode", "kind": "enum",
+                       "values": ["lora", "full"]},
+                      {"slot": "out", "kind": "path",
+                       "under": "C:\\Users\\oz\\lora\\out"}],
+             "env": ["CUDA_VISIBLE_DEVICES"]},
+            {"program": "C:\\tools\\ffmpeg.exe", "args": ["-version"],
+             "env": []},
+        ],
+        "cwd": "C:\\Users\\oz\\lora",
+        "max_job_seconds": 7200, "max_concurrent": 1,
+        "reason": "lora training run",
+        "id": request_id, "issued_by": "oz-phone-passkey",
+        "issued_at": rfc3339(datetime.now(timezone.utc)),
+        "expires_at": payload["expires_at"],
+    }
+    payload["canonical_bytes"] = '{"action":"exec"}'
+    payload["path_normalization"] = "windows"
+    return payload
+
+
+def test_exec_proposal_round_trip_unchanged():
+    payload = exec_payload()
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        r = c.get(P + f"/page/proposals/{rid}", headers=PAGE)
+        assert r.status_code == 200
+        body = r.json()
+        assert body.pop("answered") is False
+        assert body == payload  # mailbox passes it through unchanged
+        # approval carries the exec object as its echo; answer kind
+        # stays approval/denial at the relay, agent verifies inside.
+        msg = {"kind": "approval", "request_id": rid,
+               "exec": payload["exec"],
+               "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response", json=msg,
+                      headers=PAGE).status_code == 200
+        r = c.get(P + f"/proposals/{rid}/response", headers=AGENT)
+        assert r.status_code == 200 and r.json() == msg
+        # denial unchanged
+        msg = {"kind": "denial", "request_id": rid, "denial_text": "no",
+               "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response", json=msg,
+                      headers=PAGE).status_code == 200
+        # a bare "exec" answer kind is not a relay answer kind
+        r = c.post(P + f"/page/proposals/{rid}/response",
+                   json={"kind": "exec", "request_id": rid}, headers=PAGE)
+        assert r.status_code == 400
+
+
+def test_exec_kind_validation():
+    with client() as c:
+        # top-level exec + proposal.kind exec agreeing is fine
+        both = exec_payload("req-e1")
+        both["proposal"] = {"kind": "exec"}
+        assert c.post(P + "/proposals", json=both,
+                      headers=AGENT).status_code == 200
+        # proposal.kind exec alone is fine
+        inner = exec_payload("req-e2")
+        del inner["kind"]
+        inner["proposal"] = {"kind": "exec"}
+        assert c.post(P + "/proposals", json=inner,
+                      headers=AGENT).status_code == 200
+        # disagreement refuses, nothing stored
+        bad = exec_payload("req-e3")
+        bad["proposal"] = {"kind": "grant"}
+        assert c.post(P + "/proposals", json=bad,
+                      headers=AGENT).status_code == 400
+        assert c.get(P + "/page/proposals/req-e3",
+                     headers=PAGE).status_code == 404
+        bad2 = exec_payload("req-e4")
+        bad2["kind"] = "grant"
+        bad2["proposal"] = {"kind": "exec"}
+        assert c.post(P + "/proposals", json=bad2,
+                      headers=AGENT).status_code == 400
+
+
+def test_exec_push_payload_text():
+    payload = exec_payload()
+    note = relay._push_payload(payload)
+    assert note["title"] == \
+        "local-agent exec proposed: python.exe, ffmpeg.exe"
+    assert note["body"].startswith("expires ")
+    assert "code execution if approved" in note["body"]
+    assert "lora training run" in note["body"]
+    assert note["url"] == payload["approval_url"]
+    assert note["request_id"] == payload["request_id"]
+    assert note["expires_at"] == payload["expires_at"]
+    # off-origin approval_url never relayed into a push
+    payload["approval_url"] = "https://evil.example.test/?request=x"
+    note = relay._push_payload(payload)
+    assert note["url"].startswith("https://approve.casuconsulto.click/")
+    # exec object under proposal.exec reads the same
+    payload = exec_payload()
+    payload["proposal"] = {"kind": "exec", "exec": payload.pop("exec")}
+    del payload["kind"]
+    note = relay._push_payload(payload)
+    assert "python.exe" in note["title"]
+    # hostile/misshapen summaries stay bounded and never crash
+    payload = exec_payload()
+    payload["exec"]["entries"] = [
+        {"program": "C:\\" + "x" * 500 + "\\evil\n.exe"},
+        {"program": 7}, "junk", {}]
+    payload["exec"]["reason"] = "y" * 500
+    note = relay._push_payload(payload)
+    assert len(note["title"]) <= 120 and len(note["body"]) <= 280
+    assert "\n" not in note["title"]
+    payload["exec"] = {"entries": "nope"}
+    note = relay._push_payload(payload)
+    assert note["title"] == "local-agent exec proposed"
+
+
+def test_exec_push_on_new_not_on_repost_answer_preserved(
+        push_env, monkeypatch):
+    sub, receiver, auth = make_subscription()
+    sent = []
+
+    async def transport(endpoint, headers, body):
+        sent.append((endpoint, headers, body))
+        return 201
+
+    monkeypatch.setattr(relay, "push_transport", transport)
+    payload = exec_payload()
+    rid = payload["request_id"]
+    with client() as c:
+        register_code(c)
+        assert subscribe(c, "abcde-fghjk", sub).status_code == 200
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(sent) == 1)
+        note = decrypt_push(sent[0][2], receiver, auth)
+        assert note["title"] == \
+            "local-agent exec proposed: python.exe, ffmpeg.exe"
+        assert note["url"] == payload["approval_url"]
+        assert "expires " in note["body"]
+        # answer lands, then the agent re-posts (healing): no
+        # re-buzz, and the collected answer survives the re-post.
+        msg = {"kind": "approval", "request_id": rid,
+               "exec": payload["exec"],
+               "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response", json=msg,
+                      headers=PAGE).status_code == 200
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        time.sleep(0.3)
+        assert len(sent) == 1
+        r = c.get(P + f"/proposals/{rid}/response", headers=AGENT)
+        assert r.status_code == 200 and r.json() == msg
         # restart (mailbox forgotten, subscriptions persist): the
         # agent's re-post is a new entry again, one buzz.
         relay._proposals.clear()

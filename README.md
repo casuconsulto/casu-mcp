@@ -69,7 +69,13 @@ records there. one door, many rooms, and every room has its own lock.
   `/page/push/vapid-public-key`, `DELETE /push/subscriptions` revokes all).
   Subscriptions persist in `state/local-agent-push-subscriptions.json`
   (mode 600; config-like, unlike the in-memory mailbox); VAPID keys are
-  generated once into `.env` by deploy.sh and preserved.
+  generated once into `.env` by deploy.sh and preserved. Proposal kinds:
+  grant, update (2b.2), and exec (phase 3, `kind: "exec"` + exec object
+  naming exact program entries) — unknown kinds refuse at the door,
+  payloads pass through unchanged, answer kinds stay approval/denial,
+  re-posts heal without re-buzzing or dropping a collected answer, and
+  the exec doorbell names exec + program basenames + expiry with the
+  approve link as tap target.
 - **card bus** (`casu_mcp/card_bus.py`, phases 1-2 dec 16 2026):
   `/cards/v1/*` beside the relay — api routes, surfaces answer.
   Contract: laplaya-remote/docs/card-bus.md (+ amendment). The

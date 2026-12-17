@@ -39,6 +39,16 @@ stores the payload unchanged; the page renders from canonical bytes
 (action="update") and the agent verifies the signed kind inside the
 answer (answer kinds stay approval/denial here).
 
+Exec proposals (phase 3) ride it too: kind "exec" (top-level and/or
+proposal.kind, must agree when both present) with the signed scope in
+an exec object (top-level, or proposal.exec) naming exact program
+entries. Same mailbox rules: stored unchanged, answer kinds stay
+approval/denial (the approval carries the exec object as its echo),
+re-posts heal a dropped mailbox without re-buzzing or dropping an
+answer already collected. The push doorbell names exec + program
+basenames + expiry; the page renders the full argv template from
+canonical bytes and the agent verifies the signature and caps.
+
 Web push (phase 2b.1 slice B): on a NEW proposal the relay also sends
 a web-push notification to every registered subscription so oz's phone
 buzzes instead of him having to notice. Push is a doorbell, not a
@@ -487,6 +497,66 @@ def _update_push_payload(payload, prop):
     }
 
 
+def _program_basename(program):
+    if not isinstance(program, str):
+        return ""
+    base = program.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    cleaned = "".join(ch for ch in base.strip() if ord(ch) > 0x20)
+    return _truncate(cleaned, 64)
+
+
+def _exec_object(payload, prop):
+    """The exec scope object wherever the agent put it: top-level
+    exec (the phase 3 wire contract), proposal.exec, or the proposal
+    summary itself when it carries entries. {} when absent/misshapen;
+    the doorbell degrades to generic exec wording, never crashes."""
+    for candidate in (payload.get("exec"), prop.get("exec"), prop):
+        if isinstance(candidate, dict) and isinstance(
+                candidate.get("entries"), list):
+            return candidate
+    return {}
+
+
+def _exec_push_payload(payload, prop):
+    """doorbell for an exec proposal: exec + program basename(s) in
+    the title, expiry + cwd + reason in the body, tap opens the
+    approval page. basenames only -- the full argv template is what
+    oz reads and signs on the page, not lock-screen text."""
+    exec_obj = _exec_object(payload, prop)
+    names = []
+    for entry in exec_obj.get("entries", [])[:8]:
+        if isinstance(entry, dict):
+            name = _program_basename(entry.get("program"))
+            if name and name not in names:
+                names.append(name)
+    title = "local-agent exec proposed"
+    if names:
+        title += ": " + ", ".join(names[:3])
+        if len(names) > 3:
+            title += " (+%d more)" % (len(names) - 3)
+    parts = []
+    expiry = _expiry_text(payload)
+    if expiry:
+        parts.append(expiry)
+    parts.append("code execution if approved")
+    cwd = exec_obj.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        parts.append("cwd " + _truncate(" ".join(cwd.split()), 80))
+    reason = exec_obj.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        parts.append("reason: " + _truncate(" ".join(reason.split()), 100))
+    node = payload.get("node_id")
+    if isinstance(node, str) and node.strip():
+        parts.append(_truncate(node.strip(), 40))
+    return {
+        "title": _truncate(title, 120),
+        "body": _truncate(" · ".join(parts), 280),
+        "url": _approval_url(payload),
+        "request_id": payload.get("request_id"),
+        "expires_at": payload.get("expires_at"),
+    }
+
+
 def _push_payload(payload):
     """Notification payload for a proposal: scope summary + expiry in
     the body, approval url as the tap target. Defensive about shapes:
@@ -494,8 +564,10 @@ def _push_payload(payload):
     bug must never break the doorbell, let alone the proposal."""
     prop = payload.get("proposal")
     prop = prop if isinstance(prop, dict) else {}
-    if prop.get("kind") == "update":
+    if prop.get("kind") == "update" or payload.get("kind") == "update":
         return _update_push_payload(payload, prop)
+    if prop.get("kind") == "exec" or payload.get("kind") == "exec":
+        return _exec_push_payload(payload, prop)
     parts = []
     for label in ("verbs", "tools"):
         values = prop.get(label)
@@ -650,17 +722,18 @@ async def agent_post_proposal(request):
     request_id = payload.get("request_id")
     if not isinstance(request_id, str) or not _ID_RE.match(request_id):
         return _err("request_id required", 400)
-    # kind lives in the proposal summary; absent = grant (payloads
-    # predating 2b.2). a top-level kind, if the agent ever sends one,
-    # must agree. unknown kinds refuse here rather than rendering as
-    # a grant downstream. payload itself passes through unchanged.
+    # kind lives in the proposal summary and/or top-level (exec
+    # proposals carry it top-level with an exec object); absent =
+    # grant (payloads predating 2b.2). both present must agree.
+    # unknown kinds refuse here rather than rendering as a grant
+    # downstream. payload itself passes through unchanged.
     prop = payload.get("proposal")
     kinds = [payload.get("kind"),
              prop.get("kind") if isinstance(prop, dict) else None]
     kinds = [k for k in kinds if k is not None]
-    if any(k not in ("grant", "update") for k in kinds) \
+    if any(k not in ("grant", "update", "exec") for k in kinds) \
             or len(set(kinds)) > 1:
-        return _err("proposal kind must be grant or update", 400)
+        return _err("proposal kind must be grant, update, or exec", 400)
     deadline = _parse_expiry(payload)
     if deadline is None:
         return _err("expires_at missing, past, or too far out", 400)
