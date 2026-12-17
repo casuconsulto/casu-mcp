@@ -152,7 +152,7 @@ for name, src, key in copies:
 preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "PLAYER_COMMAND_KEY", "MCP_PASSCODE_HASH",
             "BOUNCER_MCP_TOKEN", "DISCORD_ADMIN_HMAC_SECRET", "DISCORD_ADMIN_BASE",
-            "TACITUS_BOWNSER_TOKEN", "BOWNSER_API_BASE"]
+            "TACITUS_BOWNSER_TOKEN", "BOWNSER_API_BASE", "INDEXER_TOKEN"]
 for name in preserve:
     if existing.get(name):
         lines.append("%s=%s" % (name, existing[name]))

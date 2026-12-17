@@ -51,8 +51,24 @@ def test_upload_flow(monkeypatch):
 
     tools, out, bad = run(go())
     assert [t.name for t in tools] == [
-        "up_upload_url", "up_upload_text", "up_health", "up_sidecar"]
+        "up_upload_url", "up_upload_text", "screenshots_search",
+        "screenshots_recent", "up_health", "up_sidecar"]
     assert json.loads(out.content[0].text)["ok"]
     assert seen == {"data": b"PNGDATA", "filename": "pic.png",
                     "describe": True}
     assert not json.loads(bad.content[0].text)["ok"]
+
+
+def test_screenshots_search_unconfigured(monkeypatch):
+    monkeypatch.delenv("INDEXER_TOKEN", raising=False)
+    mcp = up.build()
+
+    async def go():
+        async with Client(mcp) as c:
+            return await c.call_tool("screenshots_search",
+                                     {"query": "deck crash"})
+
+    out = run(go())
+    body = json.loads(out.content[0].text)
+    assert body["ok"] is False
+    assert "INDEXER_TOKEN" in body["error"]

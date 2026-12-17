@@ -138,6 +138,39 @@ def build(fetch=None, post=None):
         return await post(data, filename or "upload.txt",
                           "text/plain", False)
 
+    async def _shots(path, params):
+        token = os.environ.get("INDEXER_TOKEN", "")
+        if not token:
+            return {"ok": False, "status": 0,
+                    "error": "INDEXER_TOKEN not configured"}
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.get(
+                BASE + path, params=params,
+                headers={"Authorization": "Bearer " + token})
+        try:
+            out = resp.json()
+        except ValueError:
+            out = {"raw": resp.text[:500]}
+        if resp.status_code >= 400 and isinstance(out, dict):
+            out.setdefault("ok", False)
+            out["status"] = resp.status_code
+        return out
+
+    @mcp.tool(description=(
+        "Search oz's screenshot index (every screenshot auto-uploads "
+        "to up with a harness description + ocr). Query by meaning/"
+        "words: app, error text, what was on screen. Returns url, "
+        "description, captured_at, app/title. Read-only."))
+    async def screenshots_search(query: str, limit: int = 10) -> dict:
+        return await _shots("/screenshots/search",
+                            {"q": query, "limit": limit})
+
+    @mcp.tool(description=(
+        "Most recent screenshots in oz's index, newest first: url, "
+        "description, captured_at, app/title. Read-only."))
+    async def screenshots_recent(limit: int = 10) -> dict:
+        return await _shots("/screenshots/recent", {"limit": limit})
+
     @mcp.tool(description="Up-service health.")
     async def up_health() -> dict:
         async with httpx.AsyncClient(timeout=30) as client:
