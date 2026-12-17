@@ -77,32 +77,52 @@ def build(client=None):
     @mcp.tool(description=(
         "Recent history in one channel (#chan) or DM (bare nick) "
         "from tacitus's own archive namespace, oldest first, up "
-        "to limit (max 200). Read-only."))
-    async def tacitus_history(channel: str, limit: int = 50) -> dict:
+        "to limit (max 200). before_ts pages strictly older; "
+        "has_more + next_before_ts in the result. Read-only."))
+    async def tacitus_history(channel: str, limit: int = 50,
+                              before_ts: Optional[float] = None
+                              ) -> dict:
         target = (channel or "").strip()
         if not _TARGET_RE.match(target):
             return {"ok": False, "status": 400,
                     "error": "invalid channel/target"}
         limit = max(1, min(limit, 200))
-        return await client.get("/history", params={
-            "conversation": _conversation(target), "limit": limit})
+        params = {"conversation": _conversation(target),
+                  "limit": limit}
+        if before_ts is not None:
+            params["before_ts"] = before_ts
+        return await client.get("/history", params=params)
 
     @mcp.tool(description=(
-        "Substring search (case-insensitive, text + nick) over "
-        "tacitus's history in one channel, newest first. "
-        "Read-only."))
-    async def tacitus_search(query: str, channel: str,
-                             limit: int = 50) -> dict:
+        "Search tacitus's history in one channel, newest first. "
+        "Either query (substring, text + nick) or predicate "
+        "(structured fields as data, filtered daemon-side "
+        "before the limit): types, types_exclude, nick_in, "
+        "nick_not_in, channels, text_contains, text_word, "
+        "since_ts, until_ts. before_ts pages strictly older; "
+        "has_more + next_before_ts in the result. Read-only."))
+    async def tacitus_search(channel: str, query: str = "",
+                             limit: int = 50,
+                             before_ts: Optional[float] = None,
+                             predicate: Optional[dict] = None
+                             ) -> dict:
         target = (channel or "").strip()
         if not _TARGET_RE.match(target):
             return {"ok": False, "status": 400,
                     "error": "invalid channel/target"}
-        if not (query or "").strip():
-            return {"ok": False, "status": 400, "error": "empty query"}
+        if not (query or "").strip() and not predicate:
+            return {"ok": False, "status": 400,
+                    "error": "empty query and no predicate"}
         limit = max(1, min(limit, 100))
-        return await client.get("/search", params={
-            "q": query, "conversation": _conversation(target),
-            "limit": limit})
+        body = {"conversation": _conversation(target),
+                "limit": limit}
+        if query:
+            body["q"] = query
+        if predicate:
+            body["predicate"] = predicate
+        if before_ts is not None:
+            body["before_ts"] = before_ts
+        return await client.post("/search", body)
 
     @mcp.tool(description=SEND_GUARDRAILS)
     async def tacitus_send(channel: str, message: str) -> dict:

@@ -40,6 +40,10 @@ class FakeClient:
 
     async def post(self, path, json_body=None):
         self.calls.append(("POST", path, json_body))
+        if path == "/search":
+            return {"ok": True, "results": [
+                {"ts": 2, "nick": "bob", "text": "found it"}],
+                "has_more": True, "next_before_ts": 2}
         return {"ok": True, "client_id": "api-1"}
 
 
@@ -78,10 +82,11 @@ def test_surface_and_reads():
     assert ("GET", "/history",
             {"conversation": "irc:tacitus:ircd.chat:#hardchats-test",
              "limit": 50}) in gets
-    assert ("GET", "/search",
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert ("POST", "/search",
             {"q": "found",
              "conversation": "irc:tacitus:ircd.chat:#hardchats-test",
-             "limit": 50}) in gets
+             "limit": 50}) in posts
 
 
 def test_send_join_part_shapes():
@@ -126,3 +131,30 @@ def test_send_join_part_shapes():
     ], posts
     # no tag appended on tacitus's own nick
     assert "-- tacitus" not in posts[0][2]["text"]
+
+
+def test_predicate_and_pagination_pass_through():
+    fake = FakeClient()
+    mcp = tacitus.build(client=fake)
+    pred = {"types": ["privmsg"], "text_word": "tacitus"}
+
+    async def go():
+        async with Client(mcp) as c:
+            srch = await c.call_tool(
+                "tacitus_search",
+                {"channel": "#hardchats-test", "predicate": pred,
+                 "before_ts": 99.5})
+            hist = await c.call_tool(
+                "tacitus_history",
+                {"channel": "#hardchats-test", "before_ts": 88.5})
+            return srch, hist
+
+    srch, hist = [payload(r) for r in run(go())]
+    assert srch["has_more"] is True
+    assert srch["next_before_ts"] == 2
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[-1][2]["predicate"] == pred
+    assert posts[-1][2]["before_ts"] == 99.5
+    gets = [c for c in fake.calls if c[0] == "GET"]
+    assert ("/history", 88.5) in {
+        (c[1], (c[2] or {}).get("before_ts")) for c in gets}

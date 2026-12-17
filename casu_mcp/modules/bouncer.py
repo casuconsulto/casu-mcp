@@ -121,35 +121,41 @@ def build(client=None):
         return out
 
     @mcp.tool(description=(
-        "Substring search (case-insensitive) over oz's IRC "
-        "archive via the bownser api: one channel/DM if named, "
-        "else every conversation. Matches text and nick. "
-        "Newest matches first at the cap (limit max 100), "
-        "returned oldest first; before_ts (epoch seconds) "
-        "pages strictly older matches, has_more + "
-        "next_before_ts say whether older matches exist and "
-        "where the next page starts — page until has_more is "
-        "false or the oldest match predates your window, "
-        "otherwise a full page proves nothing about coverage. "
-        "Read-only."))
-    async def bouncer_search(query: str,
+        "Search oz's IRC archive via the bownser api: one "
+        "channel/DM if named, else every conversation. Either "
+        "query (substring, text+nick) or predicate (structured "
+        "fields as data, compiled daemon-side before the limit "
+        "so join/part/mode noise never eats a page): types, "
+        "types_exclude, nick_in, nick_not_in, channels, "
+        "text_contains, text_word (word-boundary), since_ts, "
+        "until_ts. Unknown predicate fields reject. Returned "
+        "oldest first; before_ts (epoch seconds) pages strictly "
+        "older matches, has_more + next_before_ts say whether "
+        "older matches exist — page until has_more is false or "
+        "the oldest match predates your window. Read-only."))
+    async def bouncer_search(query: str = "",
                              channel: Optional[str] = None,
                              limit: int = 50,
-                             before_ts: Optional[float] = None
+                             before_ts: Optional[float] = None,
+                             predicate: Optional[dict] = None
                              ) -> dict:
         limit = max(1, min(limit, 100))
-        if not (query or "").strip():
+        if not (query or "").strip() and not predicate:
             return {"ok": False, "status": 400,
-                    "error": "empty query"}
-        params = {"q": query, "limit": limit}
+                    "error": "empty query and no predicate"}
+        body = {"limit": limit}
+        if query:
+            body["q"] = query
+        if predicate:
+            body["predicate"] = predicate
         if before_ts is not None:
-            params["before_ts"] = before_ts
+            body["before_ts"] = before_ts
         if channel:
             conv, err = await _conversation(channel)
             if err:
                 return err
-            params["conversation"] = conv
-        data = await client.get("/search", params=params)
+            body["conversation"] = conv
+        data = await client.post("/search", body)
         if data.get("ok") is False:
             return data
         matches = sorted(data.get("results", []),

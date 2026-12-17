@@ -57,6 +57,15 @@ class FakeClient:
 
     async def post(self, path, json_body=None):
         self.calls.append(("POST", path, json_body))
+        if path == "/search":
+            assert json_body.get("q") or json_body.get("predicate")
+            return {"ok": True, "q": json_body.get("q", ""),
+                    "results": [
+                        {"id": "4", "ts": 4000, "channel": "sniff",
+                         "nick": "sniff", "text": "dm hello"},
+                        {"id": "1", "ts": 1000, "channel": "#tcpdirect",
+                         "nick": "sniff", "text": "hello oz"},
+                    ], "has_more": True, "next_before_ts": 1000}
         return {"ok": True, "client_id": "api-1"}
 
 
@@ -172,6 +181,27 @@ def test_pagination_cursor_passes_through():
     assert hist["has_more"] is True
     assert hist["next_before_ts"] == 1000
     sent = {(c[1], (c[2] or {}).get("before_ts"))
-            for c in fake.calls if c[0] == "GET"}
+            for c in fake.calls if c[0] in ("GET", "POST")}
     assert ("/search", 1234.5) in sent
     assert ("/history", 5678.5) in sent
+
+
+def test_predicate_passes_through():
+    # dec 16 2026 structured predicate: fields as data to the
+    # daemon POST /search, no q required.
+    fake = FakeClient()
+    mcp = bouncer.build(client=fake)
+    pred = {"types": ["privmsg", "notice"],
+            "nick_not_in": ["oz", "tacitus"], "text_word": "oz"}
+
+    async def go():
+        async with Client(mcp) as c:
+            return await c.call_tool(
+                "bouncer_search", {"predicate": pred, "limit": 100})
+
+    result = payload(run(go()))
+    assert result["ok"] is True and result["count"] == 2
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[-1][1] == "/search"
+    assert posts[-1][2]["predicate"] == pred
+    assert "q" not in posts[-1][2]
