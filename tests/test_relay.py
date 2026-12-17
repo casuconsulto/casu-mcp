@@ -61,10 +61,15 @@ def enrollment_payload(enrollment_id="enroll-0123456789ab", code="abcde-fghjk"):
 
 
 @pytest.fixture(autouse=True)
-def clean():
+def clean(monkeypatch, tmp_path):
+    from casu_mcp import approval_ledger
+    monkeypatch.setenv("APPROVAL_HISTORY_STATE",
+                       str(tmp_path / "history.db"))
+    approval_ledger._reset_for_tests()
     relay._reset_for_tests()
     yield
     relay._reset_for_tests()
+    approval_ledger._reset_for_tests()
 
 
 def client():

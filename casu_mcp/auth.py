@@ -58,7 +58,10 @@ class BearerAuthMiddleware:
                  # credentials checked inside, fail closed.
                  public_prefixes=("/local-agent/relay/v1/",
                                   "/deck-cards/v1/",
-                                  "/cards/v1/")):
+                                  "/cards/v1/",
+                                  # approval history (approval_ledger.py):
+                                  # bus token / dashboard session inside.
+                                  "/approvals/v1/")):
         self.app = app
         self.public_paths = set(public_paths)
         self.public_prefixes = tuple(public_prefixes)

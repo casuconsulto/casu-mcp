@@ -101,7 +101,7 @@ from datetime import datetime, timezone
 
 from starlette.responses import JSONResponse
 
-from . import deck_cards, relay
+from . import approval_ledger, deck_cards, relay
 
 log = logging.getLogger(__name__)
 
@@ -680,6 +680,14 @@ def _resolve(card, decision, answered_via, surface=None,
     })
     _emit("card.resolved", card,
           {"resolution": card["resolution"]})
+    base = card.get("ledger_base")
+    if base:
+        approval_ledger.record_resolved(
+            base,
+            {"yes": "approved", "other": "approved",
+             "no": "denied", "timeout": "expired"}.get(
+                 decision, "refused"),
+            answered_via=answered_via)
     return True
 
 
@@ -789,6 +797,10 @@ def tick():
             # rang, no surface was asked.
             _audit(card, "expected-swept",
                    {"executor": card["executor"]})
+            if card.get("ledger_base"):
+                approval_ledger.record_resolved(
+                    card["ledger_base"], "expired",
+                    answered_via="expected-swept")
             _drop(card)
             continue
         if card["state"] == "pending" and not card["paused"]:
@@ -919,6 +931,15 @@ def publish_card(raw, origin="casu-mcp"):
     _audit(card, "published", {
         "origin": origin, "class": card_class,
         "card_hash": card["card_hash"], "signing": card["signing"]})
+    # approval history ledger (oz dec 17): proposed event;
+    # resolution appends in _resolve. Summary only.
+    card["ledger_base"] = {
+        "id": card_id, "kind": kind, "class_": card_class,
+        "title": title, "scope_summary": card["summary"],
+        "origin": origin, "requested_at": _iso(now),
+        "expires_at": _iso(card["expires_at"]),
+    }
+    approval_ledger.record_proposed(**card["ledger_base"])
     # step 1 at publish; standing/push wait for activation.
     _evaluate(card, "publish")
     if card["state"] == "expected":

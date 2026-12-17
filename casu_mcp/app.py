@@ -17,7 +17,8 @@ from starlette.applications import Starlette
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
-from . import card_bus, deck_cards, oauth, relay, token_minter
+from . import (approval_ledger, card_bus, deck_cards, oauth, relay,
+               token_minter)
 from .auth import BearerAuthMiddleware
 from .modules import (bouncer, cads, discord, gigglebitch, kinesys,
                       player, pond, tacitus, tasks, up)
@@ -178,7 +179,8 @@ def build_app(properties=None):
         # card bus (card_bus.py, phases 1-2 dec 16): /cards/v1
         # beside the relay; surfaces answer, daemon is desktop
         # surface + executor, build-91 relay stays fallback.
-    ] + relay.routes() + deck_cards.routes() + card_bus.routes(),
+    ] + relay.routes() + deck_cards.routes() + card_bus.routes()
+        + approval_ledger.routes(),
         lifespan=lifespan)
     return BearerAuthMiddleware(PropertyDispatcher(app, sub_apps))
 

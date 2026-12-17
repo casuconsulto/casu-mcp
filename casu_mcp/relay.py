@@ -178,6 +178,7 @@ def _sweep():
         # flag just keeps the audit resolution truthful.
         if not entry.get("deck_cleared"):
             _schedule_deck_clear(key, "expired")
+            _ledger_resolved(entry, "expired")
     for key in [k for k, v in _enrollments.items()
                 if v["expires"] <= now]:
         del _enrollments[key]
@@ -803,6 +804,43 @@ def _schedule_deck_clear(request_id, resolution):
                    {"id": request_id, "resolution": resolution})
 
 
+# --- approval history ledger (approval_ledger.py) ---------------------------
+# Append-only audit record, oz dec 17: proposed + resolved events,
+# summary only, never canonical/nonce/signature. Ledger failure
+# never blocks the mailbox (record() swallows its own errors).
+
+def _ledger_base(payload, requested_at):
+    args = _deck_proposal_args(payload)
+    kind = args["proposal_kind"]
+    return {
+        "id": args["id"], "kind": kind,
+        "class_": "local-agent." + kind,
+        "title": args["title"],
+        "scope_summary": args["scope_summary"],
+        "origin": "local-agent",
+        "requested_at": requested_at,
+        "expires_at": args["expires_at"],
+    }
+
+
+def _ledger_proposed(payload):
+    from . import approval_ledger
+    requested_at = approval_ledger._iso(now_fn())
+    base = _ledger_base(payload, requested_at)
+    approval_ledger.record_proposed(**base)
+    return base
+
+
+def _ledger_resolved(entry, resolution, answered_via=None):
+    base = entry.get("ledger_base")
+    if not base or entry.get("ledger_resolved"):
+        return
+    entry["ledger_resolved"] = True
+    from . import approval_ledger
+    approval_ledger.record_resolved(
+        base, resolution, answered_via=answered_via)
+
+
 # --- agent routes (bearer relay key) -------------------------------------
 
 async def agent_post_proposal(request):
@@ -844,8 +882,13 @@ async def agent_post_proposal(request):
         "response": existing["response"] if existing else None,
         "deck_cleared": existing.get("deck_cleared", False)
         if existing else False,
+        "ledger_base": existing.get("ledger_base") if existing else None,
+        "ledger_resolved": existing.get("ledger_resolved", False)
+        if existing else False,
     }
     if existing is None:
+        _proposals[request_id]["ledger_base"] = \
+            _ledger_proposed(payload)
         # new proposal only: a re-post (lost 2xx) must not re-buzz
         # oz's phone or re-toast the deck. Api fan-out: phone push
         # + deck queue/toast, both background, neither blocks this
@@ -1027,9 +1070,12 @@ async def page_post_proposal_response(request):
         # first answer resolves the deck entry; a raced second
         # answer has nothing left to clear there.
         entry["deck_cleared"] = True
+        resolution = ("approved" if msg["kind"] == "approval"
+                      else "denied")
         _schedule_deck_clear(
-            request.path_params["request_id"],
-            "approved" if msg["kind"] == "approval" else "denied")
+            request.path_params["request_id"], resolution)
+        _ledger_resolved(entry, resolution,
+                         answered_via="phone-passkey")
     return _json({"ok": True}, cors=True)
 
 

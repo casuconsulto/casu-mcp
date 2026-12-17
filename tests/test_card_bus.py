@@ -47,6 +47,10 @@ def clean(monkeypatch, tmp_path):
     monkeypatch.setenv("MCP_PASSCODE_HASH",
                        hashlib.sha256(PASSCODE.encode()).hexdigest())
     monkeypatch.setenv("DECK_CARD_SESSION_SECRET", "test-session-secret")
+    from casu_mcp import approval_ledger
+    monkeypatch.setenv("APPROVAL_HISTORY_STATE",
+                       str(tmp_path / "history.db"))
+    approval_ledger._reset_for_tests()
     monkeypatch.setenv("CARD_BUS_STATE", str(tmp_path / "bus.json"))
     monkeypatch.setenv("CARD_BUS_AUDIT", str(tmp_path / "audit.jsonl"))
     monkeypatch.delenv("CARD_BUS_ORIGIN_KEY", raising=False)
