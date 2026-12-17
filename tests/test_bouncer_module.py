@@ -44,7 +44,7 @@ class FakeClient:
                          "nick": "sniff", "text": "hello oz"},
                         {"id": "2", "ts": 2000, "channel": "#tcpdirect",
                          "nick": "oz", "text": "hi sniff"},
-                    ], "has_more": False}
+                    ], "has_more": True, "next_before_ts": 1000}
         if path == "/search":
             assert params["q"]
             return {"ok": True, "q": params["q"], "results": [
@@ -52,7 +52,7 @@ class FakeClient:
                  "nick": "sniff", "text": "dm hello"},
                 {"id": "1", "ts": 1000, "channel": "#tcpdirect",
                  "nick": "sniff", "text": "hello oz"},
-            ], "has_more": False}
+            ], "has_more": True, "next_before_ts": 1000}
         return {"ok": True}
 
     async def post(self, path, json_body=None):
@@ -145,3 +145,33 @@ def test_send_call_shape_exact_wording_untagged():
         "POST", "/send",
         {"conversation": "irc:oz:ircd.chat:#tcpdirect",
          "text": "hey sniff"})
+
+
+def test_pagination_cursor_passes_through():
+    # dec 16 2026 mention-watch blindness: a full search page
+    # (100 cap, mostly join/mode noise) proved nothing about
+    # coverage because has_more/next_before_ts were dropped and
+    # before_ts was not exposed. both must round-trip.
+    fake = FakeClient()
+    mcp = bouncer.build(client=fake)
+
+    async def go():
+        async with Client(mcp) as c:
+            search = await c.call_tool(
+                "bouncer_search",
+                {"query": "oz", "limit": 100, "before_ts": 1234.5})
+            hist = await c.call_tool(
+                "bouncer_history",
+                {"channel": "#tcpdirect", "limit": 200,
+                 "before_ts": 5678.5})
+            return search, hist
+
+    search, hist = [payload(r) for r in run(go())]
+    assert search["has_more"] is True
+    assert search["next_before_ts"] == 1000
+    assert hist["has_more"] is True
+    assert hist["next_before_ts"] == 1000
+    sent = {(c[1], (c[2] or {}).get("before_ts"))
+            for c in fake.calls if c[0] == "GET"}
+    assert ("/search", 1234.5) in sent
+    assert ("/history", 5678.5) in sent

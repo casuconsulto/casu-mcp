@@ -94,34 +94,56 @@ def build(client=None):
         "Recent messages in one IRC channel (#chan) or DM (bare "
         "nick), oldest first, up to limit (max 200), from the "
         "bownser archive (tail-imported within seconds). "
+        "before_ts (epoch seconds) pages strictly older; "
+        "has_more + next_before_ts in the result say whether "
+        "older pages exist and where the next page starts. "
         "Read-only."))
-    async def bouncer_history(channel: str, limit: int = 50) -> dict:
+    async def bouncer_history(channel: str, limit: int = 50,
+                              before_ts: Optional[float] = None
+                              ) -> dict:
         limit = max(1, min(limit, 200))
         conv, err = await _conversation(channel)
         if err:
             return err
-        data = await client.get("/history", params={
-            "conversation": conv, "limit": limit})
+        params = {"conversation": conv, "limit": limit}
+        if before_ts is not None:
+            params["before_ts"] = before_ts
+        data = await client.get("/history", params=params)
         if data.get("ok") is False:
             return data
-        return {"ok": True, "channel": channel,
-                "conversation": conv,
-                "count": len(data.get("messages", [])),
-                "messages": data.get("messages", [])}
+        out = {"ok": True, "channel": channel,
+               "conversation": conv,
+               "count": len(data.get("messages", [])),
+               "has_more": bool(data.get("has_more")),
+               "messages": data.get("messages", [])}
+        if data.get("next_before_ts") is not None:
+            out["next_before_ts"] = data["next_before_ts"]
+        return out
 
     @mcp.tool(description=(
         "Substring search (case-insensitive) over oz's IRC "
         "archive via the bownser api: one channel/DM if named, "
         "else every conversation. Matches text and nick. "
+        "Newest matches first at the cap (limit max 100), "
+        "returned oldest first; before_ts (epoch seconds) "
+        "pages strictly older matches, has_more + "
+        "next_before_ts say whether older matches exist and "
+        "where the next page starts — page until has_more is "
+        "false or the oldest match predates your window, "
+        "otherwise a full page proves nothing about coverage. "
         "Read-only."))
     async def bouncer_search(query: str,
                              channel: Optional[str] = None,
-                             limit: int = 50) -> dict:
+                             limit: int = 50,
+                             before_ts: Optional[float] = None
+                             ) -> dict:
         limit = max(1, min(limit, 100))
         if not (query or "").strip():
             return {"ok": False, "status": 400,
                     "error": "empty query"}
         params = {"q": query, "limit": limit}
+        if before_ts is not None:
+            params["before_ts"] = before_ts
         if channel:
             conv, err = await _conversation(channel)
             if err:
@@ -132,11 +154,15 @@ def build(client=None):
             return data
         matches = sorted(data.get("results", []),
                          key=lambda m: m.get("ts") or 0)
-        return {"ok": True, "query": query,
-                "searched": [channel] if channel
-                else ["all conversations"],
-                "count": len(matches),
-                "matches": matches}
+        out = {"ok": True, "query": query,
+               "searched": [channel] if channel
+               else ["all conversations"],
+               "count": len(matches),
+               "has_more": bool(data.get("has_more")),
+               "matches": matches}
+        if data.get("next_before_ts") is not None:
+            out["next_before_ts"] = data["next_before_ts"]
+        return out
 
     @mcp.tool(description=SEND_GUARDRAILS)
     async def bouncer_send(channel: str, message: str) -> dict:
