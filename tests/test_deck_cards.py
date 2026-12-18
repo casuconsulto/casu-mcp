@@ -185,7 +185,8 @@ def test_auth_wrong_right_expired_and_rate_limit(monkeypatch):
         auth = {"authorization": "Bearer " + token, **PAGE}
         assert c.get(P + "/cards", headers=auth).status_code == 200
         # tampered and expired sessions are plain 401s
-        bad = {"authorization": "Bearer " + token[:-1] + "0", **PAGE}
+        bad = {"authorization": "Bearer " + token[:-1]
+               + ("1" if token[-1] == "0" else "0"), **PAGE}
         assert c.get(P + "/cards", headers=bad).status_code == 401
         real_now = deck_cards.now_fn
         monkeypatch.setattr(deck_cards, "now_fn",

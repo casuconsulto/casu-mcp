@@ -16,11 +16,11 @@ Shape:
   passcode (or, dec 17, a webauthn passkey assertion against
   rp_id mcp.casuconsulto.click — enrollment passcode-gated,
   assertion mints the same authorization code; see webauthn.py),
-  verified against its sha256 hash (``MCP_PASSCODE_HASH``,
-  seeded from the dashboard's ``DASHBOARD_UI_PASSCODE_HASH`` and
-  preserved across deploys by deploy.sh — the dashboard passcode,
-  which is NOT the tasks/bidipoqo passcode; plaintext is never
-  stored or printed). PKCE S256 is required. Codes are
+  verified against its sha256 hash (the oauth service's own
+  ``OAUTH_PASSCODE_HASH``; dec 18 per-service passcodes,
+  passcodes.py — legacy shared ``MCP_PASSCODE_HASH`` only while
+  the own var is unset; NOT the dashboard or tasks/bidipoqo
+  passcode once set; plaintext is never stored or printed). PKCE S256 is required. Codes are
   single-use, <=5 min.
 - ``POST /token``: authorization_code (PKCE verifier checked) and
   refresh_token (rotating) grants. Access tokens are opaque.
@@ -46,7 +46,7 @@ from urllib.parse import urlencode, urlparse
 
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from . import webauthn
+from . import passcodes, webauthn
 
 ISSUER = os.environ.get("MCP_ISSUER", "https://mcp.casuconsulto.click")
 RESOURCE = ISSUER
@@ -217,11 +217,10 @@ def _error(status, error, description=""):
         headers={"cache-control": "no-store"})
 
 
-def _passcode_matches(passcode):
-    expected = os.environ.get("MCP_PASSCODE_HASH", "")
-    if not expected or not passcode:
-        return False
-    return hmac.compare_digest(_hash(passcode), expected.lower())
+def _passcode_matches(passcode, env_name=passcodes.OAUTH_ENV):
+    """consent passcode check; token_minter passes its own env
+    name so each service's passcode is its own (dec 18)."""
+    return passcodes.matches(env_name, passcode)
 
 
 # authorize rate limit: failed passcode attempts per source ip
@@ -413,7 +412,7 @@ autofocus required></label>
 (uses the passcode above)</button>
 <p class="mut" id="passkey-msg"></p>
 </div>
-<p class="mut">same passcode as the dashboard. this grants the client
+<p class="mut">the oauth consent passcode (its own, not the dashboard's). this grants the client
 an access token; no secret changes hands.</p>
 </div></main>
 <script>{passkey_js}</script>

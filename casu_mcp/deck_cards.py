@@ -31,8 +31,10 @@ Auth split:
   they only affect command ids casu-mcp itself registered. No new
   credential is provisioned to the laptop.
 - phone routes (auth/list/detail/answer/pause): passcode login
-  against ``MCP_PASSCODE_HASH`` (sha256, the dashboard passcode the
-  relay already holds), rate-limited per IP, issuing a short-lived
+  against the approve service's own ``APPROVE_PASSCODE_HASH``
+  (sha256; dec 18 per-service passcodes, passcodes.py — legacy
+  shared ``MCP_PASSCODE_HASH`` only while the own var is unset),
+  rate-limited per IP, issuing a short-lived
   (~12h) HMAC session bearer keyed by ``DECK_CARD_SESSION_SECRET``
   (deploy-generated once, preserved). CORS pinned to the approve
   origin, like relay.py. passkey login (dec 17, webauthn.py) is an
@@ -45,7 +47,7 @@ Auth split:
   which accepts this session, accepts passkey logins unchanged).
   push-subscribe assertions verify against the same registry
   under surface ``push-subscribe`` (relay.py).
-- fail closed: unset/malformed ``MCP_PASSCODE_HASH`` or unset
+- fail closed: unset/malformed approve passcode hash or unset
   ``DECK_CARD_SESSION_SECRET`` -> phone routes 503. The daemon
   live/resolved posts still record state in that case (so the
   mailbox is truthful if auth is configured mid-flight), but no
@@ -73,7 +75,7 @@ from datetime import datetime, timezone
 
 from starlette.responses import JSONResponse
 
-from . import relay, webauthn
+from . import passcodes, relay, webauthn
 
 log = logging.getLogger(__name__)
 
@@ -332,7 +334,7 @@ def _gate(request):
 def _auth_configured():
     """(passcode_hash, session_secret) or None when unconfigured /
     malformed — phone routes then 503, fail closed."""
-    passcode_hash = os.environ.get("MCP_PASSCODE_HASH", "").strip().lower()
+    passcode_hash = passcodes.service_hash(passcodes.APPROVE_ENV)
     secret = os.environ.get("DECK_CARD_SESSION_SECRET", "")
     if not _HASH_RE.match(passcode_hash) or not secret:
         return None

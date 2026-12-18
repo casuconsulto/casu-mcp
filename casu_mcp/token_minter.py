@@ -1,10 +1,11 @@
 """passcode-gated web token minter (oz dec 14 2026).
 
 oz hands scoped tokens to bots/agents from a browser:
-GET/POST /token-minter, gated by the same dashboard passcode the
-oauth consent page uses (oauth._passcode_matches against the
-MCP_PASSCODE_HASH sha256 in the service env — plaintext never
-stored, no second passcode).
+GET/POST /token-minter, gated by the minter's own passcode
+(``MINTER_PASSCODE_HASH`` sha256 in the service env; dec 18
+per-service passcodes, passcodes.py — legacy shared
+``MCP_PASSCODE_HASH`` only while the own var is unset; plaintext
+never stored).
 
 minted tokens are the agent-onboarding casu tokens: casu_tok_*
 plaintext shown exactly once in the POST response (no-store,
@@ -43,7 +44,7 @@ import time
 
 from starlette.responses import HTMLResponse, JSONResponse
 
-from . import oauth, webauthn
+from . import oauth, passcodes, webauthn
 
 TOKEN_PREFIX = "casu_tok_"
 AGENT_RE = re.compile(r"^(agent|human):[a-z0-9][a-z0-9_-]*$")
@@ -345,7 +346,7 @@ def _form(msg=""):
     return _page(f"""
 <h1>token minter</h1>
 <p class="mut">scoped tokens for bots/agents. shown once, hash-only
-at rest, expiring, revocable. same passcode as the dashboard.</p>
+at rest, expiring, revocable. the minter passcode is its own, not the dashboard's.</p>
 {f'<p>{html.escape(msg)}</p>' if msg else ''}
 <div class="card" id="passkey-ui" hidden>
 <p>passkey instead of the passcode:</p>
@@ -390,7 +391,8 @@ async def token_minter(request):
         _audit(action, "rate_limited", ip)
         return _page("<h1>slow down</h1><p>too many failed "
                      "passcode attempts; wait ten minutes.</p>", 429)
-    if oauth._passcode_matches(form.get("passcode", "")):
+    if oauth._passcode_matches(form.get("passcode", ""),
+                                    passcodes.MINTER_ENV):
         auth = "passcode"
     elif _session_valid(form.get("session_token", "")):
         auth = "passkey-session"
@@ -532,7 +534,8 @@ async def passkey_enroll_options(request):
         return _passkey_error(400, "json body required")
     passcode = body.get("passcode")
     if not oauth._passcode_matches(
-            passcode if isinstance(passcode, str) else ""):
+            passcode if isinstance(passcode, str) else "",
+            passcodes.MINTER_ENV):
         _failures.setdefault(ip, []).append(time.time())
         _audit("passkey_enroll", "bad_passcode", ip)
         return _passkey_error(401, "wrong passcode")

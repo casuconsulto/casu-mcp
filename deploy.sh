@@ -154,13 +154,18 @@ for name, src, key in copies:
 # (acts as oz); twin is BOWNSER_MCP_TOKEN in the daemon .env.
 # BOWNSER_API_BASE: api-host base shared by bouncer + tacitus
 # modules (default https://api.casuconsulto.click/bownser).
-# MCP_PASSCODE_HASH: sha256 of oz's DASHBOARD passcode, seeded Dec 11
-# from the dashboard's DASHBOARD_UI_PASSCODE_HASH (vercel config env).
-# NOT copied from the tasks env: tasks/bidipoqo carry a different
-# passcode hash than the dashboard, and the consent page promises
-# "same passcode as the dashboard" — copying tasks broke consent.
+# MCP_PASSCODE_HASH: legacy shared passcode hash (seeded Dec 11 from
+# the dashboard's DASHBOARD_UI_PASSCODE_HASH). Dec 18 per-service
+# passcodes (passcodes.py): APPROVE_PASSCODE_HASH (deck login),
+# OAUTH_PASSCODE_HASH (consent), MINTER_PASSCODE_HASH (token
+# minter) — each sha256 hex, set by oz in this .env; a service
+# uses its own when set, legacy only while unset, so preserving
+# all four across deploys is what keeps oz from being locked out
+# or silently reverted to the shared passcode.
 preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "PLAYER_COMMAND_KEY", "MCP_PASSCODE_HASH",
+            "APPROVE_PASSCODE_HASH", "OAUTH_PASSCODE_HASH",
+            "MINTER_PASSCODE_HASH",
             "BOUNCER_MCP_TOKEN", "DISCORD_ADMIN_HMAC_SECRET", "DISCORD_ADMIN_BASE",
             "TACITUS_BOWNSER_TOKEN", "BOWNSER_API_BASE", "INDEXER_TOKEN"]
 for name in preserve:
@@ -228,7 +233,7 @@ REMOTE_EOF
 
 echo "== smoke test (loopback on box; public needs DNS) =="
 # deck smoke: unauthenticated phone list must 401 (passcode session
-# gate inside deck_cards.py; 503 instead if MCP_PASSCODE_HASH went
+# gate inside deck_cards.py; 503 instead if the approve passcode hash went
 # missing), live post for an unregistered id must 404.
 # push subscribe smoke uses the P-256 generator point as a shape-valid
 # p256dh (public constant, not a real subscription) + a bad code, so

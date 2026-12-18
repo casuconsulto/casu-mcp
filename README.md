@@ -35,7 +35,7 @@ records there. one door, many rooms, and every room has its own lock.
   mode 600) still works alongside OAuth for box loopback tooling.
 - **token minter** (`casu_mcp/token_minter.py`): `GET/POST /token-minter`,
   oz's passcode-gated web minter for scoped bot/agent tokens (oz dec 14
-  2026). same dashboard passcode hash as oauth consent, rate-limited,
+  2026). its own `MINTER_PASSCODE_HASH`, rate-limited,
   every attempt audit-logged without token material. tokens are the
   agent-onboarding `casu_tok_*` shape: shown once (no-store), sha256
   hash + metadata in `state/token-grants.log` (600), same event shapes
@@ -44,6 +44,21 @@ records there. one door, many rooms, and every room has its own lock.
   Unauthenticated MCP requests get 401 JSON with RFC 9728 resource
   metadata. Fails closed when neither credential is valid. Landing +
   healthz are public and carry no private data.
+- **per-service passcodes** (`casu_mcp/passcodes.py`, oz dec 18
+  2026): every service that accepts a passcode uses its own —
+  approve deck login `APPROVE_PASSCODE_HASH`, oauth consent
+  `OAUTH_PASSCODE_HASH`, token minter `MINTER_PASSCODE_HASH`
+  (dashboard already had `DASHBOARD_UI_PASSCODE_HASH` in its own
+  service env). all also accept passkeys (below). each var is
+  sha256 hex, set by oz in the box `.env`
+  (`/home/ubuntu/casu-mcp/.env`, mode 600, preserved by
+  deploy.sh) + service restart; generate without plaintext in
+  history/chat: `read -rs -p 'passcode: ' p; echo; printf %s
+  "$p" | sha256sum; unset p`. fallback: own var unset/empty =
+  legacy shared `MCP_PASSCODE_HASH` still works for that service
+  (deploying this locked nobody out); own var set = only its
+  value works there, legacy refused; set-but-malformed fails
+  closed, no silent fallback.
 - **modules** (`casu_mcp/modules/<property>.py`): each wraps the property's existing
   API — never reimplements its logic, the property stays source of truth. Existing
   property tokens live server-side in the service env only, copied from the property's
