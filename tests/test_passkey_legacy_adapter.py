@@ -238,6 +238,19 @@ def test_register_then_passkey_login_issues_deck_session(clean):
                       headers=PAGE).status_code == 401
 
 
+def test_probe_registered_flips_after_enrollment(clean):
+    # dec 18 evening: greyed-out button, registry genuinely empty
+    # (oz's enrolled passkey is local-agent signing, another rp).
+    # pin the probe the PWA renders from: false before enrollment,
+    # true after, same registry the login verifies against.
+    with client() as c:
+        assert challenge(c, "login")["registered"] is False
+        registered(c)
+        body = challenge(c, "login")
+        assert body["registered"] is True
+        assert len(body["allow_credentials"]) == 1
+
+
 def test_register_requires_session_and_uv():
     with client() as c:
         authenticator = SoftwareAuthenticator()
