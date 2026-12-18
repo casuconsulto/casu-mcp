@@ -59,7 +59,8 @@ to it; the push service sees only aes128gcm ciphertext (RFC 8291)
 plus the endpoint it issued. Subscribing needs a one-time code the
 agent registers by hash (same normalized-code sha256 as enrollment)
 — or, since dec 17, a registered dashboard passkey assertion
-(passkey_auth.py, purpose=subscribe) — so strangers cannot point
+(webauthn.py registry, surface push-subscribe; reconciled onto
+the single registry dec 18) — so strangers cannot point
 the doorbell at their own phone. Push
 failures never block or fail the proposal post.
 
@@ -115,6 +116,8 @@ from cryptography.hazmat.primitives.serialization import (
     Encoding, PublicFormat)
 from starlette.responses import JSONResponse
 
+from . import webauthn
+
 log = logging.getLogger(__name__)
 
 PREFIX = "/local-agent/relay/v1"
@@ -146,6 +149,7 @@ _enrollments = {}  # enrollment_id -> {payload, expires, response}
 _revocations = []  # [{id, node_id, message, expires}]
 _rate = {}         # (bucket, ip) -> [timestamps]
 _push_codes = {}   # code_hash -> expires epoch (hash only, single use)
+_subscribe_failures = {}  # ip -> [timestamps], passkey subscribe
 _subs_cache = None       # list of subscription dicts, loaded lazily
 _subs_cache_path = None  # path _subs_cache was loaded from
 _push_tasks = set()      # strong refs to in-flight fan-out tasks
@@ -164,6 +168,7 @@ def _reset_for_tests():
     _revocations.clear()
     _rate.clear()
     _push_codes.clear()
+    _subscribe_failures.clear()
     _subs_cache = None
     _subs_cache_path = None
     _deck_unconfigured_warned = False
@@ -1191,13 +1196,36 @@ async def page_post_push_subscribe(request):
     if sub is None:
         return _err("invalid subscription", 400, cors=True)
     # passkey alternative (dec 17, "passkey everywhere passcode
-    # required, passcode stays"): a registered dashboard passkey
-    # assertion (purpose=subscribe challenge from passkey_auth)
-    # stands in for the one-time code. Code path below unchanged.
-    if body.get("assertion") is not None:
-        from . import passkey_auth
-        if passkey_auth.verify_assertion(
-                request, body["assertion"], "subscribe") is None:
+    # required, passcode stays"; single webauthn registry dec 18):
+    # a registered dashboard passkey assertion stands in for the
+    # one-time code. canonical {credential} or the PWA's legacy
+    # {assertion} shape; the challenge is bound to surface
+    # push-subscribe, so a deck-login assertion cannot replay
+    # here. failures rate-limit like phone_auth (10 / 10 min).
+    # code path below unchanged.
+    if body.get("assertion") is not None \
+            or body.get("credential") is not None:
+        ip = _client_ip(request)
+        now = now_fn()
+        failures = [t for t in _subscribe_failures.get(ip, [])
+                    if now - t < 600]
+        _subscribe_failures[ip] = failures
+        if len(failures) >= 10:
+            return _err("rate limited", 429, cors=True)
+        try:
+            credential = body.get("credential")
+            if credential is None:
+                credential = \
+                    webauthn.credential_from_legacy_assertion(
+                        body["assertion"])
+            webauthn.finish_login(
+                "approve.casuconsulto.click", APPROVE_ORIGIN,
+                "push-subscribe", credential)
+        except webauthn.RegistryError:
+            return _err("passkey registry unavailable", 503,
+                        cors=True)
+        except webauthn.WebAuthnError:
+            failures.append(now)
             return _err("passkey assertion refused", 401, cors=True)
         subs = [s for s in _load_subs()
                 if s["endpoint"] != sub["endpoint"]]

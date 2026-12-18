@@ -37,9 +37,14 @@ Auth split:
   (deploy-generated once, preserved). CORS pinned to the approve
   origin, like relay.py. passkey login (dec 17, webauthn.py) is an
   alternative to the passcode on the same routes: rp_id
-  approve.casuconsulto.click, enrollment gated by the passcode,
+  approve.casuconsulto.click, enrollment gated by the passcode
+  (canonical options/finish) or by an existing session (the
+  deployed PWA's legacy register shape, translated onto the
+  same webauthn registry dec 18 — one registry/flow per rp),
   assertion mints the identical session bearer (so the card bus,
   which accepts this session, accepts passkey logins unchanged).
+  push-subscribe assertions verify against the same registry
+  under surface ``push-subscribe`` (relay.py).
 - fail closed: unset/malformed ``MCP_PASSCODE_HASH`` or unset
   ``DECK_CARD_SESSION_SECRET`` -> phone routes 503. The daemon
   live/resolved posts still record state in that case (so the
@@ -76,6 +81,7 @@ PREFIX = "/deck-cards/v1"
 APPROVE_ORIGIN = relay.APPROVE_ORIGIN
 PASSKEY_RP_ID = "approve.casuconsulto.click"
 PASSKEY_SURFACE = "deck-cards"
+SUBSCRIBE_SURFACE = "push-subscribe"
 
 EXPECTED_TTL = 20 * 60      # registered but never parked: sweep
 RESOLVED_TTL = 60 * 60      # recently-resolved list linger
@@ -334,8 +340,8 @@ def _auth_configured():
 
 
 def _issue_session(secret, auth_method="passcode"):
-    # same v1 token format either way; a passkey login (passkey_
-    # auth.py, dec 17) marks the nonce with a "pk" prefix inside
+    # same v1 token format either way; a passkey login (dec 17)
+    # marks the nonce with a "pk" prefix inside
     # the HMAC'd payload, so session_auth_method can name how the
     # session was minted without trusting a client-sent label.
     expires = int(now_fn()) + SESSION_TTL
@@ -440,7 +446,11 @@ async def phone_auth(request):
 # (state/passkeys.json); this layer owns gating, rate limits, and
 # the session. enrollment is passcode-gated (bootstrap); a login
 # assertion mints the identical session bearer phone_auth mints,
-# marked passkey in the token nonce like passkey_auth.py's login.
+# marked passkey in the token nonce. canonical wire shape is
+# {enroll,login,subscribe}/options + {enroll,login}/finish; the
+# deployed approve PWA's legacy challenge/register/login shape
+# is translated onto the same calls below (dec 18 reconcile:
+# the sibling passkey_auth registry/verifier is deleted).
 
 def _passkey_gate(request):
     """(error_response, config): preflight/rate, 503 unconfigured,
@@ -537,6 +547,10 @@ async def passkey_login_finish(request):
     except webauthn.WebAuthnError as exc:
         _record_auth_failure(request)
         return _err(str(exc), 401)
+    return _passkey_session_response(config)
+
+
+def _passkey_session_response(config):
     token, expires = _issue_session(config[1], auth_method="passkey")
     return _json({
         "ok": True,
@@ -547,6 +561,125 @@ async def passkey_login_finish(request):
         "expires_in": SESSION_TTL,
         "auth_method": "passkey",
     })
+
+
+async def passkey_subscribe_options(request):
+    """Canonical options for the push-subscribe assertion
+    (relay.py verifies the finish inside the subscribe post,
+    surface-bound so it cannot replay as a deck login)."""
+    gate, config = _passkey_gate(request)
+    if gate:
+        return gate
+    try:
+        options = webauthn.request_options(
+            PASSKEY_RP_ID, SUBSCRIBE_SURFACE)
+        enrolled = webauthn.enrolled_count(PASSKEY_RP_ID) > 0
+    except webauthn.RegistryError:
+        return _err("passkey registry unavailable", 503)
+    return _json({"ok": True, "enrolled": enrolled,
+                  "publicKey": options})
+
+
+# --- legacy approve-PWA wire shape (adapter, dec 18) ------------------------
+# challenge {purpose: register|login|subscribe} -> register
+# (session-gated) / login (mints the deck session). every path
+# lands in webauthn.py: register == enroll on surface deck-cards,
+# login == login on deck-cards, subscribe == login on
+# push-subscribe. no second registry, verifier, or challenge
+# store; drop this block when the PWA speaks options/finish.
+
+_LEGACY_PURPOSES = ("register", "login", "subscribe")
+
+
+async def passkey_challenge_legacy(request):
+    gate, config = _passkey_gate(request)
+    if gate:
+        return gate
+    body, err = await _read_json(request, PHONE_BODY_CAP)
+    if err:
+        return err
+    purpose = body.get("purpose")
+    if purpose not in _LEGACY_PURPOSES:
+        return _err(
+            "purpose must be register, login, or subscribe", 400)
+    try:
+        if purpose == "register":
+            options = webauthn.creation_options(
+                PASSKEY_RP_ID, "casuconsulto approve",
+                PASSKEY_SURFACE)
+            ids = [c["id"] for c in options["excludeCredentials"]]
+        else:
+            surface = PASSKEY_SURFACE if purpose == "login" \
+                else SUBSCRIBE_SURFACE
+            options = webauthn.request_options(PASSKEY_RP_ID, surface)
+            ids = [c["id"] for c in options["allowCredentials"]]
+    except webauthn.RegistryError:
+        return _err("passkey registry unavailable", 503)
+    except webauthn.WebAuthnError:
+        return _err("too many pending passkey ceremonies", 429)
+    return _json({
+        "ok": True,
+        "challenge": options["challenge"],
+        "rp_id": PASSKEY_RP_ID,
+        "origin": APPROVE_ORIGIN,
+        "purpose": purpose,
+        "allow_credentials": ids,
+        "exclude_credentials": ids,
+        "registered": bool(ids),
+        "expires_in": webauthn.CHALLENGE_TTL,
+    })
+
+
+async def passkey_register_legacy(request):
+    gate, config = _passkey_gate(request)
+    if gate:
+        return gate
+    # registration is bootstrapped from an existing session
+    # (passcode first time; passkey thereafter is fine too) —
+    # the gate the PWA settings button was built against.
+    if not _session_valid(request, config[1]):
+        return _err("unauthorized", 401)
+    body, err = await _read_json(request, PHONE_BODY_CAP)
+    if err:
+        return err
+    label = body.get("label")
+    label = label[:64] if isinstance(label, str) else ""
+    try:
+        credential = webauthn.credential_from_legacy_registration(body)
+        record = webauthn.finish_enrollment(
+            PASSKEY_RP_ID, APPROVE_ORIGIN, PASSKEY_SURFACE,
+            credential, label=label or None)
+        registered = webauthn.enrolled_count(PASSKEY_RP_ID)
+    except webauthn.AlreadyEnrolledError:
+        return _err("passkey already registered", 409)
+    except webauthn.RegistryError:
+        return _err("passkey registry unavailable", 503)
+    except webauthn.WebAuthnError:
+        _record_auth_failure(request)
+        return _err("passkey registration refused", 400)
+    return _json({"ok": True,
+                  "credential_id": record["credential_id"],
+                  "label": label, "registered": registered})
+
+
+async def passkey_login_legacy(request):
+    gate, config = _passkey_gate(request)
+    if gate:
+        return gate
+    body, err = await _read_json(request, PHONE_BODY_CAP)
+    if err:
+        return err
+    try:
+        credential = webauthn.credential_from_legacy_assertion(
+            body.get("assertion") or body)
+        webauthn.finish_login(PASSKEY_RP_ID, APPROVE_ORIGIN,
+                              PASSKEY_SURFACE, credential)
+    except webauthn.RegistryError:
+        return _err("passkey registry unavailable", 503)
+    except webauthn.WebAuthnError:
+        _record_auth_failure(request)
+        return _err("unauthorized", 401)
+    return _passkey_session_response(config)
 
 
 # --- daemon routes (id-bound, unauthenticated) -----------------------------
@@ -909,6 +1042,16 @@ def routes():
         Route(p + "/passkey/login/options", passkey_login_options,
               methods=["POST", "OPTIONS"]),
         Route(p + "/passkey/login/finish", passkey_login_finish,
+              methods=["POST", "OPTIONS"]),
+        Route(p + "/passkey/subscribe/options",
+              passkey_subscribe_options,
+              methods=["POST", "OPTIONS"]),
+        # legacy PWA shape, same webauthn registry (dec 18)
+        Route(p + "/passkey/challenge", passkey_challenge_legacy,
+              methods=["POST", "OPTIONS"]),
+        Route(p + "/passkey/register", passkey_register_legacy,
+              methods=["POST", "OPTIONS"]),
+        Route(p + "/passkey/login", passkey_login_legacy,
               methods=["POST", "OPTIONS"]),
         Route(p + "/cards", phone_list, methods=["GET", "OPTIONS"]),
         Route(p + "/cards/{phone_id}", phone_detail,

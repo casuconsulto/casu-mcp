@@ -1,13 +1,20 @@
-"""Passkey-alongside-passcode tests (oz, dec 17 2026).
+"""Legacy approve-PWA passkey wire shape on the one registry.
+
+dec 17 the PWA shipped challenge/register/login + subscribe
+assertion against a sibling registry (passkey_auth.py); dec 18
+that registry/verifier was deleted and the wire shape became a
+thin adapter onto webauthn.py (state/passkeys.json, per rp).
+These tests drive the legacy shape exactly as the deployed PWA
+does, plus cross-flow proofs that legacy-enrolled credentials
+log in canonically and vice versa — one registry, not two.
 
 A software authenticator (cryptography EC P-256 key) builds real
-authData / clientDataJSON / attestation-none objects, so register,
-login, and subscribe-assertion run the same verification a phone
-passkey would. Refusals pinned: wrong challenge, wrong origin,
-missing UV, bad signature, replayed challenge, sign-count
-regression, registration without a session, unconfigured 503.
-Passcode login stays working throughout (the fallback is the
-point).
+authData / clientDataJSON / attestation-none objects. Refusals
+pinned: wrong challenge, wrong origin, missing UV, bad
+signature, replayed challenge, sign-count regression,
+registration without a session, unconfigured 503, corrupt
+registry fail-closed. Passcode login stays working throughout
+(the fallback is the point).
 """
 import base64
 import hashlib
@@ -24,7 +31,7 @@ from cryptography.hazmat.primitives.serialization import (
     Encoding, PublicFormat)
 from starlette.testclient import TestClient
 
-from casu_mcp import deck_cards, passkey_auth, relay
+from casu_mcp import deck_cards, relay, webauthn
 from casu_mcp.app import build_app
 
 P = "/deck-cards/v1"
@@ -139,18 +146,18 @@ class SoftwareAuthenticator:
 def clean(tmp_path, monkeypatch):
     deck_cards._reset_for_tests()
     relay._reset_for_tests()
-    passkey_auth._reset_for_tests()
+    webauthn._reset_for_tests()
     monkeypatch.setenv("MCP_PASSCODE_HASH",
                        hashlib.sha256(PASSCODE.encode()).hexdigest())
     monkeypatch.setenv("DECK_CARD_SESSION_SECRET", "test-session-secret")
-    monkeypatch.setenv("PASSKEY_REGISTRY_STATE",
-                       str(tmp_path / "passkey-registry.json"))
+    monkeypatch.setenv("PASSKEY_STATE",
+                       str(tmp_path / "passkeys.json"))
     monkeypatch.setenv("LOCAL_AGENT_PUSH_STATE",
                        str(tmp_path / "push-subscriptions.json"))
     yield tmp_path
     deck_cards._reset_for_tests()
     relay._reset_for_tests()
-    passkey_auth._reset_for_tests()
+    webauthn._reset_for_tests()
 
 
 def client():
@@ -199,12 +206,14 @@ def passkey_login(c, authenticator, **kw):
 def test_register_then_passkey_login_issues_deck_session(clean):
     with client() as c:
         authenticator = registered(c)
-        registry = clean / "passkey-registry.json"
+        registry = clean / "passkeys.json"
         assert stat.S_IMODE(os.stat(registry).st_mode) == 0o600
-        stored = json.loads(registry.read_text())["credentials"]
+        stored = json.loads(registry.read_text())["credentials"][RP_ID]
         assert len(stored) == 1
         assert stored[0]["label"] == "test phone"
         assert stored[0]["alg"] == -7
+        # the sibling registry file is never created
+        assert not (clean / "passkey-registry.json").exists()
 
         r = passkey_login(c, authenticator)
         assert r.status_code == 200, r.text
@@ -254,7 +263,7 @@ def test_register_requires_session_and_uv():
                        origin="https://evil.example"),
                    headers=auth)
         assert r.status_code == 400
-        assert passkey_auth.registered_credential_ids() == []
+        assert webauthn.enrolled_count(RP_ID) == 0
 
 
 def test_login_refusals_wrong_challenge_origin_uv_signature():
@@ -358,23 +367,122 @@ def test_unconfigured_fails_closed(monkeypatch):
 
 
 def test_corrupt_registry_fails_closed_passcode_ok(clean):
-    (clean / "passkey-registry.json").write_text("{not json")
+    (clean / "passkeys.json").write_text("{not json")
     with client() as c:
-        body = challenge(c, "login")
-        assert body["allow_credentials"] == []
+        # challenge issuance reads the registry: corrupt = 503,
+        # fail closed, never silently emptied
+        r = c.post(P + "/passkey/challenge",
+                   json={"purpose": "login"}, headers=PAGE)
+        assert r.status_code == 503
         authenticator = SoftwareAuthenticator()
         r = c.post(P + "/passkey/login",
                    json={"assertion": authenticator.assertion(
-                       body["challenge"])},
+                       b64url(os.urandom(32)))},
                    headers=PAGE)
         assert r.status_code == 401
-        # register refuses to overwrite the corrupt registry
+        # register cannot overwrite the corrupt registry
+        auth = passcode_login(c)
+        r = c.post(P + "/passkey/register",
+                   json=authenticator.register_payload(
+                       b64url(os.urandom(32))),
+                   headers=auth)
+        assert r.status_code in (400, 503)
+        assert (clean / "passkeys.json").read_text() == "{not json"
+        # passcode fallback untouched
+        assert c.post(P + "/auth", json={"passcode": PASSCODE},
+                      headers=PAGE).status_code == 200
+
+
+# --- one registry, both wire shapes ------------------------------------------
+
+def canonical_credential(authenticator, challenge, kind):
+    """SoftwareAuthenticator payloads reshaped canonically."""
+    if kind == "create":
+        flat = authenticator.register_payload(challenge)
+        return {"id": flat["credential_id"],
+                "rawId": flat["credential_id"],
+                "type": "public-key",
+                "response": {
+                    "clientDataJSON": flat["client_data_json"],
+                    "attestationObject": flat["attestation_object"],
+                    "transports": ["internal"]}}
+    flat = authenticator.assertion(challenge)
+    return {"id": flat["credential_id"],
+            "rawId": flat["credential_id"],
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": flat["client_data_json"],
+                "authenticatorData": flat["authenticator_data"],
+                "signature": flat["signature"]}}
+
+
+def test_legacy_enroll_then_canonical_login_and_subscribe():
+    with client() as c:
+        authenticator = registered(c)  # legacy register shape
+        r = c.post(P + "/passkey/login/options", json={},
+                   headers=PAGE)
+        assert r.status_code == 200, r.text
+        assert r.json()["enrolled"] is True
+        cred = canonical_credential(
+            authenticator, r.json()["publicKey"]["challenge"],
+            "get")
+        r = c.post(P + "/passkey/login/finish",
+                   json={"credential": cred}, headers=PAGE)
+        assert r.status_code == 200, r.text
+        assert r.json()["auth_method"] == "passkey"
+        # canonical subscribe options + {credential} finish shape
+        r = c.post(P + "/passkey/subscribe/options", json={},
+                   headers=PAGE)
+        assert r.status_code == 200, r.text
+        cred = canonical_credential(
+            authenticator, r.json()["publicKey"]["challenge"],
+            "get")
+        r = c.post(RELAY + "/page/push/subscribe",
+                   json={"credential": cred,
+                         "subscription": make_subscription()},
+                   headers=PAGE)
+        assert r.status_code == 200, r.text
+        assert r.json()["auth_method"] == "passkey"
+
+
+def test_canonical_enroll_then_legacy_login_and_subscribe():
+    with client() as c:
+        authenticator = SoftwareAuthenticator()
+        r = c.post(P + "/passkey/enroll/options",
+                   json={"passcode": PASSCODE}, headers=PAGE)
+        assert r.status_code == 200, r.text
+        cred = canonical_credential(
+            authenticator, r.json()["publicKey"]["challenge"],
+            "create")
+        r = c.post(P + "/passkey/enroll/finish",
+                   json={"credential": cred}, headers=PAGE)
+        assert r.status_code == 200, r.text
+        # legacy PWA login sees the same credential
+        assert passkey_login(c, authenticator).status_code == 200
+        body = challenge(c, "subscribe")
+        assert body["registered"] is True
+        r = c.post(RELAY + "/page/push/subscribe",
+                   json={"assertion": authenticator.assertion(
+                       body["challenge"]),
+                       "subscription": make_subscription()},
+                   headers=PAGE)
+        assert r.status_code == 200, r.text
+        # duplicate legacy register of the same credential: 409
         auth = passcode_login(c)
         body = challenge(c, "register")
         r = c.post(P + "/passkey/register",
                    json=authenticator.register_payload(
                        body["challenge"]),
                    headers=auth)
-        assert r.status_code == 503
-        assert (clean / "passkey-registry.json").read_text() \
-            == "{not json"
+        assert r.status_code == 409
+
+
+def test_subscribe_challenge_cannot_replay_as_login():
+    with client() as c:
+        authenticator = registered(c)
+        body = challenge(c, "subscribe")
+        r = c.post(P + "/passkey/login",
+                   json={"assertion": authenticator.assertion(
+                       body["challenge"])},
+                   headers=PAGE)
+        assert r.status_code == 401

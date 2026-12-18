@@ -113,14 +113,20 @@ records there. one door, many rooms, and every room has its own lock.
   push). Phone answers/pauses forward server-side over the player command
   channel as `__phone_answer`/`__phone_pause` (target desktop, hash-bound;
   the daemon arbitrates first-answer-wins). In-memory like the relay.
-- **passkey alternative** (`casu_mcp/webauthn.py`, dec 17 2026):
-  passcode stays an alternative everywhere; a webauthn passkey
-  assertion is another way in on three surfaces — deck phone auth
+- **passkey alternative** (`casu_mcp/webauthn.py`, dec 17 2026;
+  reconciled to one registry/flow per rp dec 18): passcode stays
+  an alternative everywhere; a webauthn passkey assertion is
+  another way in on every passcode surface — deck phone auth
   (`POST /deck-cards/v1/passkey/{enroll,login}/{options,finish}`,
-  rp_id `approve.casuconsulto.click`), oauth consent
+  rp_id `approve.casuconsulto.click`), push subscribe (same rp,
+  surface `push-subscribe`: `POST /deck-cards/v1/passkey/
+  subscribe/options` + assertion in the relay subscribe post
+  instead of the one-time code), oauth consent
   (`POST /authorize/passkey/{enroll,login}/{options,finish}`) and
   token minter (`POST /token-minter/passkey/{enroll,login}/
-  {options,finish}`), both rp_id `mcp.casuconsulto.click`.
+  {options,finish}`), both rp_id `mcp.casuconsulto.click` (one
+  credential enrolled on either mcp surface logs in on both;
+  challenges stay surface-bound).
   enrollment is gated by the existing passcode (bootstrap); login
   mints exactly what the passcode mints (deck session bearer —
   marked passkey in the token nonce — oauth authorization code
@@ -134,10 +140,18 @@ records there. one door, many rooms, and every room has its own lock.
   context. registry `state/passkeys.json` (mode 600, atomic,
   per rp_id; corrupt fails closed, passcode unaffected).
   consent + minter pages carry passkey/enroll buttons with
-  passcode fallback; the approve PWA deck login button is the
-  sibling passkey_auth slice (`/deck-cards/v1/passkey/{challenge,
-  register,login}`, own registry) — two deck enroll flows exist
-  until reconciled, see that module.
+  passcode fallback. the deployed approve PWA still speaks the
+  dec-17 sibling slice's wire shape (`/deck-cards/v1/passkey/
+  {challenge,register,login}`, register session-gated); dec 18
+  that shape became a thin adapter in `deck_cards.py` onto this
+  same registry/verifier/challenge store and `passkey_auth.py`
+  (own registry `state/passkey-registry.json`) was deleted — no
+  credential had been enrolled in either registry live, so no
+  migration was owed. drop the adapter when the PWA moves to
+  options/finish. enrollment oz still owes, once per rp: approve
+  (PWA deck settings "register passkey for dashboard login"
+  after a passcode login) and mcp (enroll button on the oauth
+  consent or token-minter page, passcode-gated).
 - **local proposal intents** (`casu_mcp/local_intents.py` +
   `casu_mcp/modules/local.py`, dec 17 2026): api-originated exec
   proposals. `POST /local` tools `local_exec_propose(entries, cwd,

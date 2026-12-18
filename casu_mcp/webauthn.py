@@ -6,8 +6,24 @@ to prove the same thing. surfaces:
 
 - deck_cards phone auth (approve PWA): rp_id
   approve.casuconsulto.click, origin https://approve.casuconsulto.click
+  (surface ``deck-cards``; the deployed PWA's legacy
+  challenge/register/login wire shape is translated onto this
+  module by deck_cards — same registry, same verifier, same
+  challenge store, no second flow underneath)
+- push subscribe (relay.py): same approve rp, surface
+  ``push-subscribe``, so a subscribe assertion cannot replay as a
+  deck login and vice versa
 - oauth consent + token minter: rp_id mcp.casuconsulto.click,
-  origin https://mcp.casuconsulto.click
+  origin https://mcp.casuconsulto.click (surfaces
+  ``oauth-consent`` / ``token-minter``; one credential enrolled
+  on either surface logs in on both, challenges stay
+  surface-bound)
+
+reconciled dec 18 2026: the sibling passkey_auth.py slice (own
+registry ``state/passkey-registry.json``, own verifier) is gone;
+this module is the only passkey registry/verifier in the tree.
+no credential had been enrolled in either registry live, so no
+migration was owed.
 
 one registry for all of them, partitioned by rp_id:
 ``state/passkeys.json`` (mode 600, atomic replace, ``PASSKEY_STATE``
@@ -83,6 +99,10 @@ class WebAuthnError(Exception):
 
 class RegistryError(Exception):
     """registry unreadable/corrupt; surfaces answer 503, fail closed."""
+
+
+class AlreadyEnrolledError(WebAuthnError):
+    """duplicate credential; legacy register maps this to 409."""
 
 
 def _reset_for_tests():
@@ -536,7 +556,7 @@ def _credential_parts(credential):
     return cred_id, response
 
 
-def finish_enrollment(rp_id, origin, surface, credential):
+def finish_enrollment(rp_id, origin, surface, credential, label=None):
     """Verify an attestation and persist the credential. Returns
     the stored record. Raises WebAuthnError / RegistryError."""
     cred_id, response = _credential_parts(credential)
@@ -589,11 +609,14 @@ def finish_enrollment(rp_id, origin, surface, credential):
         "created_at": datetime.fromtimestamp(
             now_fn(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if isinstance(label, str) and label:
+        record["label"] = label[:64]
     with _lock:
         registry = _load_registry()
         records = registry["credentials"].setdefault(rp_id, [])
         if any(r["credential_id"] == cred_id for r in records):
-            raise WebAuthnError("this passkey is already enrolled")
+            raise AlreadyEnrolledError(
+                "this passkey is already enrolled")
         if len(records) >= MAX_CREDENTIALS_PER_RP:
             raise WebAuthnError("too many enrolled passkeys for this rp")
         records.append(record)
@@ -636,6 +659,69 @@ def finish_login(rp_id, origin, surface, credential):
             record["sign_count"] = presented
             _save_registry(registry)
         return dict(record), context
+
+
+# --- legacy approve-PWA wire shape -------------------------------------------
+# the deployed PWA (separate repo) speaks the dec-17 sibling
+# slice's flat shape: registration {credential_id,
+# attestation_object, client_data_json, label}, assertion
+# {credential_id, authenticator_data, client_data_json,
+# signature}. these translators only rename fields into the
+# canonical credential shape above; verification, challenges,
+# and the registry are the one path. drop them when the PWA
+# moves to options/finish.
+
+def _legacy_field(body, *names):
+    for name in names:
+        value = body.get(name)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def credential_from_legacy_registration(body):
+    if not isinstance(body, dict):
+        raise WebAuthnError("registration must be a json object")
+    cred_id = _legacy_field(body, "credential_id", "id")
+    attestation = _legacy_field(
+        body, "attestation_object", "attestationObject")
+    client_data = _legacy_field(
+        body, "client_data_json", "clientDataJSON")
+    if not (cred_id and attestation and client_data):
+        raise WebAuthnError("registration fields missing")
+    return {
+        "id": cred_id, "rawId": cred_id, "type": "public-key",
+        "response": {
+            "clientDataJSON": client_data,
+            "attestationObject": attestation,
+            "transports": body.get("transports"),
+        },
+    }
+
+
+def credential_from_legacy_assertion(raw):
+    """Flat assertionOf shape, or the nested canonical shape
+    passed through field-renamed (both were accepted dec 17)."""
+    if not isinstance(raw, dict):
+        raise WebAuthnError("assertion must be a json object")
+    resp = raw.get("response") \
+        if isinstance(raw.get("response"), dict) else raw
+    cred_id = _legacy_field(raw, "credential_id", "id")
+    auth_data = _legacy_field(
+        resp, "authenticator_data", "authenticatorData")
+    client_data = _legacy_field(
+        resp, "client_data_json", "clientDataJSON")
+    signature = _legacy_field(resp, "signature")
+    if not (cred_id and auth_data and client_data and signature):
+        raise WebAuthnError("assertion fields missing")
+    return {
+        "id": cred_id, "rawId": cred_id, "type": "public-key",
+        "response": {
+            "clientDataJSON": client_data,
+            "authenticatorData": auth_data,
+            "signature": signature,
+        },
+    }
 
 
 # --- browser helper (oauth consent + token minter pages) -----------------------

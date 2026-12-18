@@ -448,7 +448,7 @@ def _principal(request):
         # build-91 dashboard session = phone surface, and the
         # global-allow admin behind it (resolved default: pwa
         # settings behind passcode). dec 17: the session may be
-        # passkey-minted (passkey_auth.py) — the token itself
+        # passkey-minted (webauthn.py via deck_cards) — the token
         # says which, so the signed_answer audit names
         # passkey-session honestly. signature stays null either
         # way: per-card passkey signing is still the named gap.
