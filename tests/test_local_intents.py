@@ -2,7 +2,7 @@
 
 Pins: MCP tool surface (/local), durable FIFO queue + lifecycle,
 agent relay routes (list/claim/complete under the relay key),
-creation doorbell wording (queued, no signable link), and
+silent queueing (no notification until signable), and
 shape/size/shell validation. The agent stays the authority; these
 tests never claim an intent issues anything.
 """
@@ -104,7 +104,7 @@ def test_validation_refuses(over, fragment, clean):
     with pytest.raises(local_intents.IntentError) as exc:
         propose(**over)
     assert fragment in str(exc.value)
-    assert clean == []  # no doorbell for a refused intent
+    assert clean == []  # refused intent notifies nobody
     assert local_intents.list_for_agent("all") == []
 
 
@@ -270,24 +270,14 @@ def test_active_cap():
     assert "queue full" in str(exc.value)
 
 
-# --- doorbell ---------------------------------------------------------------
+# --- silent queueing (oz dec 18) ------------------------------------------
 
-def test_creation_doorbell_queued_no_signable_link(clean):
+def test_creation_notifies_nobody(clean):
+    # queued doorbell killed (oz dec 18): only the
+    # signable proposal notifies, phone + deck.
     intent = propose()
-    assert len(clean) == 1
-    payload, ttl = clean[0]
-    assert payload["title"] == "local-agent exec queued: bw.exe"
-    assert "queued for laptop pickup" in payload["body"]
-    assert "not signable yet" in payload["body"]
-    assert REASON in payload["body"]
-    # no fake signable link: bare origin, no request param/id
-    assert payload["url"] == "https://approve.casuconsulto.click/"
-    assert "request" not in payload["url"]
-    assert "request_id" not in payload
-    assert payload["intent_id"] == intent["intent_id"]
-    assert 60 <= ttl <= 3600
-
-
+    assert intent["status"] == "queued"
+    assert clean == []
 # --- agent relay routes -----------------------------------------------------
 
 def test_agent_routes_auth_and_round_trip(clean):
@@ -379,15 +369,15 @@ def test_mcp_tool_surface_and_flow(clean):
         "local_proposal_status", "local_proposal_cancel"]
     assert created["ok"] and created["status"] == "queued"
     assert created["intent_id"].startswith("intent-")
-    assert "not signable" in created["note"]
+    assert "notified only when the signable" in created["note"]
     assert status["ok"] and status["status"] == "queued"
     assert status["queued"] == 1
     assert latest["intent_id"] == created["intent_id"]
     assert not bad["ok"] and "shell" in bad["error"]
     assert cancelled["ok"] and cancelled["status"] == "cancelled"
     assert not unknown["ok"]
-    # exactly one doorbell: the successful create, not the refusal
-    assert len(clean) == 1
+    # silent queueing: neither create nor refusal notifies
+    assert clean == []
 
 
 def test_local_endpoint_auth_and_health():
@@ -444,7 +434,7 @@ def test_ssh_validation_refuses(over, fragment, clean):
     with pytest.raises(local_intents.IntentError) as exc:
         propose_ssh(**over)
     assert fragment in str(exc.value)
-    assert clean == []  # no doorbell for a refused intent
+    assert clean == []  # refused intent notifies nobody
     assert local_intents.list_for_agent("all") == []
 
 
@@ -491,23 +481,10 @@ def test_ssh_defaults_and_queue_pickup_claim_complete(clean):
     assert "max_job_seconds" not in exec_view["request"]
 
 
-def test_ssh_creation_doorbell_honest_no_signable_link(clean):
+def test_ssh_creation_notifies_nobody(clean):
     intent = propose_ssh(ttl_seconds=7200)
-    assert len(clean) == 1
-    payload, ttl = clean[0]
-    assert payload["title"] == "local-agent ssh queued: full shell"
-    assert "full user shell as oz if approved" in payload["body"]
-    assert "purpose: " + SSH_PURPOSE in payload["body"]
-    assert "ttl 120m" in payload["body"]
-    assert "queued for laptop pickup" in payload["body"]
-    assert "not signable yet" in payload["body"]
-    assert payload["url"] == "https://approve.casuconsulto.click/"
-    assert "request" not in payload["url"]
-    assert "request_id" not in payload
-    assert SSH_KEY.split()[1] not in payload["body"]
-    assert payload["intent_id"] == intent["intent_id"]
-
-
+    assert intent["status"] == "queued"
+    assert clean == []
 def test_ssh_mcp_tool_flow(clean):
     mcp = local.build()
 
@@ -535,9 +512,9 @@ def test_ssh_mcp_tool_flow(clean):
     assert created["status"] == "queued"
     assert created["ttl_seconds"] == 1800
     assert created["public_key"] == SSH_KEY
-    assert "not signable" in created["note"]
+    assert "notified only when the signable" in created["note"]
     assert status["ok"] and status["kind"] == "ssh"
     assert status["reason"] == SSH_PURPOSE  # purpose normalized
     assert not bad["ok"] and "no comment" in bad["error"]
     assert not clash["ok"] and "disagree" in clash["error"]
-    assert len(clean) == 1  # only the successful create buzzed
+    assert clean == []  # silent queueing, no buzz

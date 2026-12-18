@@ -76,19 +76,26 @@ the single registry dec 18) — so strangers cannot point
 the doorbell at their own phone. Push
 failures never block or fail the proposal post.
 
-Deck fan-out (oz 2026-12-16 23:22 cst): the api delivers a NEW
-proposal to both surfaces -- phone web-push above AND casu-deck
-over the command channel (__local_proposal, toast tier in the
-approvals queue, deep-link only; contract
-laplaya-remote/docs/local-agent-proposals.md). Signing stays
-phone passkey on the approve origin; the deck entry never
-answers. Resolution (page answer) and expiry (sweep) publish
-__local_proposal_clear. Re-posts publish nothing (no re-toast,
-mirroring no re-buzz). Enrollment ceremonies are not proposals
-and do not fit the contract (no grant/update/exec/ssh kind, no
-approve_url), so they are not surfaced. Deck delivery is
-best-effort fire-and-forget: poster missing/failing logs and
-never touches the proposal or the phone doorbell.
+Deck fan-out (oz 2026-12-16 23:22 cst; reliability oz dec 18):
+the api delivers every signable proposal to both surfaces --
+phone web-push above AND casu-deck over the command channel
+(__local_proposal, toast tier in the approvals queue, deep-link
+only; contract laplaya-remote/docs/local-agent-proposals.md).
+Signing stays phone passkey on the approve origin; the deck
+entry never answers. Deck delivery is a per-proposal loop, not
+fire-and-forget: publish, retry with backoff while the command
+channel refuses/fails, and re-publish the identical args every
+DECK_REPUBLISH_SECS until the proposal is answered or expires
+(the command channel drops undelivered commands after ~60s, so
+one accepted post does not prove the laptop saw it; deck-side
+must dedupe/escalate by proposal id, not re-toast blindly).
+Resolution (page answer) and expiry publish
+__local_proposal_clear; the delivery loop itself fires the
+expiry clear, so it no longer depends on a later request
+sweeping. Agent re-posts re-arm a missing loop (restart) but
+never re-buzz the phone. Enrollment ceremonies are not
+proposals and do not fit the contract, so they are not
+surfaced. Deck failure never touches the proposal or phone.
 
 Subscriptions are the one persisted thing here, deliberately:
 they are config-like (a phone subscribes once and expects the
@@ -147,6 +154,8 @@ PUSH_SUBSCRIBE_PER_MIN = 20  # per IP; code-guessing surface, same as above
 MAX_SUBSCRIPTIONS = 16      # one phone, maybe a spare; cap the fan-out
 PUSH_RECORD_SIZE = 4096     # aes128gcm rs, matches _push.js
 PUSH_TIMEOUT_SECONDS = 8
+DECK_RETRY_DELAYS = (3, 8, 20, 30)  # failure backoff, then last repeats
+DECK_REPUBLISH_SECS = 60  # escalation re-publish while unresolved
 VAPID_SUBJECT_DEFAULT = "https://approve.casuconsulto.click"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -166,6 +175,7 @@ _subs_cache = None       # list of subscription dicts, loaded lazily
 _subs_cache_path = None  # path _subs_cache was loaded from
 _push_tasks = set()      # strong refs to in-flight fan-out tasks
 _deck_tasks = set()      # strong refs to in-flight deck publishes
+_deck_delivery = {}      # request_id -> delivery-loop task
 _deck_unconfigured_warned = False  # log poster-None once, not per proposal
 
 # transport seam for tests: async (endpoint, headers, body) -> status.
@@ -175,6 +185,9 @@ push_transport = None
 
 def _reset_for_tests():
     global _subs_cache, _subs_cache_path, _deck_unconfigured_warned
+    for task in list(_deck_delivery.values()):
+        task.cancel()
+    _deck_delivery.clear()
     _proposals.clear()
     _enrollments.clear()
     _revocations.clear()
@@ -841,8 +854,9 @@ def _deck_proposal_args(payload):
 
 
 async def _publish_deck(cmd, args):
-    """Best-effort deck publish. Never raises: a missing/failing
-    command channel must not touch the proposal or phone push."""
+    """Best-effort deck publish -> True iff the command channel
+    accepted it. Never raises: a missing/failing channel must
+    not touch the proposal or phone push."""
     global _deck_unconfigured_warned
     try:
         from . import deck_cards
@@ -852,7 +866,7 @@ async def _publish_deck(cmd, args):
                 _deck_unconfigured_warned = True
                 log.warning("deck fan-out skipped: command channel "
                             "poster not configured")
-            return
+            return False
         posted = await poster(cmd, args)
         if isinstance(posted, dict) and posted.get("ok") is False:
             # status + upstream error words: a bare "refused"
@@ -863,8 +877,11 @@ async def _publish_deck(cmd, args):
                         "channel: status=%s error=%s", cmd,
                         posted.get("status"),
                         str(posted.get("error"))[:200])
+            return False
+        return True
     except Exception:
         log.warning("deck fan-out %s failed", cmd, exc_info=True)
+        return False
 
 
 def _schedule_deck(cmd, args):
@@ -877,8 +894,82 @@ def _schedule_deck(cmd, args):
     task.add_done_callback(_deck_tasks.discard)
 
 
+async def _deck_delivery_loop(request_id):
+    """Publish __local_proposal until answered/expired (oz dec 18).
+
+    One accepted post is not delivery: the command channel
+    expires undelivered commands in ~60s and player-api can
+    refuse outright (dec 18: every ssh proposal refused 400
+    "bad diagnostics" -- proposal_kind ssh missing from the
+    deployed ingress enum, deck-side; the single fire-and-forget
+    publish dropped it silently and the laptop never saw it).
+    So: retry refusals/failures with backoff, re-publish the
+    identical contract args every DECK_REPUBLISH_SECS while
+    unresolved (deck dedupes/escalates by id), and fire the
+    expiry clear from here so it does not wait for a sweep.
+    Stops the moment the entry is answered (deck_cleared),
+    swept, or past its signable expiry."""
+    failures = 0
+    try:
+        while True:
+            entry = _proposals.get(request_id)
+            if entry is None or entry.get("deck_cleared"):
+                return
+            remaining = entry["expires"] - GRACE_SECONDS - now_fn()
+            if remaining <= 0:
+                if not entry.get("deck_cleared"):
+                    entry["deck_cleared"] = True
+                    _ledger_resolved(entry, "expired")
+                    for _ in range(3):
+                        if await _publish_deck(
+                                "__local_proposal_clear",
+                                {"id": request_id,
+                                 "resolution": "expired"}):
+                            break
+                        await asyncio.sleep(3)
+                return
+            args = _deck_proposal_args(entry["payload"])
+            entry["deck_attempts"] = entry.get("deck_attempts", 0) + 1
+            ok = await _publish_deck("__local_proposal", args)
+            entry["deck_delivered"] = ok
+            if ok:
+                failures = 0
+                delay = DECK_REPUBLISH_SECS
+            else:
+                delay = DECK_RETRY_DELAYS[
+                    min(failures, len(DECK_RETRY_DELAYS) - 1)]
+                failures += 1
+                log.warning(
+                    "deck delivery %s attempt %d refused/failed; "
+                    "retry in %ss until resolved/expired",
+                    request_id, entry["deck_attempts"], delay)
+            await asyncio.sleep(min(delay, max(0.05, remaining)))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.warning("deck delivery loop %s died", request_id,
+                    exc_info=True)
+    finally:
+        _deck_delivery.pop(request_id, None)
+
+
 def _schedule_deck_proposal(payload):
-    _schedule_deck("__local_proposal", _deck_proposal_args(payload))
+    """Start (or keep) the delivery loop for this proposal.
+    Called on first post and on agent re-posts, so a loop lost
+    to a restart re-arms from the agent's next poll cycle."""
+    request_id = payload.get("request_id")
+    entry = _proposals.get(request_id)
+    if entry is None or entry.get("deck_cleared"):
+        return
+    task = _deck_delivery.get(request_id)
+    if task is not None and not task.done():
+        return
+    try:
+        task = asyncio.get_running_loop().create_task(
+            _deck_delivery_loop(request_id))
+    except RuntimeError:
+        return
+    _deck_delivery[request_id] = task
 
 
 def _schedule_deck_clear(request_id, resolution):
@@ -969,16 +1060,21 @@ async def agent_post_proposal(request):
         "ledger_base": existing.get("ledger_base") if existing else None,
         "ledger_resolved": existing.get("ledger_resolved", False)
         if existing else False,
+        "deck_attempts": existing.get("deck_attempts", 0)
+        if existing else 0,
+        "deck_delivered": existing.get("deck_delivered", False)
+        if existing else False,
     }
     if existing is None:
         _proposals[request_id]["ledger_base"] = \
             _ledger_proposed(payload)
-        # new proposal only: a re-post (lost 2xx) must not re-buzz
-        # oz's phone or re-toast the deck. Api fan-out: phone push
-        # + deck queue/toast, both background, neither blocks this
-        # response or each other.
+        # new proposal only: phone push once (signable only --
+        # the queued-intent doorbell is gone, oz dec 18). Deck
+        # delivery loop runs until answered/expired.
         _schedule_push(payload)
-        _schedule_deck_proposal(payload)
+    # every post (re-)arms deck delivery: a re-post must not
+    # re-buzz the phone, but it heals a loop lost to a restart.
+    _schedule_deck_proposal(payload)
     return _json({"ok": True, "request_id": request_id})
 
 

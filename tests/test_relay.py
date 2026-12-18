@@ -1163,3 +1163,81 @@ def test_ssh_deck_clear_and_ledger_on_expiry(monkeypatch):
     assert entry["kind"] == "ssh"
     assert entry["class"] == "local-agent.ssh"
     assert entry["resolution"] == "expired"
+
+
+# --- deck delivery loop: retry + escalation (oz dec 18) ---------------------
+# dec 18 evidence: every ssh proposal's single fire-and-forget deck
+# publish was refused 400 by player-api and dropped; laptop never
+# saw it. The loop must retry refusals, re-publish while unresolved
+# (command channel expires undelivered in ~60s), stop on answer,
+# and fire the expiry clear itself.
+
+def test_deck_delivery_retries_refusal_until_accepted(monkeypatch):
+    monkeypatch.setattr(relay, "DECK_RETRY_DELAYS", (0.05, 0.05))
+    monkeypatch.setattr(relay, "DECK_REPUBLISH_SECS", 60)
+    posted = []
+
+    async def flaky(cmd, args):
+        posted.append((cmd, args))
+        if len(posted) < 3:
+            return {"ok": False, "status": 400,
+                    "error": "bad diagnostics"}
+        return {"ok": True}
+
+    monkeypatch.setattr(deck_cards, "_command_poster", flaky)
+    payload = ssh_payload("req-deck-retry")
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(posted) >= 3)
+        entry = relay._proposals["req-deck-retry"]
+        assert entry["deck_attempts"] >= 3
+        assert entry["deck_delivered"] is True
+        assert all(a["proposal_kind"] == "ssh" for _, a in posted)
+        assert len({json.dumps(a, sort_keys=True)
+                    for _, a in posted}) == 1
+
+
+def test_deck_delivery_republishes_until_answered(monkeypatch):
+    monkeypatch.setattr(relay, "DECK_REPUBLISH_SECS", 0.05)
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    payload = proposal_payload("req-deck-escalate")
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(posted) >= 3)
+        msg = {"kind": "approval", "request_id": rid,
+               "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response",
+                      json=msg, headers=PAGE).status_code == 200
+        assert wait_for(lambda: any(
+            cmd == "__local_proposal_clear" for cmd, _ in posted))
+        time.sleep(0.3)
+        count = len([1 for cmd, _ in posted
+                     if cmd == "__local_proposal"])
+        time.sleep(0.3)
+        assert len([1 for cmd, _ in posted
+                    if cmd == "__local_proposal"]) == count
+
+
+def test_deck_delivery_expiry_clear_without_sweep(monkeypatch):
+    monkeypatch.setattr(relay, "DECK_REPUBLISH_SECS", 0.05)
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    payload = proposal_payload("req-deck-expire-loop", minutes=5)
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(posted) >= 1)
+        real_now = relay.now_fn
+        monkeypatch.setattr(relay, "now_fn",
+                            lambda: real_now() + 6 * 60)
+        assert wait_for(lambda: any(
+            cmd == "__local_proposal_clear"
+            and a.get("resolution") == "expired"
+            for cmd, a in posted))

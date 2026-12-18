@@ -4,8 +4,7 @@ Exec (phase 3) and ssh (phase 3.5, dec 18 2026) intents ride this
 queue, discriminated by the intent ``kind`` field. An ssh intent
 carries one ephemeral ed25519 public key, a cwd, a ttl (default
 3600s, hard cap 14400s), and the purpose; approval issues a
-temporary full user shell as oz, so the queued doorbell says so
-plainly. The private key never transits here, the relay, or the
+temporary full user shell as oz. The private key never transits here, the relay, or the
 agent.
 
 The origination gap this closes: exec proposals used to originate
@@ -13,8 +12,11 @@ only from inside the lenovo agent (its exec_propose tool over the
 inbound connector), so an agent that could not reach the laptop
 could not even ask. Now a proposal *intent* originates here, at the
 casu-mcp api (MCP property /local, modules/local.py): creating one
-queues it durably and rings oz's phone immediately with a
-"queued for laptop pickup" doorbell. The lenovo agent polls
+queues it durably, silently -- no notification until a
+signable proposal exists (oz dec 18 killed the queued
+doorbell: queued + signable was a double notification; only
+the signable proposal notifies, phone + deck). The lenovo
+agent polls
 outbound over the relay routes below (same relay key as the
 approval mailbox), claims the oldest queued intent (FIFO), builds
 the exact canonical exec proposal itself, posts it to the relay as
@@ -29,10 +31,9 @@ time instead of after a phone buzz. The agent re-validates
 everything against its allow roots, existing-program checks, caps,
 and canonical encoding, and only oz's passkey signature over the
 agent-built canonical bytes issues a grant. An intent is a request
-to ask, never an approval. The creation doorbell therefore carries
-no signable link (bare approve origin only, body says queued / not
-signable yet); the signable link arrives with the agent's proposal
-push, as before. No deck fan-out at intent time: the deck contract
+to ask, never an approval, and it notifies nobody: the first
+(and only) notification is the signable proposal's phone push
++ deck publish. No deck fan-out at intent time either: the deck contract
 (__local_proposal, laplaya-remote/docs/local-agent-proposals.md)
 requires an https approve_url and one pending entry replaces the
 prior, so an intent toast would need a fake link and could clobber
@@ -546,86 +547,12 @@ def validate_ssh_intent(public_key, cwd, reason, ttl_seconds=None,
     return fields
 
 
-# --- doorbell ---------------------------------------------------------------
-
-def _push_payload(intent):
-    """Creation doorbell: queued wording, program basenames, reason,
-    intent expiry, bare approve origin as tap target. Deliberately
-    no request_id and no ?request= link -- nothing is signable yet;
-    the signable push follows when the agent posts the proposal."""
-    if intent.get("kind") == "ssh":
-        return _ssh_push_payload(intent)
-    names = []
-    for entry in intent["entries"]:
-        name = relay._program_basename(entry["program"])
-        if name and name not in names:
-            names.append(name)
-    title = "local-agent exec queued"
-    if names:
-        title += ": " + ", ".join(names[:3])
-        if len(names) > 3:
-            title += " (+%d more)" % (len(names) - 3)
-    parts = ["queued for laptop pickup",
-             "not signable yet -- a second push carries the "
-             "approval link"]
-    expiry = relay._expiry_text(
-        {"expires_at": intent["intent_expires_at"]})
-    if expiry:
-        parts.append("intent " + expiry)
-    parts.append("cwd " + relay._truncate(
-        " ".join(intent["cwd"].split()), 80))
-    parts.append("reason: " + relay._truncate(
-        " ".join(intent["reason"].split()), 100))
-    return {
-        "title": relay._truncate(title, 120),
-        "body": relay._truncate(" · ".join(parts), 280),
-        "url": relay.APPROVE_ORIGIN + "/",
-        "intent_id": intent["intent_id"],
-        "expires_at": intent["intent_expires_at"],
-    }
-
-
-def _ssh_push_payload(intent):
-    """Creation doorbell for an ssh intent: honest full-shell
-    wording, purpose + ttl up front, queued/not-signable, bare
-    approve origin. The signable push follows when the agent
-    posts the canonical proposal."""
-    ttl = intent.get("ttl_seconds") or SSH_DEFAULT_TTL_SECONDS
-    parts = ["queued for laptop pickup",
-             "not signable yet -- a second push carries the "
-             "approval link",
-             "full user shell as oz if approved",
-             "ttl %dm" % max(1, round(ttl / 60))]
-    expiry = relay._expiry_text(
-        {"expires_at": intent["intent_expires_at"]})
-    if expiry:
-        parts.append("intent " + expiry)
-    parts.append("cwd " + relay._truncate(
-        " ".join(intent["cwd"].split()), 80))
-    parts.append("purpose: " + relay._truncate(
-        " ".join(intent["reason"].split()), 100))
-    return {
-        "title": "local-agent ssh queued: full shell",
-        "body": relay._truncate(" \u00b7 ".join(parts), 280),
-        "url": relay.APPROVE_ORIGIN + "/",
-        "intent_id": intent["intent_id"],
-        "expires_at": intent["intent_expires_at"],
-    }
-
-
-def _doorbell(intent):
-    ttl = max(60, min(3600, int(
-        (_parse_iso(intent["intent_expires_at"]) or now_fn())
-        - now_fn())))
-    relay.schedule_push_payload(_push_payload(intent), ttl)
-
-
 # --- operations (MCP tools + agent routes share these) ----------------------
 
 def create(entries, cwd, reason, max_job_seconds=None,
            max_concurrent=None, ttl_seconds=None,
            intent_ttl_seconds=None):
-    """Validate, queue durably (FIFO), ring the phone. Returns the
+    """Validate and queue durably (FIFO), silently. Returns the
     stored intent. Raises IntentError / StoreError."""
     fields = validate_intent(entries, cwd, reason, max_job_seconds,
                              max_concurrent, ttl_seconds,
@@ -636,8 +563,7 @@ def create(entries, cwd, reason, max_job_seconds=None,
 def create_ssh(public_key, cwd, reason, ttl_seconds=None,
                intent_ttl_seconds=None):
     """Queue an ssh (phase 3.5) intent exactly like an exec intent:
-    durable FIFO, queued doorbell naming purpose + ttl, no
-    signable link. Issues nothing; only oz's passkey signature
+    durable FIFO, silent until signable. Issues nothing; only oz's passkey signature
     over the agent-built canonical ssh object authorizes the key."""
     fields = validate_ssh_intent(public_key, cwd, reason,
                                  ttl_seconds, intent_ttl_seconds)
@@ -675,11 +601,11 @@ def _queue(fields, kind):
         intents.append(intent)
         return _public(intent), True
 
-    created = _transact(mutate)
-    # doorbell only after the intent is durably queued; push
-    # failure never un-queues it (schedule is fire-and-forget).
-    _doorbell(created)
-    return created
+    # no notification at intent time (oz dec 18: double
+    # notification queued-doorbell + signable; only the
+    # signable proposal notifies, phone + deck, when the agent
+    # posts it). Queueing is silent on every surface.
+    return _transact(mutate)
 
 
 def status(intent_id=None):

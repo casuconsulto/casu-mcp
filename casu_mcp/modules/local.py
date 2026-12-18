@@ -6,9 +6,9 @@ other properties this wraps no upstream api: the queue lives here
 local-agent picks intents up outbound over the relay routes,
 builds the exact canonical exec/ssh proposal itself, and posts it for
 oz's passkey signature as today. Creating an intent issues
-nothing and signs nothing; it queues the ask and rings oz's phone
-immediately ("queued for laptop pickup", no signable link). The
-signable approval push follows when the agent posts the proposal.
+nothing, signs nothing, and notifies nobody (oz dec 18: only
+the signable proposal notifies -- phone push + deck publish --
+the queued doorbell was a double notification and is gone).
 """
 from typing import Optional
 
@@ -31,7 +31,7 @@ def build(store=None):
     """Return the local FastMCP instance (mounted at /local).
 
     ``store`` is injectable for tests; default is the real
-    local_intents module (durable state file + phone doorbell).
+    local_intents module (durable state file, silent queue).
     """
     store = store or local_intents
     mcp = FastMCP("casu-local")
@@ -54,13 +54,13 @@ def build(store=None):
         "defaults. intent_ttl_seconds is how long the intent "
         "waits queued for laptop pickup (default 3600, max "
         "86400). Creating an intent issues NOTHING: it queues "
-        "durably (FIFO) and immediately pushes oz's phone a "
-        "'queued for laptop pickup' doorbell with no signable "
-        "link; the laptop agent then claims it, re-validates "
-        "everything (allow roots, existing programs, caps -- the "
-        "agent is the authority and may refuse), posts the exact "
-        "canonical proposal, and a second push carries the "
-        "approval link for oz's passkey signature. Only that "
+        "durably (FIFO) and notifies nobody; the laptop agent "
+        "then claims it, re-validates everything (allow roots, "
+        "existing programs, caps -- the agent is the authority "
+        "and may refuse), posts the exact canonical proposal, "
+        "and only then does oz get notified (phone push + deck) "
+        "with the approval link for his passkey signature. "
+        "Only that "
         "signature issues the exec grant. Poll "
         "local_proposal_status with the returned intent_id."))
     async def local_exec_propose(
@@ -82,11 +82,10 @@ def build(store=None):
         out = {"ok": True}
         out.update(_summary(intent))
         out["entries"] = intent.get("entries")
-        out["note"] = ("queued for laptop pickup; oz's phone was "
-                       "pushed a queued doorbell (not signable). "
-                       "the signable approval push follows when "
-                       "the laptop claims this intent and posts "
-                       "the proposal. poll local_proposal_status.")
+        out["note"] = ("queued silently for laptop pickup; oz "
+                       "is notified only when the signable "
+                       "proposal posts (phone + deck). poll "
+                       "local_proposal_status.")
         return out
 
 
@@ -111,14 +110,13 @@ def build(store=None):
         "default 3600, hard max 14400. intent_ttl_seconds: how "
         "long the intent waits queued for laptop pickup "
         "(default 3600, max 86400). Creating an intent issues "
-        "NOTHING: it queues durably (FIFO) and immediately "
-        "pushes oz's phone a 'queued for laptop pickup' "
-        "doorbell naming the purpose + ttl, with no signable "
-        "link; the laptop agent then claims it, re-validates "
+        "NOTHING: it queues durably (FIFO) and notifies "
+        "nobody; the laptop agent then claims it, re-validates "
         "everything (allow roots, sshd present, config user, "
         "caps -- the agent is the authority and may refuse), "
-        "posts the exact canonical proposal, and a second push "
-        "carries the approval link for oz's passkey signature. "
+        "posts the exact canonical proposal, and only then "
+        "does oz get notified (phone push + deck) with the "
+        "approval link for his passkey signature. "
         "Only that signature authorizes the key (tailnet-only, "
         "expiry-time bounded, forwarding banned; still a full "
         "shell). Poll local_proposal_status with the returned "
@@ -143,12 +141,10 @@ def build(store=None):
             return {"ok": False, "error": str(exc)}
         out = {"ok": True}
         out.update(_summary(intent))
-        out["note"] = ("queued for laptop pickup; oz's phone was "
-                       "pushed a queued doorbell naming the "
-                       "purpose + ttl (not signable). the "
-                       "signable approval push follows when the "
-                       "laptop claims this intent and posts the "
-                       "proposal. poll local_proposal_status.")
+        out["note"] = ("queued silently for laptop pickup; oz "
+                       "is notified only when the signable "
+                       "proposal posts (phone + deck). poll "
+                       "local_proposal_status.")
         return out
 
     @mcp.tool(description=(
