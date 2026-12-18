@@ -84,6 +84,18 @@ APPROVE_ORIGIN = relay.APPROVE_ORIGIN
 PASSKEY_RP_ID = "approve.casuconsulto.click"
 PASSKEY_SURFACE = "deck-cards"
 SUBSCRIBE_SURFACE = "push-subscribe"
+# registry separation (dec 18 2026 conflation incident): this
+# is the approve LOGIN registry — server-side passkeys.json,
+# opens the approve session, signs nothing. the local-agent
+# proposal-signing approver is a different credential pinned
+# in approvers.json on the laptop under the same rp; nothing
+# enrolled here can sign a proposal, and every passkey
+# response below says so in-band so no client has to guess.
+PASSKEY_REGISTRY = {
+    "registry": "approve-login",
+    "registry_label": "approve login passkey",
+    "signs_local_agent_proposals": False,
+}
 
 EXPECTED_TTL = 20 * 60      # registered but never parked: sweep
 RESOLVED_TTL = 60 * 60      # recently-resolved list linger
@@ -444,6 +456,7 @@ async def phone_auth(request):
 
 
 # --- phone passkey auth (alternative to the passcode, dec 17) --------------
+# approve LOGIN registry only (see PASSKEY_REGISTRY above):
 # webauthn.py owns verification + the per-rp credential registry
 # (state/passkeys.json); this layer owns gating, rate limits, and
 # the session. enrollment is passcode-gated (bootstrap); a login
@@ -495,10 +508,11 @@ async def passkey_enroll_options(request):
         return _err("unauthorized", 401)
     try:
         options = webauthn.creation_options(
-            PASSKEY_RP_ID, "casuconsulto approve", PASSKEY_SURFACE)
+            PASSKEY_RP_ID, "approve login (deck cards, signs nothing)", PASSKEY_SURFACE)
     except webauthn.RegistryError:
         return _err("passkey registry unavailable", 503)
-    return _json({"ok": True, "publicKey": options})
+    return _json({"ok": True, "publicKey": options,
+                  **PASSKEY_REGISTRY})
 
 
 async def passkey_enroll_finish(request):
@@ -518,7 +532,8 @@ async def passkey_enroll_finish(request):
         _record_auth_failure(request)
         return _err(str(exc), 401)
     return _json({"ok": True, "enrolled": True,
-                  "credential_id": record["credential_id"]})
+                  "credential_id": record["credential_id"],
+                  **PASSKEY_REGISTRY})
 
 
 async def passkey_login_options(request):
@@ -531,7 +546,7 @@ async def passkey_login_options(request):
     except webauthn.RegistryError:
         return _err("passkey registry unavailable", 503)
     return _json({"ok": True, "enrolled": enrolled,
-                  "publicKey": options})
+                  "publicKey": options, **PASSKEY_REGISTRY})
 
 
 async def passkey_login_finish(request):
@@ -579,7 +594,7 @@ async def passkey_subscribe_options(request):
     except webauthn.RegistryError:
         return _err("passkey registry unavailable", 503)
     return _json({"ok": True, "enrolled": enrolled,
-                  "publicKey": options})
+                  "publicKey": options, **PASSKEY_REGISTRY})
 
 
 # --- legacy approve-PWA wire shape (adapter, dec 18) ------------------------
@@ -607,7 +622,7 @@ async def passkey_challenge_legacy(request):
     try:
         if purpose == "register":
             options = webauthn.creation_options(
-                PASSKEY_RP_ID, "casuconsulto approve",
+                PASSKEY_RP_ID, "approve login (deck cards, signs nothing)",
                 PASSKEY_SURFACE)
             ids = [c["id"] for c in options["excludeCredentials"]]
         else:
@@ -629,6 +644,7 @@ async def passkey_challenge_legacy(request):
         "exclude_credentials": ids,
         "registered": bool(ids),
         "expires_in": webauthn.CHALLENGE_TTL,
+        **PASSKEY_REGISTRY,
     })
 
 
@@ -661,7 +677,8 @@ async def passkey_register_legacy(request):
         return _err("passkey registration refused", 400)
     return _json({"ok": True,
                   "credential_id": record["credential_id"],
-                  "label": label, "registered": registered})
+                  "label": label, "registered": registered,
+                  **PASSKEY_REGISTRY})
 
 
 async def passkey_login_legacy(request):

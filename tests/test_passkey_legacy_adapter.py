@@ -238,9 +238,34 @@ def test_register_then_passkey_login_issues_deck_session(clean):
                       headers=PAGE).status_code == 401
 
 
+def test_passkey_responses_name_login_registry(clean):
+    # dec 18 2026 conflation: a passkey saved through this
+    # registry was used to sign an ssh proposal and refused by
+    # the laptop as unenrolled (approver registry is
+    # approvers.json there, same rp). every passkey response
+    # names the login registry + its limit in-band.
+    with client() as c:
+        for purpose in ("register", "login", "subscribe"):
+            body = challenge(c, purpose)
+            assert body["registry"] == "approve-login"
+            assert body["registry_label"] == "approve login passkey"
+            assert body["signs_local_agent_proposals"] is False
+        auth = passcode_login(c)
+        authenticator = SoftwareAuthenticator()
+        body = challenge(c, "register")
+        r = c.post(P + "/passkey/register",
+                   json=authenticator.register_payload(
+                       body["challenge"]),
+                   headers=auth)
+        assert r.status_code == 200, r.text
+        assert r.json()["registry"] == "approve-login"
+        assert r.json()["signs_local_agent_proposals"] is False
+
+
 def test_probe_registered_flips_after_enrollment(clean):
-    # dec 18 evening: greyed-out button, registry genuinely empty
-    # (oz's enrolled passkey is local-agent signing, another rp).
+    # dec 18 evening: greyed-out button, login registry
+    # genuinely empty (oz's enrolled approver is a different
+    # credential/store under the same rp).
     # pin the probe the PWA renders from: false before enrollment,
     # true after, same registry the login verifies against.
     with client() as c:
