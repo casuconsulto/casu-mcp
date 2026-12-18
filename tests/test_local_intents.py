@@ -7,6 +7,7 @@ shape/size/shell validation. The agent stays the authority; these
 tests never claim an intent issues anything.
 """
 import asyncio
+import base64
 import json
 import os
 import stat
@@ -374,8 +375,8 @@ def test_mcp_tool_surface_and_flow(clean):
 
     tools, created, status, latest, bad, cancelled, unknown = run(go())
     assert [t.name for t in tools] == [
-        "local_exec_propose", "local_proposal_status",
-        "local_proposal_cancel"]
+        "local_exec_propose", "local_ssh_propose",
+        "local_proposal_status", "local_proposal_cancel"]
     assert created["ok"] and created["status"] == "queued"
     assert created["intent_id"].startswith("intent-")
     assert "not signable" in created["note"]
@@ -399,6 +400,144 @@ def test_local_endpoint_auth_and_health():
         r = c.post("/local", json=init, headers=headers)
         assert r.status_code == 200
         names = [t["name"] for t in r.json()["result"]["tools"]]
-        assert names == ["local_exec_propose",
+        assert names == ["local_exec_propose", "local_ssh_propose",
                          "local_proposal_status",
                          "local_proposal_cancel"]
+
+
+# --- ssh intents (phase 3.5, dec 18 2026) -----------------------------------
+
+def ssh_public_key(raw=b"\x01" * 32):
+    blob = (len(b"ssh-ed25519").to_bytes(4, "big") + b"ssh-ed25519"
+            + len(raw).to_bytes(4, "big") + raw)
+    return "ssh-ed25519 " + base64.b64encode(blob).decode()
+
+
+SSH_KEY = ssh_public_key()
+SSH_CWD = "C:\\Users\\oz\\lora"
+SSH_PURPOSE = "sequential debugging, next command depends on output"
+
+
+def propose_ssh(**over):
+    args = dict(public_key=SSH_KEY, cwd=SSH_CWD, reason=SSH_PURPOSE)
+    args.update(over)
+    return local_intents.create_ssh(**args)
+
+
+@pytest.mark.parametrize("over, fragment", [
+    ({"public_key": ""}, "public_key is required"),
+    ({"public_key": SSH_KEY + " oz@lenovo"}, "no comment"),
+    ({"public_key": "ssh-rsa " + SSH_KEY.split()[1]}, "ssh-ed25519"),
+    ({"public_key": "ssh-ed25519 not!base64"}, "does not decode"),
+    ({"public_key": ssh_public_key(b"\x01" * 16)}, "not one ed25519"),
+    ({"public_key": SSH_KEY + "AAAA"}, "not one ed25519"),
+    ({"cwd": "relative\\dir"}, "absolute"),
+    ({"cwd": "/home/oz"}, "absolute windows path"),
+    ({"reason": "  "}, "reason is required"),
+    ({"reason": "x" * 513}, "too long"),
+    ({"ttl_seconds": 14401}, "ttl_seconds"),
+    ({"ttl_seconds": 30}, "ttl_seconds"),
+    ({"ttl_seconds": True}, "ttl_seconds"),
+    ({"intent_ttl_seconds": 90000}, "intent_ttl_seconds"),
+])
+def test_ssh_validation_refuses(over, fragment, clean):
+    with pytest.raises(local_intents.IntentError) as exc:
+        propose_ssh(**over)
+    assert fragment in str(exc.value)
+    assert clean == []  # no doorbell for a refused intent
+    assert local_intents.list_for_agent("all") == []
+
+
+def test_ssh_defaults_and_queue_pickup_claim_complete(clean):
+    intent = propose_ssh()
+    assert intent["kind"] == "ssh"
+    assert intent["status"] == "queued"
+    assert intent["ttl_seconds"] == 3600  # default 60m
+    assert intent["public_key"] == SSH_KEY
+    # agent pickup view: contract shape, strict-parseable request
+    listed = local_intents.list_for_agent()
+    assert [i["intent_id"] for i in listed] == [intent["intent_id"]]
+    view = listed[0]
+    assert view["kind"] == "ssh"
+    assert view["expires_at"] == intent["intent_expires_at"]
+    assert view["request"] == {
+        "public_key": SSH_KEY, "cwd": SSH_CWD,
+        "reason": SSH_PURPOSE, "ttl_seconds": 3600}
+    # claim + complete generalize across kinds
+    expires = rfc3339(datetime.now(timezone.utc)
+                      + timedelta(minutes=5))
+    claimed = local_intents.claim(intent["intent_id"], {
+        "request_id": "req-ssh-1",
+        "approval_url":
+            "https://approve.casuconsulto.click/?request=req-ssh-1",
+        "proposal_expires_at": expires})
+    assert claimed["status"] == "claimed"
+    done = local_intents.complete(intent["intent_id"], {
+        "status": "approved",
+        "detail": "ssh grant issued; key authorized for 60m"})
+    assert done["status"] == "approved"
+    # status covers ssh; fifo mixes kinds in creation order
+    second = propose_ssh(reason="second shell", ttl_seconds=14400)
+    assert second["ttl_seconds"] == 14400  # hard cap is inclusive
+    exec_intent = propose(reason="exec after ssh")
+    assert [i["kind"] for i in local_intents.list_for_agent()] == \
+        ["ssh", "exec"]
+    status, queued = local_intents.status(second["intent_id"])
+    assert status["kind"] == "ssh" and queued == 2
+    # exec pickup view carries the same contract shape
+    exec_view = local_intents.list_for_agent()[1]
+    assert exec_view["request"]["entries"] == ENTRIES
+    assert exec_view["expires_at"] == exec_intent["intent_expires_at"]
+    assert "max_job_seconds" not in exec_view["request"]
+
+
+def test_ssh_creation_doorbell_honest_no_signable_link(clean):
+    intent = propose_ssh(ttl_seconds=7200)
+    assert len(clean) == 1
+    payload, ttl = clean[0]
+    assert payload["title"] == "local-agent ssh queued: full shell"
+    assert "full user shell as oz if approved" in payload["body"]
+    assert "purpose: " + SSH_PURPOSE in payload["body"]
+    assert "ttl 120m" in payload["body"]
+    assert "queued for laptop pickup" in payload["body"]
+    assert "not signable yet" in payload["body"]
+    assert payload["url"] == "https://approve.casuconsulto.click/"
+    assert "request" not in payload["url"]
+    assert "request_id" not in payload
+    assert SSH_KEY.split()[1] not in payload["body"]
+    assert payload["intent_id"] == intent["intent_id"]
+
+
+def test_ssh_mcp_tool_flow(clean):
+    mcp = local.build()
+
+    async def go():
+        async with Client(mcp) as c:
+            created = await c.call_tool("local_ssh_propose", {
+                "public_key": SSH_KEY, "cwd": SSH_CWD,
+                "purpose": SSH_PURPOSE, "ttl_seconds": 1800})
+            created = json.loads(created.content[0].text)
+            status = await c.call_tool(
+                "local_proposal_status",
+                {"intent_id": created["intent_id"]})
+            bad = await c.call_tool("local_ssh_propose", {
+                "public_key": SSH_KEY + " comment", "cwd": SSH_CWD,
+                "reason": "standing key please"})
+            clash = await c.call_tool("local_ssh_propose", {
+                "public_key": SSH_KEY, "cwd": SSH_CWD,
+                "reason": "one", "purpose": "another"})
+            return (created, json.loads(status.content[0].text),
+                    json.loads(bad.content[0].text),
+                    json.loads(clash.content[0].text))
+
+    created, status, bad, clash = run(go())
+    assert created["ok"] and created["kind"] == "ssh"
+    assert created["status"] == "queued"
+    assert created["ttl_seconds"] == 1800
+    assert created["public_key"] == SSH_KEY
+    assert "not signable" in created["note"]
+    assert status["ok"] and status["kind"] == "ssh"
+    assert status["reason"] == SSH_PURPOSE  # purpose normalized
+    assert not bad["ok"] and "no comment" in bad["error"]
+    assert not clash["ok"] and "disagree" in clash["error"]
+    assert len(clean) == 1  # only the successful create buzzed

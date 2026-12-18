@@ -988,3 +988,178 @@ def test_deck_poster_failure_and_none_do_not_block(monkeypatch):
                       headers=AGENT).status_code == 200
         assert c.get(P + "/page/proposals/req-deck-none",
                      headers=PAGE).status_code == 200
+
+
+# --- ssh proposals (phase 3.5, dec 18 2026) ---------------------------------
+
+def ssh_payload(request_id="req-ssh-1", minutes=5):
+    payload = proposal_payload(request_id, minutes=minutes)
+    payload["kind"] = "ssh"
+    signed = {
+        "action": "ssh", "cwd": "C:\\Users\\oz\\lora",
+        "expires_at": payload["expires_at"], "id": "ssh-1",
+        "issued_at": rfc3339(datetime.now(timezone.utc)),
+        "issued_by": "oz-phone-passkey", "node_id": "flyusa-32",
+        "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI"
+                      + "A" * 43,
+        "reason": "sequential debugging session",
+        "ttl_seconds": 3600, "user": "oz",
+    }
+    payload["ssh"] = signed
+    payload["grant"] = signed  # generic slot mirror, like exec
+    payload["proposal"] = {"kind": "ssh"}
+    payload["canonical_bytes"] = '{"action":"ssh"}'
+    payload["path_normalization"] = "windows"
+    return payload
+
+
+def test_ssh_proposal_round_trip_unchanged():
+    payload = ssh_payload()
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        r = c.get(P + f"/page/proposals/{rid}", headers=PAGE)
+        assert r.status_code == 200
+        body = r.json()
+        assert body.pop("answered") is False
+        assert body == payload  # mailbox passes it through unchanged
+        # approval carries the ssh object as its echo; answer kind
+        # stays approval/denial at the relay.
+        msg = {"kind": "approval", "request_id": rid,
+               "ssh": payload["ssh"],
+               "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response", json=msg,
+                      headers=PAGE).status_code == 200
+        r = c.get(P + f"/proposals/{rid}/response", headers=AGENT)
+        assert r.status_code == 200 and r.json() == msg
+        # a bare "ssh" answer kind is not a relay answer kind
+        r = c.post(P + f"/page/proposals/{rid}/response",
+                   json={"kind": "ssh", "request_id": rid},
+                   headers=PAGE)
+        assert r.status_code == 400
+
+
+def test_ssh_kind_validation():
+    with client() as c:
+        # top-level + proposal.kind ssh agreeing is fine
+        assert c.post(P + "/proposals", json=ssh_payload("req-s1"),
+                      headers=AGENT).status_code == 200
+        # proposal.kind ssh alone is fine
+        inner = ssh_payload("req-s2")
+        del inner["kind"]
+        assert c.post(P + "/proposals", json=inner,
+                      headers=AGENT).status_code == 200
+        # disagreement refuses, nothing stored
+        bad = ssh_payload("req-s3")
+        bad["proposal"] = {"kind": "exec"}
+        assert c.post(P + "/proposals", json=bad,
+                      headers=AGENT).status_code == 400
+        assert c.get(P + "/page/proposals/req-s3",
+                     headers=PAGE).status_code == 404
+        bad2 = ssh_payload("req-s4")
+        bad2["kind"] = "grant"
+        assert c.post(P + "/proposals", json=bad2,
+                      headers=AGENT).status_code == 400
+
+
+def test_ssh_push_payload_text():
+    payload = ssh_payload()
+    note = relay._push_payload(payload)
+    assert note["title"] == "local-agent ssh proposed: full shell"
+    assert "full user shell as oz if approved" in note["body"]
+    assert "purpose: sequential debugging session" in note["body"]
+    assert "ttl 60m" in note["body"]
+    assert note["url"] == payload["approval_url"]
+    # the public key never rides the push
+    assert payload["ssh"]["public_key"].split()[1] not in note["body"]
+    # grant-slot-only mirror reads the same
+    payload = ssh_payload()
+    del payload["ssh"]
+    note = relay._push_payload(payload)
+    assert "sequential debugging" in note["body"]
+    # proposal.ssh reads the same
+    payload = ssh_payload()
+    payload["proposal"] = {"kind": "ssh",
+                           "ssh": payload.pop("ssh")}
+    del payload["grant"], payload["kind"]
+    note = relay._push_payload(payload)
+    assert "ttl 60m" in note["body"]
+    # hostile/misshapen summaries stay bounded and never crash
+    payload = ssh_payload()
+    payload["ssh"]["reason"] = "y" * 500
+    payload["ssh"]["ttl_seconds"] = "forever"
+    note = relay._push_payload(payload)
+    assert len(note["title"]) <= 120 and len(note["body"]) <= 280
+    assert "full user shell" in note["body"]
+    payload["ssh"] = {"nope": True}
+    del payload["grant"]
+    note = relay._push_payload(payload)
+    assert note["title"] == "local-agent ssh proposed: full shell"
+    assert "full user shell as oz if approved" in note["body"]
+
+
+def test_ssh_deck_fanout_ledger_and_clear_on_answer(monkeypatch):
+    from casu_mcp import approval_ledger
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    payload = ssh_payload()
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(posted) == 1)
+        # re-post heals without re-toasting
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        time.sleep(0.3)
+        assert len(posted) == 1
+        msg = {"kind": "approval", "request_id": rid,
+               "ssh": payload["ssh"],
+               "assertion": {"credential_id": "x"}}
+        assert c.post(P + f"/page/proposals/{rid}/response", json=msg,
+                      headers=PAGE).status_code == 200
+        assert wait_for(lambda: len(posted) == 2)
+    cmd, args = posted[0]
+    assert cmd == "__local_proposal"
+    assert args["id"] == rid
+    assert args["proposal_kind"] == "ssh"
+    assert "full shell" in args["title"]
+    assert "full user shell as oz" in args["scope_summary"]
+    assert "sequential debugging" in args["scope_summary"]
+    assert args["approve_url"] == payload["approval_url"]
+    for leaked in ("canonical_bytes", "canonical_hash",
+                   "nonce_b64url", "challenge_b64url"):
+        assert leaked not in args
+    assert posted[1] == ("__local_proposal_clear",
+                         {"id": rid, "resolution": "approved"})
+    entry = approval_ledger.latest(rid)
+    assert entry["kind"] == "ssh"
+    assert entry["class"] == "local-agent.ssh"
+    assert entry["resolution"] == "approved"
+
+
+def test_ssh_deck_clear_and_ledger_on_expiry(monkeypatch):
+    from casu_mcp import approval_ledger
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    payload = ssh_payload()
+    rid = payload["request_id"]
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        assert wait_for(lambda: len(posted) == 1)
+        real_now = relay.now_fn
+        monkeypatch.setattr(relay, "now_fn",
+                            lambda: real_now() + 6 * 60)
+        assert c.get(P + f"/page/proposals/{rid}",
+                     headers=PAGE).status_code == 404
+        assert wait_for(lambda: len(posted) == 2)
+    assert posted[1] == ("__local_proposal_clear",
+                         {"id": rid, "resolution": "expired"})
+    entry = approval_ledger.latest(rid)
+    assert entry["kind"] == "ssh"
+    assert entry["class"] == "local-agent.ssh"
+    assert entry["resolution"] == "expired"

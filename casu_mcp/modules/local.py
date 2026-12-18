@@ -4,7 +4,7 @@ Endpoint: POST https://mcp.casuconsulto.click/local. Unlike the
 other properties this wraps no upstream api: the queue lives here
 (casu_mcp/local_intents.py, durable state file) and the lenovo
 local-agent picks intents up outbound over the relay routes,
-builds the exact canonical exec proposal itself, and posts it for
+builds the exact canonical exec/ssh proposal itself, and posts it for
 oz's passkey signature as today. Creating an intent issues
 nothing and signs nothing; it queues the ask and rings oz's phone
 immediately ("queued for laptop pickup", no signable link). The
@@ -23,7 +23,8 @@ def _summary(intent):
         "intent_expires_at", "claimed_at", "request_id",
         "approval_url", "proposal_expires_at", "completed_at",
         "detail", "jobs", "cwd", "reason", "max_job_seconds",
-        "max_concurrent", "ttl_seconds", "intent_ttl_seconds")}
+        "max_concurrent", "ttl_seconds", "intent_ttl_seconds",
+        "public_key")}
 
 
 def build(store=None):
@@ -80,7 +81,7 @@ def build(store=None):
             return {"ok": False, "error": str(exc)}
         out = {"ok": True}
         out.update(_summary(intent))
-        out["entries"] = intent["entries"]
+        out["entries"] = intent.get("entries")
         out["note"] = ("queued for laptop pickup; oz's phone was "
                        "pushed a queued doorbell (not signable). "
                        "the signable approval push follows when "
@@ -88,9 +89,72 @@ def build(store=None):
                        "the proposal. poll local_proposal_status.")
         return out
 
+
+    @mcp.tool(description=(
+        "Queue an exact ssh proposal intent (phase 3.5) for oz's "
+        "lenovo local-agent: a temporary FULL USER SHELL as oz, "
+        "the third rung -- file tools for simple work, exec "
+        "allowlist for repeatable work, ssh only for sequential/"
+        "multi-step work where the next command depends on the "
+        "last one's output (preferential order, oz dec 18 2026). "
+        "Ask oz in chat first, with the purpose and ttl. "
+        "public_key: one ephemeral ed25519 public key generated "
+        "fresh for this grant, exactly 'ssh-ed25519 <base64>' "
+        "with no comment; the private key never transits here, "
+        "the relay, or the agent, and is deleted at grant end -- "
+        "never propose a standing key. cwd: one absolute windows "
+        "directory inside the agent's allow roots (declared "
+        "starting directory, shown on the card; sshd cannot "
+        "force it, so it is audited intent, not confinement). "
+        "reason (or purpose): why, shown to oz and audited (max "
+        "512 chars). ttl_seconds: grant lifetime once approved, "
+        "default 3600, hard max 14400. intent_ttl_seconds: how "
+        "long the intent waits queued for laptop pickup "
+        "(default 3600, max 86400). Creating an intent issues "
+        "NOTHING: it queues durably (FIFO) and immediately "
+        "pushes oz's phone a 'queued for laptop pickup' "
+        "doorbell naming the purpose + ttl, with no signable "
+        "link; the laptop agent then claims it, re-validates "
+        "everything (allow roots, sshd present, config user, "
+        "caps -- the agent is the authority and may refuse), "
+        "posts the exact canonical proposal, and a second push "
+        "carries the approval link for oz's passkey signature. "
+        "Only that signature authorizes the key (tailnet-only, "
+        "expiry-time bounded, forwarding banned; still a full "
+        "shell). Poll local_proposal_status with the returned "
+        "intent_id; end the grant early with the agent's "
+        "ssh_revoke once live."))
+    async def local_ssh_propose(
+            public_key: str, cwd: str,
+            reason: Optional[str] = None,
+            purpose: Optional[str] = None,
+            ttl_seconds: Optional[int] = None,
+            intent_ttl_seconds: Optional[int] = None) -> dict:
+        if reason and purpose and reason.strip() != purpose.strip():
+            return {"ok": False, "error":
+                    "reason and purpose disagree; pass one"}
+        try:
+            intent = store.create_ssh(
+                public_key, cwd, reason or purpose or "",
+                ttl_seconds=ttl_seconds,
+                intent_ttl_seconds=intent_ttl_seconds)
+        except (local_intents.IntentError,
+                local_intents.StoreError) as exc:
+            return {"ok": False, "error": str(exc)}
+        out = {"ok": True}
+        out.update(_summary(intent))
+        out["note"] = ("queued for laptop pickup; oz's phone was "
+                       "pushed a queued doorbell naming the "
+                       "purpose + ttl (not signable). the "
+                       "signable approval push follows when the "
+                       "laptop claims this intent and posts the "
+                       "proposal. poll local_proposal_status.")
+        return out
+
     @mcp.tool(description=(
         "Status of a local-agent proposal intent by intent_id "
-        "(from local_exec_propose), or the latest intent when "
+        "(from local_exec_propose or local_ssh_propose; kind "
+        "names exec vs ssh), or the latest intent when "
         "omitted. Statuses: queued (waiting for laptop pickup), "
         "claimed (laptop picked it up; request_id/approval_url/"
         "proposal_expires_at name the signable proposal once "
@@ -110,7 +174,7 @@ def build(store=None):
                     "note": "no proposal intents yet"}
         out = {"ok": True, "queued": queued}
         out.update(_summary(intent))
-        out["entries"] = intent["entries"]
+        out["entries"] = intent.get("entries")
         return out
 
     @mcp.tool(description=(

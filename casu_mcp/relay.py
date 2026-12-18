@@ -49,6 +49,18 @@ answer already collected. The push doorbell names exec + program
 basenames + expiry; the page renders the full argv template from
 canonical bytes and the agent verifies the signature and caps.
 
+Ssh proposals (phase 3.5, oz dec 18 2026) ride it the same way:
+kind "ssh" with the signed scope in an ssh object (top-level, or
+proposal.ssh; the generic grant slot -- top-level grant or
+proposal.grant -- is read as a fallback mirror of exec) naming one
+ephemeral ed25519 public key, cwd, ttl, purpose, and login user.
+Canonical bytes/hash/challenge pass through unchanged like every
+kind; the relay stays an untrusted mailbox doing shape validation
+only. The push doorbell and deck summary say plainly that approval
+is a full user shell as oz, with purpose + ttl; the page renders
+the red-banner card from canonical bytes and the agent verifies
+the signature, caps, and key before authorizing anything.
+
 Web push (phase 2b.1 slice B): on a NEW proposal the relay also sends
 a web-push notification to every registered subscription so oz's phone
 buzzes instead of him having to notice. Push is a doorbell, not a
@@ -73,7 +85,7 @@ phone passkey on the approve origin; the deck entry never
 answers. Resolution (page answer) and expiry (sweep) publish
 __local_proposal_clear. Re-posts publish nothing (no re-toast,
 mirroring no re-buzz). Enrollment ceremonies are not proposals
-and do not fit the contract (no grant/update/exec kind, no
+and do not fit the contract (no grant/update/exec/ssh kind, no
 approve_url), so they are not surfaced. Deck delivery is
 best-effort fire-and-forget: poster missing/failing logs and
 never touches the proposal or the phone doorbell.
@@ -591,6 +603,61 @@ def _exec_push_payload(payload, prop):
     }
 
 
+def _ssh_object(payload, prop):
+    """The ssh scope object wherever the agent put it: top-level
+    ssh (the phase 3.5 wire contract), proposal.ssh, the generic
+    grant slot (top-level grant / proposal.grant, mirroring exec),
+    or the proposal summary itself when it carries the key. {}
+    when absent/misshapen; the doorbell degrades to generic
+    full-shell wording, never crashes."""
+    for candidate in (payload.get("ssh"), prop.get("ssh"),
+                      payload.get("grant"), prop.get("grant"), prop):
+        if isinstance(candidate, dict) and (
+                candidate.get("action") == "ssh"
+                or isinstance(candidate.get("public_key"), str)):
+            return candidate
+    return {}
+
+
+def _ssh_push_payload(payload, prop):
+    """doorbell for an ssh proposal: full shell in the title --
+    approval is a temporary full user shell as oz, and the lock
+    screen must not soften that -- purpose + ttl + cwd in the
+    body, tap opens the approval page. The public key itself
+    never rides the push; the card shows its fingerprint."""
+    ssh_obj = _ssh_object(payload, prop)
+    title = "local-agent ssh proposed: full shell"
+    parts = []
+    expiry = _expiry_text(payload)
+    if expiry:
+        parts.append(expiry)
+    parts.append("full user shell as oz if approved")
+    ttl = ssh_obj.get("ttl_seconds")
+    if isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0:
+        parts.append("ttl %dm" % max(1, round(ttl / 60)))
+    user = ssh_obj.get("user")
+    if isinstance(user, str) and user.strip():
+        parts.append("user " + _truncate(
+            "".join(ch for ch in user.strip() if ord(ch) > 0x20), 40))
+    cwd = ssh_obj.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        parts.append("cwd " + _truncate(" ".join(cwd.split()), 80))
+    reason = ssh_obj.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        parts.append("purpose: " + _truncate(
+            " ".join(reason.split()), 100))
+    node = payload.get("node_id")
+    if isinstance(node, str) and node.strip():
+        parts.append(_truncate(node.strip(), 40))
+    return {
+        "title": _truncate(title, 120),
+        "body": _truncate(" \u00b7 ".join(parts), 280),
+        "url": _approval_url(payload),
+        "request_id": payload.get("request_id"),
+        "expires_at": payload.get("expires_at"),
+    }
+
+
 def _push_payload(payload):
     """Notification payload for a proposal: scope summary + expiry in
     the body, approval url as the tap target. Defensive about shapes:
@@ -602,6 +669,8 @@ def _push_payload(payload):
         return _update_push_payload(payload, prop)
     if prop.get("kind") == "exec" or payload.get("kind") == "exec":
         return _exec_push_payload(payload, prop)
+    if prop.get("kind") == "ssh" or payload.get("kind") == "ssh":
+        return _ssh_push_payload(payload, prop)
     parts = []
     for label in ("verbs", "tools"):
         values = prop.get(label)
@@ -750,7 +819,7 @@ def _proposal_kind(payload):
     prop = payload.get("proposal")
     for kind in (payload.get("kind"),
                  prop.get("kind") if isinstance(prop, dict) else None):
-        if kind in ("grant", "update", "exec"):
+        if kind in ("grant", "update", "exec", "ssh"):
             return kind
     return "grant"  # absent = grant, back-compat (validated upstream)
 
@@ -870,7 +939,8 @@ async def agent_post_proposal(request):
     if not isinstance(request_id, str) or not _ID_RE.match(request_id):
         return _err("request_id required", 400)
     # kind lives in the proposal summary and/or top-level (exec
-    # proposals carry it top-level with an exec object); absent =
+    # and ssh proposals carry it top-level with an exec/ssh
+    # object); absent =
     # grant (payloads predating 2b.2). both present must agree.
     # unknown kinds refuse here rather than rendering as a grant
     # downstream. payload itself passes through unchanged.
@@ -878,9 +948,10 @@ async def agent_post_proposal(request):
     kinds = [payload.get("kind"),
              prop.get("kind") if isinstance(prop, dict) else None]
     kinds = [k for k in kinds if k is not None]
-    if any(k not in ("grant", "update", "exec") for k in kinds) \
+    if any(k not in ("grant", "update", "exec", "ssh") for k in kinds) \
             or len(set(kinds)) > 1:
-        return _err("proposal kind must be grant, update, or exec", 400)
+        return _err(
+            "proposal kind must be grant, update, exec, or ssh", 400)
     deadline = _parse_expiry(payload)
     if deadline is None:
         return _err("expires_at missing, past, or too far out", 400)

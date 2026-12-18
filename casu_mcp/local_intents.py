@@ -1,5 +1,13 @@
 """api-originated local-agent proposal intents (dec 17 2026).
 
+Exec (phase 3) and ssh (phase 3.5, dec 18 2026) intents ride this
+queue, discriminated by the intent ``kind`` field. An ssh intent
+carries one ephemeral ed25519 public key, a cwd, a ttl (default
+3600s, hard cap 14400s), and the purpose; approval issues a
+temporary full user shell as oz, so the queued doorbell says so
+plainly. The private key never transits here, the relay, or the
+agent.
+
 The origination gap this closes: exec proposals used to originate
 only from inside the lenovo agent (its exec_propose tool over the
 inbound connector), so an agent that could not reach the laptop
@@ -49,6 +57,7 @@ the agent's/oz's call, not this queue's), queued -> expired
 (intent_ttl_seconds elapsed unclaimed), claimed -> expired
 (proposal_expires_at + grace elapsed without a completion).
 """
+import base64
 import json
 import logging
 import os
@@ -95,6 +104,9 @@ DEFAULT_INTENT_TTL = 3600       # laptop pickup window
 MIN_INTENT_TTL = 60
 MAX_INTENT_TTL = 24 * 3600
 MIN_TTL_SECONDS = 60            # grant ttl (window to start jobs)
+SSH_DEFAULT_TTL_SECONDS = 3600  # phase 3.5: default 60m
+SSH_MAX_TTL_SECONDS = 14400     # phase 3.5 hard cap 240m; the
+                                # signature cannot override it
 MAX_TTL_SECONDS = 24 * 3600     # agent config max ceiling; its own
                                 # configured max may be lower (refused)
 CLAIMED_GRACE_SECONDS = 600     # completion may lag proposal expiry
@@ -427,6 +439,16 @@ def _check_optional_int(value, label, lo, hi):
     return value
 
 
+def _check_reason(reason):
+    if not isinstance(reason, str) or not reason.strip():
+        raise IntentError("reason is required")
+    reason = reason.strip()
+    if len(reason) > REASON_MAX_LEN or not _clean_text(reason):
+        raise IntentError("reason too long (max %d) or unclean"
+                          % REASON_MAX_LEN)
+    return reason
+
+
 def validate_intent(entries, cwd, reason, max_job_seconds=None,
                     max_concurrent=None, ttl_seconds=None,
                     intent_ttl_seconds=None):
@@ -436,12 +458,7 @@ def validate_intent(entries, cwd, reason, max_job_seconds=None,
     and may still refuse, which lands as status refused."""
     checked_entries = _check_entries(entries)
     checked_cwd = _check_path(cwd, "cwd")
-    if not isinstance(reason, str) or not reason.strip():
-        raise IntentError("reason is required")
-    reason = reason.strip()
-    if len(reason) > REASON_MAX_LEN or not _clean_text(reason):
-        raise IntentError("reason too long (max %d) or unclean"
-                          % REASON_MAX_LEN)
+    reason = _check_reason(reason)
     fields = {
         "entries": checked_entries,
         "cwd": checked_cwd,
@@ -463,6 +480,72 @@ def validate_intent(entries, cwd, reason, max_job_seconds=None,
     return fields
 
 
+def _check_public_key(value):
+    """Exactly one ed25519 public key, ``ssh-ed25519 <base64>``, no
+    comment. Parses the openssh wire form (length-prefixed type +
+    32-byte key, nothing trailing) so a truncated, mistyped, or
+    other-algorithm key fails here instead of after a phone buzz.
+    Returns the normalized single-spaced form."""
+    if not isinstance(value, str) or not value.strip():
+        raise IntentError("public_key is required")
+    parts = value.strip().split()
+    if len(parts) != 2 or parts[0] != "ssh-ed25519":
+        raise IntentError(
+            "public_key must be exactly 'ssh-ed25519 <base64>' "
+            "(one ed25519 key, no comment)")
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except (ValueError, base64.binascii.Error):
+        raise IntentError("public_key base64 does not decode")
+    def _field(off):
+        if off + 4 > len(blob):
+            raise IntentError("public_key wire form truncated")
+        size = int.from_bytes(blob[off:off + 4], "big")
+        off += 4
+        if off + size > len(blob):
+            raise IntentError("public_key wire form truncated")
+        return blob[off:off + size], off + size
+    key_type, off = _field(0)
+    key, off = _field(off)
+    if key_type != b"ssh-ed25519" or len(key) != 32 \
+            or off != len(blob):
+        raise IntentError(
+            "public_key is not one ed25519 key (wire type/length)")
+    return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
+
+
+def validate_ssh_intent(public_key, cwd, reason, ttl_seconds=None,
+                        intent_ttl_seconds=None):
+    """Shape-check a proposed ssh intent; returns normalized fields.
+    Hygiene only, mirroring the agent caps (phase 3.5): the agent
+    re-validates against its allow roots, sshd presence, config
+    user, and caps, and may still refuse. cwd must be an absolute
+    windows path (the lenovo node); whether it sits inside the
+    allow roots is the agent's call, not this queue's."""
+    checked_key = _check_public_key(public_key)
+    checked_cwd = _check_path(cwd, "cwd")
+    if not (_WIN_ABS_RE.match(checked_cwd)
+            or checked_cwd.startswith("\\\\")):
+        raise IntentError(
+            "cwd must be an absolute windows path inside the "
+            "agent's allow roots")
+    fields = {
+        "public_key": checked_key,
+        "cwd": checked_cwd,
+        "reason": _check_reason(reason),
+        "ttl_seconds": _check_optional_int(
+            ttl_seconds, "ttl_seconds", MIN_TTL_SECONDS,
+            SSH_MAX_TTL_SECONDS) or SSH_DEFAULT_TTL_SECONDS,
+        "intent_ttl_seconds": _check_optional_int(
+            intent_ttl_seconds, "intent_ttl_seconds", MIN_INTENT_TTL,
+            MAX_INTENT_TTL) or DEFAULT_INTENT_TTL,
+    }
+    if len(json.dumps(fields).encode()) > INTENT_JSON_CAP:
+        raise IntentError("intent too large (max %d bytes)"
+                          % INTENT_JSON_CAP)
+    return fields
+
+
 # --- doorbell ---------------------------------------------------------------
 
 def _push_payload(intent):
@@ -470,6 +553,8 @@ def _push_payload(intent):
     intent expiry, bare approve origin as tap target. Deliberately
     no request_id and no ?request= link -- nothing is signable yet;
     the signable push follows when the agent posts the proposal."""
+    if intent.get("kind") == "ssh":
+        return _ssh_push_payload(intent)
     names = []
     for entry in intent["entries"]:
         name = relay._program_basename(entry["program"])
@@ -500,6 +585,34 @@ def _push_payload(intent):
     }
 
 
+def _ssh_push_payload(intent):
+    """Creation doorbell for an ssh intent: honest full-shell
+    wording, purpose + ttl up front, queued/not-signable, bare
+    approve origin. The signable push follows when the agent
+    posts the canonical proposal."""
+    ttl = intent.get("ttl_seconds") or SSH_DEFAULT_TTL_SECONDS
+    parts = ["queued for laptop pickup",
+             "not signable yet -- a second push carries the "
+             "approval link",
+             "full user shell as oz if approved",
+             "ttl %dm" % max(1, round(ttl / 60))]
+    expiry = relay._expiry_text(
+        {"expires_at": intent["intent_expires_at"]})
+    if expiry:
+        parts.append("intent " + expiry)
+    parts.append("cwd " + relay._truncate(
+        " ".join(intent["cwd"].split()), 80))
+    parts.append("purpose: " + relay._truncate(
+        " ".join(intent["reason"].split()), 100))
+    return {
+        "title": "local-agent ssh queued: full shell",
+        "body": relay._truncate(" \u00b7 ".join(parts), 280),
+        "url": relay.APPROVE_ORIGIN + "/",
+        "intent_id": intent["intent_id"],
+        "expires_at": intent["intent_expires_at"],
+    }
+
+
 def _doorbell(intent):
     ttl = max(60, min(3600, int(
         (_parse_iso(intent["intent_expires_at"]) or now_fn())
@@ -517,13 +630,28 @@ def create(entries, cwd, reason, max_job_seconds=None,
     fields = validate_intent(entries, cwd, reason, max_job_seconds,
                              max_concurrent, ttl_seconds,
                              intent_ttl_seconds)
+    return _queue(fields, "exec")
+
+
+def create_ssh(public_key, cwd, reason, ttl_seconds=None,
+               intent_ttl_seconds=None):
+    """Queue an ssh (phase 3.5) intent exactly like an exec intent:
+    durable FIFO, queued doorbell naming purpose + ttl, no
+    signable link. Issues nothing; only oz's passkey signature
+    over the agent-built canonical ssh object authorizes the key."""
+    fields = validate_ssh_intent(public_key, cwd, reason,
+                                 ttl_seconds, intent_ttl_seconds)
+    return _queue(fields, "ssh")
+
+
+def _queue(fields, kind):
     now = now_fn()
     intent = dict(fields)
     intent.update({
         "intent_id": "intent-%s-%s" % (
             datetime.fromtimestamp(now, timezone.utc).strftime(
                 "%Y%m%d-%H%M%S"), secrets.token_hex(8)),
-        "kind": "exec",
+        "kind": kind,
         "status": "queued",
         "created_at": _iso(now),
         "updated_at": _iso(now),
@@ -594,6 +722,37 @@ def cancel(intent_id):
     return _transact(mutate)
 
 
+def _agent_view(intent):
+    """One intent in the agent pickup contract shape (relay.go):
+    {intent_id, kind, request:{...}, created_at, expires_at,
+    status}. The stored record is flat (status tool reads it
+    directly); the request object + expires_at alias are
+    synthesized here so the agent's strict request parser sees
+    exactly the fields its propose gate accepts -- exec:
+    entries/cwd/reason + set optionals; ssh:
+    public_key/cwd/reason/ttl_seconds. Flat fields ride along
+    unchanged for reconciliation readers."""
+    view = _public(intent)
+    view["expires_at"] = intent.get("intent_expires_at")
+    if intent.get("kind") == "ssh":
+        view["request"] = {
+            "public_key": intent.get("public_key"),
+            "cwd": intent.get("cwd"),
+            "reason": intent.get("reason"),
+            "ttl_seconds": intent.get("ttl_seconds"),
+        }
+    else:
+        request = {"entries": intent.get("entries"),
+                   "cwd": intent.get("cwd"),
+                   "reason": intent.get("reason")}
+        for key in ("max_job_seconds", "max_concurrent",
+                    "ttl_seconds"):
+            if intent.get(key) is not None:
+                request[key] = intent[key]
+        view["request"] = request
+    return view
+
+
 def list_for_agent(status_filter="queued"):
     """FIFO pickup list for the agent. Default queued only;
     status_filter claimed|all for reconciliation after a restart."""
@@ -603,7 +762,7 @@ def list_for_agent(status_filter="queued"):
         else:
             picked = [i for i in intents
                       if i["status"] == status_filter]
-        return [_public(i) for i in picked], False
+        return [_agent_view(i) for i in picked], False
     return _transact(mutate)
 
 
