@@ -111,8 +111,10 @@ SSH_MAX_TTL_SECONDS = 14400     # phase 3.5 hard cap 240m; the
 MAX_TTL_SECONDS = 24 * 3600     # agent config max ceiling; its own
                                 # configured max may be lower (refused)
 CLAIMED_GRACE_SECONDS = 600     # completion may lag proposal expiry
-CLAIM_FALLBACK_SECONDS = 15 * 60  # claimed w/o proposal_expires_at
-MAX_PROPOSAL_TTL = 15 * 60      # mirrors relay MAX_TTL_SECONDS
+CLAIM_FALLBACK_SECONDS = 25 * 60  # claimed w/o proposal_expires_at:
+                                # 15min proposal + 10min grace
+MAX_PROPOSAL_TTL = 20 * 60      # mirrors relay MAX_TTL_SECONDS
+                                # (15min proposal + headroom)
 
 # mirror local-agent execShellBasenames / execScriptExtensions:
 # a shell entry is generic command execution with extra steps.

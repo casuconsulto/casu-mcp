@@ -192,8 +192,10 @@ records there. one door, many rooms, and every room has its own lock.
   Statuses: `queued|claimed|approved|denied|expired|refused|
   cancelled`. Queued intents expire after `intent_ttl_seconds`
   (default 3600, 60..86400); claimed ones expire at
-  `proposal_expires_at` + 600s completion grace (15min fallback
-  when unlinked). Cancel works only while queued — once claimed
+  `proposal_expires_at` + 600s completion grace (25min fallback
+  when unlinked: 15min proposal + grace). Proposal lifetime is
+  15 minutes (oz dec 18, was 5 — he missed proposals); the relay
+  storage cap is 20min to leave clock-skew headroom. Cancel works only while queued — once claimed
   the signable proposal may be live and this queue cannot
   withdraw it. Validation here is shape/size/shell-form hygiene
   mirroring the agent's caps (1-8 entries, absolute non-shell

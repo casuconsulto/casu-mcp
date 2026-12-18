@@ -84,7 +84,7 @@ patch, check, dispatch, history. never delete.</p>
 <p><code>POST /player</code> — la.playa library search, now playing, stats, playlists.</p>
 <p><code>POST /cads</code> — recovery check-ins: record, today, recent, latest.</p>
 <p><code>POST /tacitus</code> — tacitus's own irc identity via the bownser drive api: status, channels, history, search, send, join, part. oz holds the kill switch.</p>
-<p><code>POST /local</code> — local-agent proposal intents: queue an exact exec proposal at the api, phone doorbell immediately, laptop claims it outbound and posts the signable proposal for oz's passkey. issues nothing by itself.</p>
+<p><code>POST /local</code> — local-agent proposal intents: queue an exact exec/ssh proposal intent at the api silently (no creation notification — queued + signable was a double buzz, killed dec 18), laptop claims it outbound and posts the signable proposal; only that signable proposal notifies oz (phone + deck) for his passkey signature. laptop asleep = silence until claim; status via local_proposal_status. issues nothing by itself.</p>
 <p><code>POST /discord</code> — admin tools for oz's discord servers: channels, roles, messages, threads, invites, moderation, declarative structure apply (dry-run first).</p>
 <p class="mut">more properties register here as modules (
 up-service, kinesys, gigglebitch, retention-pond — all live). each wraps its

@@ -12,7 +12,7 @@ the enrolled passkey (signature over canonical bytes + nonce + node id)
 before anything issues, and enrollment additionally needs oz's local
 fingerprint confirmation. Compromising this module yields denial of
 service against approvals, which fails closed (proposals expire in
-5 minutes), and nothing else. Do not add authority here: no approval
+15 minutes), and nothing else. Do not add authority here: no approval
 logic, no key material, no "helpful" validation that pretends to verify
 signatures. Shape checks below exist only to bound storage and abuse.
 
@@ -143,7 +143,8 @@ PREFIX = "/local-agent/relay/v1"
 APPROVE_ORIGIN = "https://approve.casuconsulto.click"
 
 GRACE_SECONDS = 60          # serve/store a little past expires_at
-MAX_TTL_SECONDS = 15 * 60   # agent sets 5 min; cap storage lifetime
+MAX_TTL_SECONDS = 20 * 60   # agent sets 15 min (oz dec 18); cap
+                            # storage lifetime with skew headroom
 REVOCATION_TTL = 15 * 60    # agent freshness window is 5 min
 MAX_ENTRIES = 64            # per kind; one node, one pending at a time
 AGENT_BODY_CAP = 64 * 1024
@@ -742,7 +743,7 @@ async def _send_one(sub, body_bytes, keys, ttl):
             "TTL": str(ttl),
             "Content-Type": "application/octet-stream",
             "Content-Encoding": "aes128gcm",
-            # a proposal lives 5 minutes; normal urgency can sit in a
+            # a proposal lives 15 minutes; normal urgency can sit in a
             # doze queue past expiry, which defeats the doorbell.
             "Urgency": "high",
             "Authorization": _vapid_auth_header(sub["endpoint"], keys),

@@ -220,14 +220,16 @@ def test_queued_expiry_and_claimed_grace(monkeypatch):
     assert intent["status"] == "expired" and queued == 0
     monkeypatch.setattr(local_intents, "now_fn", real_now)
     claimed = propose()
+    # proposal lifetime is 15 minutes (oz dec 18, was 5): a claim
+    # linking a +15min proposal_expires_at must be accepted
     expires = rfc3339(datetime.now(timezone.utc)
-                      + timedelta(minutes=5))
+                      + timedelta(minutes=15))
     local_intents.claim(claimed["intent_id"],
                         {"proposal_expires_at": expires})
     # past proposal expiry but inside completion grace: still
     # claimed, and a late approved completion still lands
     monkeypatch.setattr(local_intents, "now_fn",
-                        lambda: real_now() + 6 * 60)
+                        lambda: real_now() + 16 * 60)
     intent, _ = local_intents.status(claimed["intent_id"])
     assert intent["status"] == "claimed"
     done = local_intents.complete(claimed["intent_id"],
@@ -240,7 +242,7 @@ def test_queued_expiry_and_claimed_grace(monkeypatch):
                         {"proposal_expires_at": expires})
     monkeypatch.setattr(
         local_intents, "now_fn",
-        lambda: real_now() + 5 * 60
+        lambda: real_now() + 15 * 60
         + local_intents.CLAIMED_GRACE_SECONDS + 1)
     intent, _ = local_intents.status(orphan["intent_id"])
     assert intent["status"] == "expired"
