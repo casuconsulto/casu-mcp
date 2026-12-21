@@ -1387,8 +1387,9 @@ async def page_post_push_subscribe(request):
                     webauthn.credential_from_legacy_assertion(
                         body["assertion"])
             webauthn.finish_login(
-                "approve.casuconsulto.click", APPROVE_ORIGIN,
-                "push-subscribe", credential)
+                webauthn.APEX_RP_ID, APPROVE_ORIGIN,
+                "push-subscribe", credential,
+                legacy_rp_id="approve.casuconsulto.click")
         except webauthn.RegistryError:
             return _err("passkey registry unavailable", 503,
                         cors=True)

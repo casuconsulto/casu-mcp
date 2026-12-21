@@ -23,8 +23,10 @@ state/token-minter-audit.log (result, agent, scopes, ip, auth
 method — never token or passcode material). failed passcodes
 rate-limit per ip (10 / 10 min, same shape as oauth authorize).
 
-passkey alternative (dec 17, webauthn.py): rp_id
-mcp.casuconsulto.click, enrollment gated by the passcode. the
+passkey alternative (dec 17, webauthn.py): apex rp_id
+casuconsulto.click, scope "mcp" (shared with oauth consent,
+never with approve login), legacy mcp.casuconsulto.click
+credentials dual-rp, enrollment gated by the passcode. the
 passcode path has no session (it authorizes each action), so a
 passkey login mints a short-lived (30 min) HMAC session token —
 keyed by TOKEN_MINTER_SESSION_SECRET, deploy-generated once and
@@ -58,6 +60,7 @@ SCOPES = {
     "task-write": ("task-write", "*", 168),
 }
 PASSKEY_RP_ID = oauth.PASSKEY_RP_ID
+PASSKEY_LEGACY_RP_ID = oauth.PASSKEY_LEGACY_RP_ID
 PASSKEY_ORIGIN = oauth.PASSKEY_ORIGIN
 PASSKEY_SURFACE = "token-minter"
 SESSION_TTL = 30 * 60
@@ -356,6 +359,12 @@ at rest, expiring, revocable. the minter passcode is its own, not the dashboard'
  autocomplete="current-password"></label>
 <button type="button" id="passkey-enroll">enroll a passkey</button>
 <p class="mut" id="passkey-msg"></p>
+<p class="mut">enroll once in a synced authenticator (or on the
+phone) and the passkey works across devices, qr included. a
+desktop platform-bound passkey may not be detected on the phone
+— that can need one phone/synced enrollment. this credential
+also consents on the oauth page; it is not the approve login
+passkey and signs no proposals.</p>
 </div>
 <div class="card"><form method="post" action="/token-minter">
 <input type="hidden" name="action" value="mint">
@@ -488,8 +497,12 @@ async def passkey_login_options(request):
         return _passkey_error(
             503, "passkey session not configured on the relay")
     try:
-        options = webauthn.request_options(PASSKEY_RP_ID, PASSKEY_SURFACE)
-        enrolled = webauthn.enrolled_count(PASSKEY_RP_ID) > 0
+        options = webauthn.request_options(
+            PASSKEY_RP_ID, PASSKEY_SURFACE,
+            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
+        enrolled = webauthn.enrolled_count(
+            PASSKEY_RP_ID, PASSKEY_SURFACE,
+            PASSKEY_LEGACY_RP_ID) > 0
     except webauthn.RegistryError:
         return _passkey_error(503, "passkey registry unavailable")
     return JSONResponse({"ok": True, "enrolled": enrolled,
@@ -509,8 +522,10 @@ async def passkey_login_finish(request):
     if body is None:
         return _passkey_error(400, "json body required")
     try:
-        webauthn.finish_login(PASSKEY_RP_ID, PASSKEY_ORIGIN,
-                              PASSKEY_SURFACE, body.get("credential"))
+        webauthn.finish_login(
+            PASSKEY_RP_ID, PASSKEY_ORIGIN, PASSKEY_SURFACE,
+            body.get("credential"),
+            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
     except webauthn.RegistryError:
         return _passkey_error(503, "passkey registry unavailable")
     except webauthn.WebAuthnError as exc:
@@ -541,7 +556,8 @@ async def passkey_enroll_options(request):
         return _passkey_error(401, "wrong passcode")
     try:
         options = webauthn.creation_options(
-            PASSKEY_RP_ID, "casu mcp", PASSKEY_SURFACE)
+            PASSKEY_RP_ID, "casu mcp", PASSKEY_SURFACE,
+            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
     except webauthn.RegistryError:
         return _passkey_error(503, "passkey registry unavailable")
     return JSONResponse({"ok": True, "publicKey": options},

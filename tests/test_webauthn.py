@@ -27,9 +27,11 @@ from casu_mcp.app import build_app
 
 PASSCODE = "4242"
 APPROVE_ORIGIN = "https://approve.casuconsulto.click"
-APPROVE_RP = "approve.casuconsulto.click"
+APPROVE_RP = "casuconsulto.click"  # apex, dec 20 cross-device
+APPROVE_LEGACY_RP = "approve.casuconsulto.click"
 MCP_ORIGIN = "https://mcp.casuconsulto.click"
-MCP_RP = "mcp.casuconsulto.click"
+MCP_RP = "casuconsulto.click"
+MCP_LEGACY_RP = "mcp.casuconsulto.click"
 DECK = "/deck-cards/v1/passkey"
 REDIRECT = "https://agent.example/callback"
 
@@ -249,14 +251,24 @@ def test_deck_enroll_and_login_mints_same_session(client):
     assert [p["alg"] for p in options["pubKeyCredParams"]] == [-7, -8, -257]
     assert options["attestation"] == "none"
     assert options["authenticatorSelection"]["userVerification"] == "required"
+    # dec 20 cross-device shape: discoverable, transports union
+    assert options["authenticatorSelection"]["residentKey"] == "required"
+    assert options["authenticatorSelection"]["requireResidentKey"] is True
 
-    # registry persisted per rp, mode 600
+    # registry persisted per rp, mode 600, scoped to approve
     path = client.tmp / "passkeys.json"
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     registry = json.loads(path.read_text())
     records = registry["credentials"][APPROVE_RP]
     assert len(records) == 1
     assert records[0]["credential_id"] == b64(auth.credential_id)
+    assert records[0]["scopes"] == ["approve"]
+
+    # login options: apex rp, descriptor transports unioned
+    r = client.post(DECK + "/login/options", json={})
+    allow = r.json()["publicKey"]["allowCredentials"]
+    assert allow[0]["transports"] == ["internal", "hybrid"]
+    assert "legacy" not in r.json()["publicKey"]
 
     r = deck_login(client, auth)
     assert r.status_code == 200, r.text
@@ -286,7 +298,7 @@ def test_deck_login_refusals(client):
 
     refused(challenge=b64(os.urandom(32)))          # wrong challenge
     refused(origin="https://evil.example")          # wrong origin
-    refused(rp_id=MCP_RP)                           # wrong rpIdHash
+    refused(rp_id=APPROVE_LEGACY_RP)                # wrong rpIdHash
     refused(flags=0x01)                             # UV missing
     refused(flags=0x04)                             # UP missing
     refused(cross_origin=True)                      # crossOrigin
@@ -437,7 +449,8 @@ def test_oauth_passkey_consent_mints_code(client):
 
 
 def test_rp_isolation_and_surface_binding(client):
-    # enrolled for approve rp only: cannot log in at mcp rp
+    # enrolled for approve scope only (same apex rp): cannot log
+    # in at mcp — apex rp must not merge consent with deck login
     deck_auth = Authenticator()
     deck_enroll(client, deck_auth)
     client_id = register_client(client)
@@ -593,3 +606,88 @@ def test_options_rate_limit(registry):
         assert not webauthn.options_rate_limited("203.0.113.9")
     assert webauthn.options_rate_limited("203.0.113.9")
     assert not webauthn.options_rate_limited("203.0.113.10")
+
+
+# --- dec 20 cross-device: dual-rp legacy + scope partition -------------------
+
+def _move_to_legacy(client, legacy_rp):
+    path = client.tmp / "passkeys.json"
+    registry = json.loads(path.read_text())
+    records = registry["credentials"].pop(APPROVE_RP)
+    for record in records:
+        record.pop("scopes", None)
+        record["transports"] = []
+    registry["credentials"][legacy_rp] = records
+    path.write_text(json.dumps(registry))
+
+
+def test_legacy_approve_credential_still_logs_in(client):
+    # pre-migration credential: legacy rp partition, no scopes,
+    # no stored transports. options must offer the legacy
+    # ceremony (transports unioned) and login must mint.
+    auth = Authenticator()
+    deck_enroll(client, auth)
+    _move_to_legacy(client, APPROVE_LEGACY_RP)
+    r = client.post(DECK + "/login/options", json={})
+    body = r.json()
+    assert body["enrolled"] is True
+    assert body["publicKey"]["rpId"] == APPROVE_RP
+    assert body["publicKey"]["allowCredentials"] == []
+    legacy = body["publicKey"]["legacy"]
+    assert legacy["rpId"] == APPROVE_LEGACY_RP
+    assert legacy["allowCredentials"][0]["transports"] == [
+        "internal", "hybrid"]
+    cred = auth.get(legacy["challenge"], APPROVE_LEGACY_RP,
+                    APPROVE_ORIGIN)
+    r = client.post(DECK + "/login/finish", json={"credential": cred})
+    assert r.status_code == 200, r.text
+    # legacy PWA challenge shape picks the legacy ceremony too
+    r = client.post(DECK + "/challenge", json={"purpose": "login"})
+    assert r.json()["rp_id"] == APPROVE_LEGACY_RP
+    assert r.json()["registered"] is True
+    assert r.json()["allow_credential_descriptors"][0][
+        "transports"] == ["internal", "hybrid"]
+    cred = auth.get(r.json()["challenge"], APPROVE_LEGACY_RP,
+                    APPROVE_ORIGIN)
+    r = client.post(DECK + "/login", json={"assertion": {
+        "credential_id": cred["id"],
+        "authenticator_data": cred["response"]["authenticatorData"],
+        "client_data_json": cred["response"]["clientDataJSON"],
+        "signature": cred["response"]["signature"]}})
+    assert r.status_code == 200, r.text
+    # ...but the legacy approve credential is not an mcp credential
+    client_id = register_client(client)
+    params, _ = authorize_params(client_id)
+    r = client.post("/authorize/passkey/login/options", json=params)
+    assert r.json()["enrolled"] is False
+
+
+def test_apex_enroll_after_legacy_and_scope_add(client):
+    # re-enrolling at the apex after migration: options exclude
+    # only same-scope apex credentials, resident required; the
+    # same credential presented at the mcp gate gains mcp scope
+    # only through that gate, then both surfaces accept it.
+    auth = Authenticator()
+    options = deck_enroll(client, auth)
+    assert options["excludeCredentials"] == []
+    r = client.post(DECK + "/enroll/options",
+                    json={"passcode": PASSCODE})
+    exclude = r.json()["publicKey"]["excludeCredentials"]
+    assert exclude[0]["transports"] == ["internal", "hybrid"]
+    # mcp gate, same authenticator credential id
+    clear_failures()
+    r = client.post("/token-minter/passkey/enroll/options",
+                    json={"passcode": PASSCODE})
+    assert r.status_code == 200, r.text
+    assert r.json()["publicKey"]["excludeCredentials"] == []
+    cred = auth.create(r.json()["publicKey"]["challenge"], MCP_RP,
+                       MCP_ORIGIN)
+    r = client.post("/token-minter/passkey/enroll/finish",
+                    json={"credential": cred})
+    assert r.status_code == 200, r.text
+    registry = json.loads(
+        (client.tmp / "passkeys.json").read_text())
+    records = registry["credentials"][APPROVE_RP]
+    assert len(records) == 1
+    assert sorted(records[0]["scopes"]) == ["approve", "mcp"]
+    assert deck_login(client, auth).status_code == 200

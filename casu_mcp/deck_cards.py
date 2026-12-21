@@ -38,8 +38,11 @@ Auth split:
   (~12h) HMAC session bearer keyed by ``DECK_CARD_SESSION_SECRET``
   (deploy-generated once, preserved). CORS pinned to the approve
   origin, like relay.py. passkey login (dec 17, webauthn.py) is an
-  alternative to the passcode on the same routes: rp_id
-  approve.casuconsulto.click, enrollment gated by the passcode
+  alternative to the passcode on the same routes: apex rp_id
+  casuconsulto.click for new enrollments (dec 20 cross-device
+  shape; legacy approve.casuconsulto.click credentials keep
+  logging in dual-rp), scope "approve" so the credential cannot
+  mint oauth/minter authority, enrollment gated by the passcode
   (canonical options/finish) or by an existing session (the
   deployed PWA's legacy register shape, translated onto the
   same webauthn registry dec 18 — one registry/flow per rp),
@@ -81,7 +84,8 @@ log = logging.getLogger(__name__)
 
 PREFIX = "/deck-cards/v1"
 APPROVE_ORIGIN = relay.APPROVE_ORIGIN
-PASSKEY_RP_ID = "approve.casuconsulto.click"
+PASSKEY_RP_ID = webauthn.APEX_RP_ID
+PASSKEY_LEGACY_RP_ID = "approve.casuconsulto.click"
 PASSKEY_SURFACE = "deck-cards"
 SUBSCRIBE_SURFACE = "push-subscribe"
 # registry separation (dec 18 2026 conflation incident): this
@@ -95,6 +99,16 @@ PASSKEY_REGISTRY = {
     "registry": "approve-login",
     "registry_label": "approve login passkey",
     "signs_local_agent_proposals": False,
+    "apex_rp_id": PASSKEY_RP_ID,
+    "legacy_rp_id": PASSKEY_LEGACY_RP_ID,
+    "scope": "approve",
+    "passkey_note": (
+        "enroll once in a synced authenticator (or on the phone) "
+        "and it logs in across devices; a desktop platform-bound "
+        "passkey (e.g. windows hello) may not be detected on the "
+        "phone and can need that one phone/synced enrollment. "
+        "this login passkey signs no proposals and mints no "
+        "oauth/minter authority."),
 }
 
 EXPECTED_TTL = 20 * 60      # registered but never parked: sweep
@@ -508,7 +522,8 @@ async def passkey_enroll_options(request):
         return _err("unauthorized", 401)
     try:
         options = webauthn.creation_options(
-            PASSKEY_RP_ID, "approve login (deck cards, signs nothing)", PASSKEY_SURFACE)
+            PASSKEY_RP_ID, "approve login (deck cards, signs nothing)",
+            PASSKEY_SURFACE, legacy_rp_id=PASSKEY_LEGACY_RP_ID)
     except webauthn.RegistryError:
         return _err("passkey registry unavailable", 503)
     return _json({"ok": True, "publicKey": options,
@@ -541,8 +556,12 @@ async def passkey_login_options(request):
     if gate:
         return gate
     try:
-        options = webauthn.request_options(PASSKEY_RP_ID, PASSKEY_SURFACE)
-        enrolled = webauthn.enrolled_count(PASSKEY_RP_ID) > 0
+        options = webauthn.request_options(
+            PASSKEY_RP_ID, PASSKEY_SURFACE,
+            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
+        enrolled = webauthn.enrolled_count(
+            PASSKEY_RP_ID, PASSKEY_SURFACE,
+            PASSKEY_LEGACY_RP_ID) > 0
     except webauthn.RegistryError:
         return _err("passkey registry unavailable", 503)
     return _json({"ok": True, "enrolled": enrolled,
@@ -557,8 +576,10 @@ async def passkey_login_finish(request):
     if err:
         return err
     try:
-        webauthn.finish_login(PASSKEY_RP_ID, APPROVE_ORIGIN,
-                              PASSKEY_SURFACE, body.get("credential"))
+        webauthn.finish_login(
+            PASSKEY_RP_ID, APPROVE_ORIGIN, PASSKEY_SURFACE,
+            body.get("credential"),
+            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
     except webauthn.RegistryError:
         return _err("passkey registry unavailable", 503)
     except webauthn.WebAuthnError as exc:
@@ -589,8 +610,11 @@ async def passkey_subscribe_options(request):
         return gate
     try:
         options = webauthn.request_options(
-            PASSKEY_RP_ID, SUBSCRIBE_SURFACE)
-        enrolled = webauthn.enrolled_count(PASSKEY_RP_ID) > 0
+            PASSKEY_RP_ID, SUBSCRIBE_SURFACE,
+            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
+        enrolled = webauthn.enrolled_count(
+            PASSKEY_RP_ID, SUBSCRIBE_SURFACE,
+            PASSKEY_LEGACY_RP_ID) > 0
     except webauthn.RegistryError:
         return _err("passkey registry unavailable", 503)
     return _json({"ok": True, "enrolled": enrolled,
@@ -621,28 +645,57 @@ async def passkey_challenge_legacy(request):
             "purpose must be register, login, or subscribe", 400)
     try:
         if purpose == "register":
+            # new enrollments are apex-rp, resident-required (the
+            # PWA builds create options from rp_id + exclude ids;
+            # descriptors ride along for transports end to end)
             options = webauthn.creation_options(
-                PASSKEY_RP_ID, "approve login (deck cards, signs nothing)",
-                PASSKEY_SURFACE)
-            ids = [c["id"] for c in options["excludeCredentials"]]
+                PASSKEY_RP_ID,
+                "approve login (deck cards, signs nothing)",
+                PASSKEY_SURFACE,
+                legacy_rp_id=PASSKEY_LEGACY_RP_ID)
+            ceremony = {"rpId": PASSKEY_RP_ID,
+                        "challenge": options["challenge"],
+                        "allowCredentials":
+                            options["excludeCredentials"]}
+            registered = webauthn.enrolled_count(
+                PASSKEY_RP_ID, PASSKEY_SURFACE,
+                PASSKEY_LEGACY_RP_ID) > 0
         else:
             surface = PASSKEY_SURFACE if purpose == "login" \
                 else SUBSCRIBE_SURFACE
-            options = webauthn.request_options(PASSKEY_RP_ID, surface)
-            ids = [c["id"] for c in options["allowCredentials"]]
+            options = webauthn.request_options(
+                PASSKEY_RP_ID, surface,
+                legacy_rp_id=PASSKEY_LEGACY_RP_ID)
+            # the PWA runs one ceremony from rp_id + challenge +
+            # allow ids: hand it the apex ceremony when an apex
+            # credential exists, else the legacy ceremony, so the
+            # pre-migration credential keeps working untouched.
+            ceremony = options
+            if not options["allowCredentials"] \
+                    and options.get("legacy"):
+                ceremony = options["legacy"]
+            registered = bool(
+                options["allowCredentials"]
+                or (options.get("legacy") or {}).get(
+                    "allowCredentials"))
     except webauthn.RegistryError:
         return _err("passkey registry unavailable", 503)
     except webauthn.WebAuthnError:
         return _err("too many pending passkey ceremonies", 429)
+    descriptors = ceremony["allowCredentials"]
+    ids = [c["id"] for c in descriptors]
     return _json({
         "ok": True,
-        "challenge": options["challenge"],
-        "rp_id": PASSKEY_RP_ID,
+        "challenge": ceremony["challenge"],
+        "rp_id": ceremony["rpId"],
         "origin": APPROVE_ORIGIN,
         "purpose": purpose,
         "allow_credentials": ids,
         "exclude_credentials": ids,
-        "registered": bool(ids),
+        "allow_credential_descriptors": descriptors,
+        "exclude_credential_descriptors": descriptors,
+        "publicKey": options,
+        "registered": registered,
         "expires_in": webauthn.CHALLENGE_TTL,
         **PASSKEY_REGISTRY,
     })
@@ -667,7 +720,8 @@ async def passkey_register_legacy(request):
         record = webauthn.finish_enrollment(
             PASSKEY_RP_ID, APPROVE_ORIGIN, PASSKEY_SURFACE,
             credential, label=label or None)
-        registered = webauthn.enrolled_count(PASSKEY_RP_ID)
+        registered = webauthn.enrolled_count(
+            PASSKEY_RP_ID, PASSKEY_SURFACE, PASSKEY_LEGACY_RP_ID)
     except webauthn.AlreadyEnrolledError:
         return _err("passkey already registered", 409)
     except webauthn.RegistryError:
@@ -691,8 +745,9 @@ async def passkey_login_legacy(request):
     try:
         credential = webauthn.credential_from_legacy_assertion(
             body.get("assertion") or body)
-        webauthn.finish_login(PASSKEY_RP_ID, APPROVE_ORIGIN,
-                              PASSKEY_SURFACE, credential)
+        webauthn.finish_login(
+            PASSKEY_RP_ID, APPROVE_ORIGIN, PASSKEY_SURFACE,
+            credential, legacy_rp_id=PASSKEY_LEGACY_RP_ID)
     except webauthn.RegistryError:
         return _err("passkey registry unavailable", 503)
     except webauthn.WebAuthnError:

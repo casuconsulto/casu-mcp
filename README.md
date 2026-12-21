@@ -129,19 +129,32 @@ records there. one door, many rooms, and every room has its own lock.
   channel as `__phone_answer`/`__phone_pause` (target desktop, hash-bound;
   the daemon arbitrates first-answer-wins). In-memory like the relay.
 - **passkey alternative** (`casu_mcp/webauthn.py`, dec 17 2026;
-  reconciled to one registry/flow per rp dec 18): passcode stays
-  an alternative everywhere; a webauthn passkey assertion is
-  another way in on every passcode surface — deck phone auth
-  (`POST /deck-cards/v1/passkey/{enroll,login}/{options,finish}`,
-  rp_id `approve.casuconsulto.click`), push subscribe (same rp,
-  surface `push-subscribe`: `POST /deck-cards/v1/passkey/
-  subscribe/options` + assertion in the relay subscribe post
-  instead of the one-time code), oauth consent
-  (`POST /authorize/passkey/{enroll,login}/{options,finish}`) and
-  token minter (`POST /token-minter/passkey/{enroll,login}/
-  {options,finish}`), both rp_id `mcp.casuconsulto.click` (one
-  credential enrolled on either mcp surface logs in on both;
-  challenges stay surface-bound).
+  reconciled to one registry/flow per rp dec 18; cross-device
+  shape dec 20): passcode stays an alternative everywhere; a
+  webauthn passkey assertion is another way in on every passcode
+  surface — deck phone auth
+  (`POST /deck-cards/v1/passkey/{enroll,login}/{options,finish}`),
+  push subscribe (surface `push-subscribe`:
+  `POST /deck-cards/v1/passkey/subscribe/options` + assertion in
+  the relay subscribe post instead of the one-time code), oauth
+  consent (`POST /authorize/passkey/{enroll,login}/
+  {options,finish}`) and token minter
+  (`POST /token-minter/passkey/{enroll,login}/{options,finish}`).
+  new enrollments use apex rp_id `casuconsulto.click`,
+  `residentKey: required`, and descriptors carrying transports
+  `[internal, hybrid]` unioned with authenticator-reported ones
+  (desktop qr path). apex rp does not merge trust domains:
+  records carry `scopes` — `approve` (deck + push-subscribe) vs
+  `mcp` (oauth consent + token minter, one credential logs in on
+  both, challenges stay surface-bound) — so an approve-login
+  credential cannot consent or mint, and signs no proposals.
+  pre-dec-20 credentials under `approve.`/`mcp.casuconsulto.click`
+  rp partitions keep logging in dual-rp (login options carry a
+  `legacy` ceremony; clients use it only when no apex credential
+  is enrolled). resident/discoverable is not synced: a
+  platform-bound desktop passkey may not be detected on the
+  phone — surface copy says one phone/synced enrollment may be
+  needed.
   enrollment is gated by the existing passcode (bootstrap); login
   mints exactly what the passcode mints (deck session bearer —
   marked passkey in the token nonce — oauth authorization code
@@ -153,7 +166,7 @@ records there. one door, many rooms, and every room has its own lock.
   crossOrigin, rpIdHash, UP+UV required, signCount clone check.
   challenges single-use, 180s, bound to rp+purpose+surface+
   context. registry `state/passkeys.json` (mode 600, atomic,
-  per rp_id; corrupt fails closed, passcode unaffected).
+  per rp_id + scope; corrupt fails closed, passcode unaffected).
   consent + minter pages carry passkey/enroll buttons with
   passcode fallback. the deployed approve PWA still speaks the
   dec-17 sibling slice's wire shape (`/deck-cards/v1/passkey/
@@ -163,10 +176,15 @@ records there. one door, many rooms, and every room has its own lock.
   (own registry `state/passkey-registry.json`) was deleted — no
   credential had been enrolled in either registry live, so no
   migration was owed. drop the adapter when the PWA moves to
-  options/finish. enrollment oz still owes, once per rp: approve
-  (PWA deck settings "register passkey for dashboard login"
-  after a passcode login) and mcp (enroll button on the oauth
-  consent or token-minter page, passcode-gated).
+  options/finish; the adapter's challenge now hands the PWA the
+  apex ceremony when an apex credential exists, else the legacy
+  ceremony, with credential descriptors (transports) alongside
+  the legacy id lists. enrollment oz still owes, once per scope
+  in a synced authenticator (or on the phone): approve (PWA deck
+  settings register, after a passcode login) and mcp (enroll
+  button on the oauth consent or token-minter page,
+  passcode-gated) — the existing legacy approve credential keeps
+  working until then.
 - **local proposal intents** (`casu_mcp/local_intents.py` +
   `casu_mcp/modules/local.py`, dec 17 2026): api-originated exec
   proposals. `POST /local` tools `local_exec_propose(entries, cwd,

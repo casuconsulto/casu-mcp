@@ -38,8 +38,8 @@ P = "/deck-cards/v1"
 RELAY = "/local-agent/relay/v1"
 PASSCODE = "4242"
 PAGE = {"origin": "https://approve.casuconsulto.click"}
-RP_ID = "approve.casuconsulto.click"
-ORIGIN = "https://" + RP_ID
+RP_ID = "casuconsulto.click"  # apex rp, dec 20; origin stays approve
+ORIGIN = "https://approve.casuconsulto.click"
 
 
 def b64url(raw):

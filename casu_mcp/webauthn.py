@@ -4,20 +4,51 @@ oz dec 17 2026, passkey everywhere: the passcode stays an
 alternative on every surface; a passkey assertion is another way
 to prove the same thing. surfaces:
 
-- deck_cards phone auth (approve PWA): rp_id
-  approve.casuconsulto.click, origin https://approve.casuconsulto.click
-  (surface ``deck-cards``; the deployed PWA's legacy
-  challenge/register/login wire shape is translated onto this
-  module by deck_cards — same registry, same verifier, same
-  challenge store, no second flow underneath)
-- push subscribe (relay.py): same approve rp, surface
+- deck_cards phone auth (approve PWA): origin
+  https://approve.casuconsulto.click (surface ``deck-cards``; the
+  deployed PWA's legacy challenge/register/login wire shape is
+  translated onto this module by deck_cards — same registry, same
+  verifier, same challenge store, no second flow underneath)
+- push subscribe (relay.py): same approve origin, surface
   ``push-subscribe``, so a subscribe assertion cannot replay as a
   deck login and vice versa
-- oauth consent + token minter: rp_id mcp.casuconsulto.click,
-  origin https://mcp.casuconsulto.click (surfaces
-  ``oauth-consent`` / ``token-minter``; one credential enrolled
-  on either surface logs in on both, challenges stay
-  surface-bound)
+- oauth consent + token minter: origin
+  https://mcp.casuconsulto.click (surfaces ``oauth-consent`` /
+  ``token-minter``; one credential enrolled on either surface
+  logs in on both, challenges stay surface-bound)
+
+cross-device shape (oz dec 20 2026): new enrollments use the apex
+rp_id ``casuconsulto.click`` (a subdomain origin may assert for
+its registrable parent), ``residentKey: "required"`` (discoverable,
+so a synced authenticator carries it across devices and desktop
+can offer the hybrid cross-device qr path), and every credential
+descriptor carries transports ``[internal, hybrid]`` unioned with
+whatever the authenticator reported at enrollment (usb/nfc/ble
+preserved, never replaced). resident/discoverable is not synced:
+a platform-bound credential (e.g. windows hello) still cannot be
+detected on the phone — the surfaces' copy says a one-time phone
+or synced-authenticator enrollment may be needed, instead of
+pretending one enrollment is magically everywhere.
+
+apex rp does NOT merge trust domains. records enrolled under the
+apex carry ``scopes`` (``approve`` for deck-cards/push-subscribe,
+``mcp`` for oauth-consent/token-minter, from the surface the
+passcode gate authorized); login only accepts a record whose
+scopes include the surface's scope, and the per-scope user handle
+keeps the authenticator from overwriting one scope's discoverable
+credential with another's. an approve-login credential therefore
+still cannot mint an oauth code or a minter session, and it still
+signs no local-agent proposals (that approver is a different
+credential in approvers.json on the laptop, untouched here).
+
+rp migration is dual-rp, not a flag day: credentials enrolled
+under the old per-host rp_ids (approve./mcp.casuconsulto.click)
+stay in their partitions and keep logging in. request options
+carry the apex ceremony plus, when legacy credentials exist, a
+``legacy`` ceremony (own challenge, bound to the legacy rp +
+surface + context); clients use the legacy ceremony only when no
+apex credential is enrolled, so migration is one re-enrollment
+at leisure, never a lockout.
 
 reconciled dec 18 2026: the sibling passkey_auth.py slice (own
 registry ``state/passkey-registry.json``, own verifier) is gone;
@@ -25,7 +56,8 @@ this module is the only passkey registry/verifier in the tree.
 no credential had been enrolled in either registry live, so no
 migration was owed.
 
-one registry for all of them, partitioned by rp_id:
+one registry for all of them, partitioned by rp_id (apex records
+further partitioned by scope, above):
 ``state/passkeys.json`` (mode 600, atomic replace, ``PASSKEY_STATE``
 override for tests; corrupt file fails closed, never silently
 emptied). enrollment is gated by the existing passcode at the
@@ -83,6 +115,55 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 CHALLENGE_TTL = 180
 MAX_CREDENTIALS_PER_RP = 16
 ALGORITHMS = (-7, -8, -257)  # ES256, EdDSA, RS256
+APEX_RP_ID = "casuconsulto.click"
+# surface -> trust-domain scope. oauth + minter share "mcp" (they
+# always shared an rp); approve surfaces share "approve". no other
+# sharing: scopes are what keep apex rp from merging consent with
+# deck login.
+SURFACE_SCOPES = {
+    "deck-cards": "approve",
+    "push-subscribe": "approve",
+    "oauth-consent": "mcp",
+    "token-minter": "mcp",
+}
+# transports declared on every descriptor, unioned with the
+# authenticator-reported ones. internal = this device / synced
+# credential manager, hybrid = phone as authenticator (qr path).
+DESCRIPTOR_TRANSPORTS = ("internal", "hybrid")
+KNOWN_TRANSPORTS = frozenset(
+    DESCRIPTOR_TRANSPORTS + ("usb", "nfc", "ble", "smart-card"))
+
+
+def scope_for_surface(surface):
+    return SURFACE_SCOPES.get(surface)
+
+
+def union_transports(reported):
+    """[internal, hybrid] + any other known reported transports,
+    order-stable, duplicates and junk dropped."""
+    out = list(DESCRIPTOR_TRANSPORTS)
+    if isinstance(reported, list):
+        for transport in reported:
+            if transport in KNOWN_TRANSPORTS and transport not in out:
+                out.append(transport)
+    return out
+
+
+def _descriptor(record):
+    return {"type": "public-key", "id": record["credential_id"],
+            "transports": union_transports(record.get("transports"))}
+
+
+def _scoped(records, scope):
+    """Records authorized for scope. scope None (unit surfaces /
+    legacy single-rp callers) = every record in the partition.
+    an apex record with no scopes is authorized for nothing:
+    fail closed rather than guess which gate enrolled it."""
+    if scope is None:
+        return list(records)
+    return [r for r in records
+            if isinstance(r.get("scopes"), list)
+            and scope in r["scopes"]]
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # clock is injectable for tests
@@ -389,12 +470,19 @@ def _save_registry(data):
         raise
 
 
-def credentials_for(rp_id):
-    return list(_load_registry()["credentials"].get(rp_id, []))
+def credentials_for(rp_id, scope=None):
+    return _scoped(
+        _load_registry()["credentials"].get(rp_id, []), scope)
 
 
-def enrolled_count(rp_id):
-    return len(credentials_for(rp_id))
+def enrolled_count(rp_id, surface=None, legacy_rp_id=None):
+    """Apex-scoped + legacy-partition count for a surface, so
+    "enrolled" stays true through the dual-rp migration."""
+    scope = scope_for_surface(surface)
+    count = len(credentials_for(rp_id, scope))
+    if legacy_rp_id and legacy_rp_id != rp_id:
+        count += len(credentials_for(legacy_rp_id))
+    return count
 
 
 # --- challenges --------------------------------------------------------------
@@ -416,34 +504,47 @@ def _issue_challenge(rp_id, purpose, surface, context):
 
 
 def _consume_challenge(challenge, rp_id, purpose, surface):
-    """Single-use: popped on presentation, valid or not."""
+    """Single-use: popped on presentation, valid or not.
+    rp_id may be a tuple (apex + legacy dual-rp login); returns
+    (context, challenge_rp_id) — the rp the ceremony was actually
+    issued for, which is what authData must hash to."""
     with _lock:
         entry = _challenges.pop(challenge, None)
     if entry is None:
         raise WebAuthnError("unknown or already-used challenge")
     if entry["expires"] <= now_fn():
         raise WebAuthnError("challenge expired — start again")
-    if entry["rp_id"] != rp_id or entry["purpose"] != purpose \
+    allowed = rp_id if isinstance(rp_id, tuple) else (rp_id,)
+    if entry["rp_id"] not in allowed or entry["purpose"] != purpose \
             or entry["surface"] != surface:
         raise WebAuthnError("challenge was issued for another ceremony")
-    return entry["context"]
+    return entry["context"], entry["rp_id"]
 
 
 # --- options -------------------------------------------------------------------
 
-def creation_options(rp_id, rp_name, surface, context=None):
+def creation_options(rp_id, rp_name, surface, context=None,
+                     legacy_rp_id=None):
     """PublicKeyCredentialCreationOptions (json shape, b64url fields)
     for navigator.credentials.create. Caller has already gated on
-    the passcode; the challenge binds rp/purpose/surface/context."""
-    existing = credentials_for(rp_id)
+    the passcode; the challenge binds rp/purpose/surface/context.
+    New enrollments are always the rp_id passed in (apex at the
+    surfaces); legacy_rp_id is accepted for signature symmetry
+    with request_options and never enrolled under."""
+    scope = scope_for_surface(surface)
+    existing = credentials_for(rp_id, scope)
     challenge = _issue_challenge(rp_id, "enroll", surface, context)
+    # per-scope user handle: one discoverable credential per scope
+    # on the same authenticator, instead of the platform replacing
+    # the approve credential when mcp enrolls (same rp + same user
+    # handle would overwrite).
+    handle_seed = "oz:" + rp_id + (":" + scope if scope else "")
     return {
         "challenge": challenge,
         "rp": {"id": rp_id, "name": rp_name},
         "user": {
-            # stable per-rp user handle; one user (oz) by design
             "id": b64url_encode(hashlib.sha256(
-                ("oz:" + rp_id).encode()).digest()[:16]),
+                handle_seed.encode()).digest()[:16]),
             "name": "oz",
             "displayName": "oz",
         },
@@ -451,34 +552,43 @@ def creation_options(rp_id, rp_name, surface, context=None):
                              for alg in ALGORITHMS],
         "timeout": CHALLENGE_TTL * 1000,
         "attestation": "none",
-        "excludeCredentials": [
-            {"type": "public-key", "id": r["credential_id"]}
-            for r in existing],
+        "excludeCredentials": [_descriptor(r) for r in existing],
         "authenticatorSelection": {
-            "residentKey": "preferred",
+            "residentKey": "required",
+            "requireResidentKey": True,
             "userVerification": "required",
         },
     }
 
 
-def request_options(rp_id, surface, context=None):
-    """PublicKeyCredentialRequestOptions for credentials.get."""
-    existing = credentials_for(rp_id)
+def request_options(rp_id, surface, context=None, legacy_rp_id=None):
+    """PublicKeyCredentialRequestOptions for credentials.get.
+    Apex ceremony first; when legacy-rp credentials exist, a
+    ``legacy`` ceremony rides along (own challenge, same surface +
+    context binding) for clients with no apex credential yet.
+    Clients must strip ``legacy`` before credentials.get."""
+    scope = scope_for_surface(surface)
+    existing = credentials_for(rp_id, scope)
     challenge = _issue_challenge(rp_id, "login", surface, context)
-    allow = []
-    for record in existing:
-        entry = {"type": "public-key", "id": record["credential_id"]}
-        transports = record.get("transports")
-        if isinstance(transports, list) and transports:
-            entry["transports"] = transports
-        allow.append(entry)
-    return {
+    options = {
         "challenge": challenge,
         "rpId": rp_id,
         "timeout": CHALLENGE_TTL * 1000,
         "userVerification": "required",
-        "allowCredentials": allow,
+        "allowCredentials": [_descriptor(r) for r in existing],
     }
+    if legacy_rp_id and legacy_rp_id != rp_id:
+        legacy = credentials_for(legacy_rp_id)
+        if legacy:
+            options["legacy"] = {
+                "challenge": _issue_challenge(
+                    legacy_rp_id, "login", surface, context),
+                "rpId": legacy_rp_id,
+                "timeout": CHALLENGE_TTL * 1000,
+                "userVerification": "required",
+                "allowCredentials": [_descriptor(r) for r in legacy],
+            }
+    return options
 
 
 # --- ceremony verification -----------------------------------------------------
@@ -564,6 +674,7 @@ def finish_enrollment(rp_id, origin, surface, credential, label=None):
                                 "clientDataJSON")
     challenge = _parse_client_data(client_data, "webauthn.create", origin)
     _consume_challenge(challenge, rp_id, "enroll", surface)
+    scope = scope_for_surface(surface)
     attestation = cbor_decode(b64url_decode(
         response.get("attestationObject"), "attestationObject"))
     if not isinstance(attestation, dict):
@@ -595,11 +706,9 @@ def finish_enrollment(rp_id, origin, surface, credential, label=None):
                           auth_data + hashlib.sha256(client_data).digest())
     else:
         raise WebAuthnError("unsupported attestation format %r" % (fmt,))
-    transports = response.get("transports")
-    if not isinstance(transports, list) or len(transports) > 8 \
-            or any(not isinstance(t, str) or len(t) > 32
-                   for t in transports):
-        transports = []
+    reported = response.get("transports")
+    transports = [t for t in reported if t in KNOWN_TRANSPORTS][:8] \
+        if isinstance(reported, list) else []
     record = {
         "credential_id": cred_id,
         "public_key_cose": b64url_encode(parsed["cose_raw"]),
@@ -611,35 +720,60 @@ def finish_enrollment(rp_id, origin, surface, credential, label=None):
     }
     if isinstance(label, str) and label:
         record["label"] = label[:64]
+    if scope:
+        record["scopes"] = [scope]
     with _lock:
         registry = _load_registry()
         records = registry["credentials"].setdefault(rp_id, [])
-        if any(r["credential_id"] == cred_id for r in records):
+        existing = next((r for r in records
+                         if r["credential_id"] == cred_id), None)
+        if existing is not None:
+            # same credential re-presented at another scope's
+            # passcode gate: the gate is the authorization, so add
+            # the scope instead of refusing. already-scoped is the
+            # duplicate the surfaces report as 409.
+            scopes = existing.get("scopes")
+            if scope and isinstance(scopes, list) \
+                    and scope not in scopes:
+                scopes.append(scope)
+                _save_registry(registry)
+                return dict(existing)
             raise AlreadyEnrolledError(
                 "this passkey is already enrolled")
-        if len(records) >= MAX_CREDENTIALS_PER_RP:
+        if len(_scoped(records, scope)) >= MAX_CREDENTIALS_PER_RP:
             raise WebAuthnError("too many enrolled passkeys for this rp")
         records.append(record)
         _save_registry(registry)
     return record
 
 
-def finish_login(rp_id, origin, surface, credential):
+def finish_login(rp_id, origin, surface, credential,
+                 legacy_rp_id=None):
     """Verify an assertion against the registry. Returns
     (record, context) where context is what the surface bound into
-    the challenge at options time. Updates the stored signCount."""
+    the challenge at options time. Updates the stored signCount.
+    Dual-rp: the challenge names the rp (apex or legacy); authData
+    must hash to that rp and the record must live in that rp's
+    partition (apex records also need this surface's scope)."""
     cred_id, response = _credential_parts(credential)
     client_data = b64url_decode(response.get("clientDataJSON"),
                                 "clientDataJSON")
     challenge = _parse_client_data(client_data, "webauthn.get", origin)
-    context = _consume_challenge(challenge, rp_id, "login", surface)
+    allowed = (rp_id, legacy_rp_id) if legacy_rp_id \
+        and legacy_rp_id != rp_id else rp_id
+    context, ceremony_rp = _consume_challenge(
+        challenge, allowed, "login", surface)
     auth_data = b64url_decode(response.get("authenticatorData"),
                               "authenticatorData")
     signature = b64url_decode(response.get("signature"), "signature")
-    parsed = _parse_auth_data(auth_data, rp_id, require_attested=False)
+    parsed = _parse_auth_data(auth_data, ceremony_rp,
+                              require_attested=False)
+    scope = scope_for_surface(surface) \
+        if ceremony_rp == rp_id else None
     with _lock:
         registry = _load_registry()
-        records = registry["credentials"].get(rp_id, [])
+        records = _scoped(
+            registry["credentials"].get(ceremony_rp, []), scope)
         record = next((r for r in records
                        if r["credential_id"] == cred_id), None)
         if record is None:
@@ -754,8 +888,15 @@ async function pkCreate(options){options.challenge=
   (options.excludeCredentials||[]).forEach(c=>c.id=pkB64ToBuf(c.id));
   return pkSerialize(await navigator.credentials.create(
     {publicKey:options}));}
-async function pkGet(options){options.challenge=
-  pkB64ToBuf(options.challenge);
+async function pkGet(options){
+  // dual-rp migration: no apex credential enrolled yet -> run the
+  // legacy-rp ceremony instead of prompting for a key that cannot
+  // exist. apex present -> apex only, no double prompt on cancel.
+  if(!(options.allowCredentials||[]).length&&options.legacy&&
+     (options.legacy.allowCredentials||[]).length)
+    options=options.legacy;
+  delete options.legacy;
+  options.challenge=pkB64ToBuf(options.challenge);
   (options.allowCredentials||[]).forEach(c=>c.id=pkB64ToBuf(c.id));
   return pkSerialize(await navigator.credentials.get(
     {publicKey:options}));}

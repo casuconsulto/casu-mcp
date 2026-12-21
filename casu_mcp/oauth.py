@@ -13,8 +13,10 @@ Shape:
   when the client asks for a confidential auth method. Public
   clients (``token_endpoint_auth_method: none``) rely on PKCE.
 - ``GET/POST /authorize``: consent page gated by oz's existing
-  passcode (or, dec 17, a webauthn passkey assertion against
-  rp_id mcp.casuconsulto.click — enrollment passcode-gated,
+  passcode (or, dec 17, a webauthn passkey assertion — apex
+  rp_id casuconsulto.click, scope "mcp", legacy
+  mcp.casuconsulto.click credentials dual-rp — enrollment
+  passcode-gated,
   assertion mints the same authorization code; see webauthn.py),
   verified against its sha256 hash (the oauth service's own
   ``OAUTH_PASSCODE_HASH``; dec 18 per-service passcodes,
@@ -64,11 +66,19 @@ PUBLIC_PATHS = (
     "/token",
 )
 
-# passkey alternative to the consent passcode (dec 17): rp_id is
-# the issuer host (mcp.casuconsulto.click in prod), origin the
-# issuer itself. enrollment gated by the passcode; a login
-# assertion mints the same single-use code the passcode mints.
-PASSKEY_RP_ID = urlparse(ISSUER).hostname or "mcp.casuconsulto.click"
+# passkey alternative to the consent passcode (dec 17): origin is
+# the issuer itself; rp_id is the apex casuconsulto.click for new
+# enrollments (dec 20 cross-device shape, scope "mcp" in
+# webauthn.py so an approve-login credential cannot consent),
+# with the old issuer-host rp kept as dual-rp legacy login.
+# enrollment gated by the passcode; a login assertion mints the
+# same single-use code the passcode mints.
+_ISSUER_HOST = urlparse(ISSUER).hostname or "mcp.casuconsulto.click"
+PASSKEY_LEGACY_RP_ID = _ISSUER_HOST
+PASSKEY_RP_ID = webauthn.APEX_RP_ID \
+    if _ISSUER_HOST == webauthn.APEX_RP_ID \
+    or _ISSUER_HOST.endswith("." + webauthn.APEX_RP_ID) \
+    else _ISSUER_HOST
 PASSKEY_ORIGIN = ISSUER.rstrip("/")
 PASSKEY_SURFACE = "oauth-consent"
 
@@ -411,6 +421,12 @@ autofocus required></label>
 <button type="button" id="passkey-enroll">enroll a passkey
 (uses the passcode above)</button>
 <p class="mut" id="passkey-msg"></p>
+<p class="mut">enroll once in a synced authenticator (or on the
+phone) and the passkey works across devices, qr included. a
+desktop platform-bound passkey may not be detected on the phone
+— that can need one phone/synced enrollment. this credential
+consents here and logs into the token minter; it is not the
+approve login passkey and signs no proposals.</p>
 </div>
 <p class="mut">the oauth consent passcode (its own, not the dashboard's). this grants the client
 an access token; no secret changes hands.</p>
@@ -613,8 +629,11 @@ async def passkey_login_options(request):
         return _passkey_error(400, problem)
     try:
         options = webauthn.request_options(
-            PASSKEY_RP_ID, PASSKEY_SURFACE, context=params)
-        enrolled = webauthn.enrolled_count(PASSKEY_RP_ID) > 0
+            PASSKEY_RP_ID, PASSKEY_SURFACE, context=params,
+            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
+        enrolled = webauthn.enrolled_count(
+            PASSKEY_RP_ID, PASSKEY_SURFACE,
+            PASSKEY_LEGACY_RP_ID) > 0
     except webauthn.RegistryError:
         return _passkey_error(503, "passkey registry unavailable")
     return JSONResponse({"ok": True, "enrolled": enrolled,
@@ -632,7 +651,8 @@ async def passkey_login_finish(request):
     try:
         _record, params = webauthn.finish_login(
             PASSKEY_RP_ID, PASSKEY_ORIGIN, PASSKEY_SURFACE,
-            body.get("credential"))
+            body.get("credential"),
+            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
     except webauthn.RegistryError:
         return _passkey_error(503, "passkey registry unavailable")
     except webauthn.WebAuthnError as exc:
@@ -671,7 +691,8 @@ async def passkey_enroll_options(request):
         return _passkey_error(401, "wrong passcode")
     try:
         options = webauthn.creation_options(
-            PASSKEY_RP_ID, "casu mcp", PASSKEY_SURFACE)
+            PASSKEY_RP_ID, "casu mcp", PASSKEY_SURFACE,
+            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
     except webauthn.RegistryError:
         return _passkey_error(503, "passkey registry unavailable")
     return JSONResponse({"ok": True, "publicKey": options},
