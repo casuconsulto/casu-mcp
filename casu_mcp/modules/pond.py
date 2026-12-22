@@ -111,16 +111,25 @@ def build(client=None):
         "server-side. Dedups against library + queue, filters "
         "deliberately-deleted tracks. Returns queued/skipped counts. "
         "The track reaches la.playa search only after the next "
-        "player rebuild. Write — only on oz's ask."))
-    async def pond_add(url: str) -> dict:
+        "player rebuild. A playlist url's tracks carry "
+        "source-playlist facts (name/position/total) and la.playa "
+        "derives a playlist from them automatically; pass "
+        "playlist={name, url?, id?} to name it explicitly (e.g. "
+        "private playlists pond cannot expand). Write — only on "
+        "oz's ask."))
+    async def pond_add(url: str,
+                       playlist: Optional[dict] = None) -> dict:
         vid = youtube_video_id(url)
         if vid:
             # Fast path: {source, id, url} enqueues one job with no
             # yt-dlp lookup at enqueue (title filled by the worker).
             # No explicit flag: tombstone filtering stays on.
-            return await client.post("/api/enqueue", {
-                "source": "youtube", "id": vid, "url": url})
-        return await client.post("/api/enqueue", {"playlist_url": url})
+            body = {"source": "youtube", "id": vid, "url": url}
+        else:
+            body = {"playlist_url": url}
+        if playlist:
+            body["playlist"] = playlist
+        return await client.post("/api/enqueue", body)
 
     @mcp.tool(description=(
         "Batch-add known tracks by id/title/url in one submission — "
@@ -131,14 +140,27 @@ def build(client=None):
         "expansion; at most 200 queue per submission, the rest "
         "reported as truncated — resubmitting the same list filters "
         "what's present/queued/deleted and queues the next 200. "
-        "Returns queued/skipped/truncated counts. Write — only on "
-        "oz's ask."))
-    async def pond_add_batch(source: str, entries: List[dict]) -> dict:
-        clean = [{"id": e.get("id"), "title": e.get("title", ""),
-                  "url": e.get("url", "")}
-                 for e in entries if isinstance(e, dict) and e.get("id")]
-        return await client.post("/api/enqueue", {
-            "source": source, "entries": clean})
+        "Returns queued/skipped/truncated counts. Pass "
+        "playlist={name, url?, id?} when the entries are a "
+        "playlist (order = entry order): pond stamps "
+        "source-playlist facts and la.playa derives the playlist "
+        "automatically as tracks land. Write — only on oz's ask."))
+    async def pond_add_batch(source: str, entries: List[dict],
+                             playlist: Optional[dict] = None) -> dict:
+        clean = []
+        for e in entries:
+            if not (isinstance(e, dict) and e.get("id")):
+                continue
+            row = {"id": e.get("id"), "title": e.get("title", ""),
+                   "url": e.get("url", "")}
+            for field in ("album", "artist"):
+                if e.get(field):
+                    row[field] = e[field]
+            clean.append(row)
+        body = {"source": source, "entries": clean}
+        if playlist:
+            body["playlist"] = playlist
+        return await client.post("/api/enqueue", body)
 
     @mcp.tool(description=(
         "Cancel a queued/downloading job by job_id. Write — only "

@@ -103,3 +103,31 @@ def test_add_batch_shape():
              "url": "https://youtu.be/aaa111"},
             {"id": "bbb222", "title": "",
              "url": "https://youtu.be/bbb222"}]})
+
+
+def test_add_playlist_passthrough():
+    # oz dec 22, 2026: playlist facts ride through to pond;
+    # la.playa derives the playlist from them.
+    fake = FakeClient()
+    mcp = pond.build(client=fake)
+    pl = {"name": "mexican starter", "id": "PLmex",
+          "url": "https://www.youtube.com/playlist?list=PLmex"}
+
+    async def go():
+        async with Client(mcp) as c:
+            await c.call_tool("pond_add_batch", {
+                "source": "youtube", "playlist": pl,
+                "entries": [{"id": "aaa111", "title": "one",
+                             "artist": "A", "album": "Al"}]})
+            await c.call_tool("pond_add", {
+                "url": "https://www.youtube.com/playlist?list=PLmex",
+                "playlist": pl})
+
+    run(go())
+    assert fake.calls[-2] == ("POST", "/api/enqueue", {
+        "source": "youtube", "playlist": pl,
+        "entries": [{"id": "aaa111", "title": "one", "url": "",
+                     "album": "Al", "artist": "A"}]})
+    assert fake.calls[-1] == ("POST", "/api/enqueue", {
+        "playlist_url": "https://www.youtube.com/playlist?list=PLmex",
+        "playlist": pl})
