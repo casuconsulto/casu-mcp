@@ -164,7 +164,9 @@ for name, src, key in copies:
 # set, oz tapped build): twins live in the ransom/blog service
 # envs on cloudzy; installed blind box-to-box into this .env,
 # preserved across deploys, never printed. Wiki/dashboard/trackist
-# upstreams are public reads, no token.
+# upstreams are public reads, no token. TRACKIST_PROJECTS_* (Dec 23):
+# p-<id> backend agent token, twin in trackist-projects service env
+# on cloudzy; installed blind, preserved, never printed.
 # BOWNSER_API_BASE: api-host base shared by bouncer + tacitus
 # modules (default https://api.casuconsulto.click/bownser).
 # MCP_PASSCODE_HASH: legacy shared passcode hash (seeded Dec 11 from
@@ -185,7 +187,9 @@ preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "RANSOM_SERVICE_TOKEN", "RANSOM_API_BASE",
             "BLOG_WRITE_TOKEN", "BLOG_API_BASE",
             "WIKI_API_BASE", "DASHBOARD_API_BASE",
-            "TRACKIST_API_BASE"]
+            "TRACKIST_API_BASE",
+            "TRACKIST_PROJECTS_AGENT_TOKEN",
+            "TRACKIST_PROJECTS_API_BASE"]
 # elicit rename (Dec 22): carry RATIFY_* values to ELICIT_* blind;
 # an already-set ELICIT_* wins (post-flip deploys). Old names are
 # dropped below, not passed through.

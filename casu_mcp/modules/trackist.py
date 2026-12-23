@@ -1,7 +1,7 @@
 """Trackist module — web tracker library + xrns tools for agents.
 
 Endpoint: POST https://mcp.casuconsulto.click/trackist. Trackist
-has no backend yet: user projects are device-local (IndexedDB),
+library is public; user projects live on trackist-projects backend (p-<id>, dev/preview),
 server project storage is a reserved id namespace (p-<id>) with
 nothing behind it. So this module wraps what actually exists:
 
@@ -133,13 +133,17 @@ def _pattern_grid(root, pattern_index: int) -> dict:
 
 
 def build(client=None, tasks_client=None, clock=time.time,
-          fetch=None):
+          fetch=None, projects_client=None):
     """Return the trackist FastMCP instance (/trackist)."""
     client = client or PropertyClient(
         "TRACKIST_API_BASE", "https://trackist.casuconsulto.click")
     tasks_client = tasks_client or PropertyClient(
         "TASKS_API_BASE", "http://127.0.0.1:8005/tasks",
         "TASKS_BRIDGE_TOKEN", read_token_env="TASKS_READ_TOKEN")
+    projects_client = projects_client or PropertyClient(
+        "TRACKIST_PROJECTS_API_BASE",
+        "https://trackist-projects.dev.casuconsulto.click",
+        "TRACKIST_PROJECTS_AGENT_TOKEN")
     mcp = FastMCP("casu-trackist")
     cache = {"at": 0.0, "index": None}
 
@@ -242,6 +246,9 @@ def build(client=None, tasks_client=None, clock=time.time,
         "One library song's metadata by id from trackist_projects "
         "(or 'demo-xrns'). Read-only."))
     async def trackist_project_get(project_id: str) -> dict:
+        if (project_id or "").startswith("p-"):
+            return await projects_client.get(
+                "/api/projects/" + project_id)
         if not _ID.match(project_id or ""):
             return {"ok": False, "status": 400,
                     "error": "project_id must be a library id"}
@@ -324,17 +331,31 @@ def build(client=None, tasks_client=None, clock=time.time,
 
     @mcp.tool(description=(
         "Propose a pattern change as a NEW version for review. "
-        "Trackist has no server project storage, so this never "
-        "overwrites oz's grid: the proposal (pattern json + "
-        "rationale + target) lands as a review task, applying it "
-        "is manual until the p-<id> backend lands. Write (task)."))
+        "With project_id (p-<id>): lands a real proposal on the "
+        "trackist-projects backend, pending oz accept — never "
+        "overwrites the accepted grid, no mcp accept tool. "
+        "Without: lands as a review task. Write."))
     async def trackist_pattern_propose(
             title: str, pattern: dict,
             rationale: Optional[str] = None,
-            target: Optional[str] = None) -> dict:
+            target: Optional[str] = None,
+            project_id: Optional[str] = None) -> dict:
         if not (title or "").strip() or not isinstance(pattern, dict):
             return {"ok": False, "status": 400,
                     "error": "title and pattern object required"}
+        if project_id:
+            if not re.match(r"^p-[a-z0-9]{16,32}$", project_id):
+                return {"ok": False, "status": 400,
+                        "error": "project_id must be p-<id>"}
+            out = await projects_client.post(
+                "/api/projects/%s/proposals" % project_id,
+                {"title": title, "payload": pattern,
+                 "rationale": rationale or ""})
+            if isinstance(out, dict) and out.get("ok"):
+                out["note"] = ("real proposal landed on " + project_id
+                               + "; pending oz accept, current grid "
+                                 "untouched, no mcp accept tool")
+            return out
         import json as _json
         slug = re.sub(r"[^a-z0-9]+", "-",
                       title.lower()).strip("-")[:60]
@@ -362,5 +383,20 @@ def build(client=None, tasks_client=None, clock=time.time,
                             "untouched, applying is manual until "
                             "p-<id> backend lands"}
         return out
+
+    @mcp.tool(description=(
+        "Create a server-side trackist project from song/pattern "
+        "json (a song from a description). Returns p-<id> with "
+        "editor/player links. Song json: {title?, bpm?, tracks?, "
+        "patterns[], sequence?}; unknown fields round-trip. "
+        "Frontend p-<id> load is a named gap; api read by id is "
+        "truth until then. Write."))
+    async def trackist_project_create(
+            title: str, song: dict) -> dict:
+        if not (title or "").strip() or not isinstance(song, dict):
+            return {"ok": False, "status": 400,
+                    "error": "title and song object required"}
+        return await projects_client.post(
+            "/api/projects", {"title": title, "song": song})
 
     return mcp

@@ -179,11 +179,17 @@ def test_trackist_surface_and_xrns():
     import base64
     from casu_mcp.modules import trackist
     tasks = FakeClient(replies={"": {"ok": True, "id": "t9"}})
-    mcp = trackist.build(client=FakeClient(), tasks_client=tasks)
+    projects = FakeClient(replies={
+        "/api/projects": {"ok": True, "project": {"id": "p-0123456789abcdef"}},
+        "/api/projects/p-0123456789abcdef/proposals":
+            {"ok": True, "proposal": {"id": 1, "status": "pending"}}})
+    mcp = trackist.build(client=FakeClient(), tasks_client=tasks,
+                         projects_client=projects)
     assert tools_of(mcp) == [
         "trackist_projects", "trackist_project_get",
         "trackist_pattern_read", "trackist_validate",
-        "trackist_import_xrns", "trackist_pattern_propose"]
+        "trackist_import_xrns", "trackist_pattern_propose",
+        "trackist_project_create"]
     b64 = base64.b64encode(_xrns_bytes()).decode()
     out = call(mcp, "trackist_validate", {"xrns_base64": b64})
     assert out["valid"] is True
@@ -203,3 +209,11 @@ def test_trackist_surface_and_xrns():
                 "target": "demo-xrns"})
     assert out["ok"] is True
     assert tasks.calls[0][2]["id"] == "trackist-pattern-new-hats"
+    out = call(mcp, "trackist_project_create",
+               {"title": "phonk", "song": {"bpm": 140, "patterns": []}})
+    assert out["project"]["id"].startswith("p-")
+    out = call(mcp, "trackist_pattern_propose",
+               {"title": "bass", "pattern": {"pattern_index": 0, "pattern": {}},
+                "project_id": "p-0123456789abcdef"})
+    assert out["proposal"]["status"] == "pending"
+    assert "no mcp accept" in out["note"]
