@@ -29,6 +29,7 @@ def build(client=None, clock=time.time):
         "RANSOM_SERVICE_TOKEN", timeout=120.0)
     mcp = FastMCP("casu-ransom")
     hits = []
+    cache = {}  # path -> (at, payload); coverage is ~27s upstream
 
     def _rate_ok():
         now = clock()
@@ -37,6 +38,16 @@ def build(client=None, clock=time.time):
             return False
         hits.append(now)
         return True
+
+    async def _cached(path, ttl):
+        now = clock()
+        hit = cache.get(path)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+        out = await client.get(path)
+        if isinstance(out, dict) and out.get("ok") is not False:
+            cache[path] = (now, out)
+        return out
 
     @mcp.tool(description=(
         "Render text as an audio ransom note: words spliced from "
@@ -76,14 +87,14 @@ def build(client=None, clock=time.time):
         "corpus can say, top words, counts. Per-text unsayable "
         "words come back as skipped in ransom_render. Read-only."))
     async def ransom_coverage() -> dict:
-        return await client.get("/api/coverage")
+        return await _cached("/api/coverage", 3600.0)
 
     @mcp.tool(description=(
         "Artists in the corpus with ingested song counts. Pass "
         "artist (substring, case-insensitive) to get that "
         "artist's song titles. Read-only."))
     async def ransom_artists(artist: Optional[str] = None) -> dict:
-        out = await client.get("/api/corpus")
+        out = await _cached("/api/corpus", 3600.0)
         if not isinstance(out, dict) or "artists" not in out:
             return out
         if artist:
