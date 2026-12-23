@@ -41,6 +41,22 @@ venv/bin/pip install -q --upgrade pip
 venv/bin/pip install -q -r requirements.txt
 REMOTE_EOF
 
+echo "== vault agent token (blind install if present) =="
+# VAULT_AGENT_TOKEN (Dec 23, vault ratified): upstream bearer for the
+# vault module, twin minted by the vault service lane into
+# ~/.config/vault/agent-token on this VM. If present, stream it to a
+# mode-600 incoming file on the box (value never printed, never in
+# argv); the .env assembly below folds it in and deletes it. If
+# absent, any VAULT_AGENT_TOKEN already on the box is preserved by
+# the assembly; with neither, /vault deploys but upstream calls fail
+# until the token lands (live pending, named in the deploy report).
+if [ -s "$HOME/.config/vault/agent-token" ]; then
+  ssh -i "$KEY" "$BOX" 'umask 077; cat > /home/ubuntu/casu-mcp/.vault-agent-token.incoming' < "$HOME/.config/vault/agent-token"
+  echo "vault agent token present locally; installing blind"
+else
+  echo "vault agent token absent locally; preserving box value if any"
+fi
+
 echo "== .env (assembled on the box, nothing printed) =="
 ssh -i "$KEY" "$BOX" bash -s <<'REMOTE_EOF'
 set -euo pipefail
@@ -167,6 +183,13 @@ for name, src, key in copies:
 # upstreams are public reads, no token. TRACKIST_PROJECTS_* (Dec 23):
 # p-<id> backend agent token, twin in trackist-projects service env
 # on cloudzy; installed blind, preserved, never printed.
+# VAULT_AGENT_TOKEN + VAULT_API_BASE (Dec 23, vault ratified):
+# vault module upstream bearer + base (default
+# https://vault.dev.casuconsulto.click in the module). Token twin
+# is minted by the vault service lane to ~/.config/vault/agent-token
+# on the VM and installed blind by the step above (incoming file
+# folded in below, then deleted); preserved across deploys after
+# that, never printed. No pull/fill tool exists by design.
 # BOWNSER_API_BASE: api-host base shared by bouncer + tacitus
 # modules (default https://api.casuconsulto.click/bownser).
 # MCP_PASSCODE_HASH: legacy shared passcode hash (seeded Dec 11 from
@@ -189,7 +212,8 @@ preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "WIKI_API_BASE", "DASHBOARD_API_BASE",
             "TRACKIST_API_BASE",
             "TRACKIST_PROJECTS_AGENT_TOKEN",
-            "TRACKIST_PROJECTS_API_BASE"]
+            "TRACKIST_PROJECTS_API_BASE",
+            "VAULT_AGENT_TOKEN", "VAULT_API_BASE"]
 # elicit rename (Dec 22): carry RATIFY_* values to ELICIT_* blind;
 # an already-set ELICIT_* wins (post-flip deploys). Old names are
 # dropped below, not passed through.
@@ -197,6 +221,15 @@ for _new, _old in (("ELICIT_AGENT_TOKEN", "RATIFY_AGENT_TOKEN"),
                    ("ELICIT_API_BASE", "RATIFY_API_BASE")):
     if not existing.get(_new) and existing.get(_old):
         existing[_new] = existing[_old]
+# vault token blind install: a freshly streamed token wins over the
+# preserved box value; the incoming file is deleted either way.
+_vault_incoming = "/home/ubuntu/casu-mcp/.vault-agent-token.incoming"
+if os.path.exists(_vault_incoming):
+    _vault_token = open(_vault_incoming).read().strip()
+    os.unlink(_vault_incoming)
+    if _vault_token:
+        existing["VAULT_AGENT_TOKEN"] = _vault_token
+        print("vault agent token installed blind")
 for name in preserve:
     if existing.get(name):
         lines.append("%s=%s" % (name, existing[name]))
@@ -267,5 +300,5 @@ echo "== smoke test (loopback on box; public needs DNS) =="
 # push subscribe smoke uses the P-256 generator point as a shape-valid
 # p256dh (public constant, not a real subscription) + a bad code, so
 # it must 404 without storing anything.
-ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s http://127.0.0.1:8007/.well-known/oauth-authorization-server; echo; curl -s http://127.0.0.1:8007/.well-known/oauth-protected-resource; echo; curl -s -o /dev/null -w "relay agent route, wrong key: %{http_code}\n" -H "authorization: Bearer wrong" "http://127.0.0.1:8007/local-agent/relay/v1/revocations?node_id=smoke"; curl -s -o /dev/null -w "relay page route, unknown id: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/proposals/req-smoke-none; curl -s -o /dev/null -w "relay push vapid-public-key: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/push/vapid-public-key; curl -s -o /dev/null -w "relay push subscribe, bad code: %{http_code}\n" -X POST http://127.0.0.1:8007/local-agent/relay/v1/page/push/subscribe -H "content-type: application/json" -d "{\"code\":\"smoke-bad-code\",\"subscription\":{\"endpoint\":\"https://push.example.test/smoke\",\"keys\":{\"p256dh\":\"BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\",\"auth\":\"AAAAAAAAAAAAAAAAAAAAAA\"}}}"; curl -s -o /dev/null -w "relay push code, wrong key: %{http_code}\n" -X POST -H "authorization: Bearer wrong" -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/local-agent/relay/v1/push/code; curl -s -o /dev/null -w "deck cards list, unauthenticated: %{http_code}\n" http://127.0.0.1:8007/deck-cards/v1/cards; curl -s -o /dev/null -w "deck live post, unknown id: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/deck-cards/v1/cards/smoke-unknown/live; curl -s -o /dev/null -w "card bus list, unauthenticated: %{http_code}\n" http://127.0.0.1:8007/cards/v1/cards; curl -s -o /dev/null -w "card bus global policy, unauthenticated: %{http_code}\n" http://127.0.0.1:8007/cards/v1/policy/global; curl -s -o /dev/null -w "card bus stream, unauthenticated: %{http_code}\n" "http://127.0.0.1:8007/cards/v1/stream?wait=0"; curl -s -o /dev/null -w "unauthenticated /local: %{http_code}\n" -X POST http://127.0.0.1:8007/local -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s -o /dev/null -w "deck passkey login options: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/deck-cards/v1/passkey/login/options; curl -s -o /dev/null -w "deck passkey subscribe options: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/deck-cards/v1/passkey/subscribe/options; curl -s -o /dev/null -w "deck passkey legacy challenge: %{http_code}\n" -X POST -H "content-type: application/json" -d "{\"purpose\":\"login\"}" http://127.0.0.1:8007/deck-cards/v1/passkey/challenge; curl -s -o /dev/null -w "oauth passkey login options, no params: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/authorize/passkey/login/options; curl -s -o /dev/null -w "minter passkey login options: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/token-minter/passkey/login/options; curl -s -o /dev/null -w "relay intents, wrong key: %{http_code}\n" -H "authorization: Bearer smoke-wrong-key" http://127.0.0.1:8007/local-agent/relay/v1/intents'
+ssh -i "$KEY" "$BOX" 'curl -s http://127.0.0.1:8007/healthz; echo; curl -s -o /dev/null -w "unauthenticated /tasks: %{http_code}\n" -X POST http://127.0.0.1:8007/tasks -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s http://127.0.0.1:8007/.well-known/oauth-authorization-server; echo; curl -s http://127.0.0.1:8007/.well-known/oauth-protected-resource; echo; curl -s -o /dev/null -w "relay agent route, wrong key: %{http_code}\n" -H "authorization: Bearer wrong" "http://127.0.0.1:8007/local-agent/relay/v1/revocations?node_id=smoke"; curl -s -o /dev/null -w "relay page route, unknown id: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/proposals/req-smoke-none; curl -s -o /dev/null -w "relay push vapid-public-key: %{http_code}\n" http://127.0.0.1:8007/local-agent/relay/v1/page/push/vapid-public-key; curl -s -o /dev/null -w "relay push subscribe, bad code: %{http_code}\n" -X POST http://127.0.0.1:8007/local-agent/relay/v1/page/push/subscribe -H "content-type: application/json" -d "{\"code\":\"smoke-bad-code\",\"subscription\":{\"endpoint\":\"https://push.example.test/smoke\",\"keys\":{\"p256dh\":\"BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\",\"auth\":\"AAAAAAAAAAAAAAAAAAAAAA\"}}}"; curl -s -o /dev/null -w "relay push code, wrong key: %{http_code}\n" -X POST -H "authorization: Bearer wrong" -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/local-agent/relay/v1/push/code; curl -s -o /dev/null -w "deck cards list, unauthenticated: %{http_code}\n" http://127.0.0.1:8007/deck-cards/v1/cards; curl -s -o /dev/null -w "deck live post, unknown id: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/deck-cards/v1/cards/smoke-unknown/live; curl -s -o /dev/null -w "card bus list, unauthenticated: %{http_code}\n" http://127.0.0.1:8007/cards/v1/cards; curl -s -o /dev/null -w "card bus global policy, unauthenticated: %{http_code}\n" http://127.0.0.1:8007/cards/v1/policy/global; curl -s -o /dev/null -w "card bus stream, unauthenticated: %{http_code}\n" "http://127.0.0.1:8007/cards/v1/stream?wait=0"; curl -s -o /dev/null -w "unauthenticated /vault: %{http_code}\n" -X POST http://127.0.0.1:8007/vault -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s -o /dev/null -w "unauthenticated /local: %{http_code}\n" -X POST http://127.0.0.1:8007/local -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"; curl -s -o /dev/null -w "deck passkey login options: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/deck-cards/v1/passkey/login/options; curl -s -o /dev/null -w "deck passkey subscribe options: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/deck-cards/v1/passkey/subscribe/options; curl -s -o /dev/null -w "deck passkey legacy challenge: %{http_code}\n" -X POST -H "content-type: application/json" -d "{\"purpose\":\"login\"}" http://127.0.0.1:8007/deck-cards/v1/passkey/challenge; curl -s -o /dev/null -w "oauth passkey login options, no params: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/authorize/passkey/login/options; curl -s -o /dev/null -w "minter passkey login options: %{http_code}\n" -X POST -H "content-type: application/json" -d "{}" http://127.0.0.1:8007/token-minter/passkey/login/options; curl -s -o /dev/null -w "relay intents, wrong key: %{http_code}\n" -H "authorization: Bearer smoke-wrong-key" http://127.0.0.1:8007/local-agent/relay/v1/intents'
 echo "deploy done"

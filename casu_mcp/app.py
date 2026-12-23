@@ -22,7 +22,7 @@ from . import (approval_ledger, card_bus, deck_cards, local_intents,
 from .auth import BearerAuthMiddleware
 from .modules import (blog, bouncer, cads, casu, dashboard, discord,
                       gigglebitch, kinesys, local, player, pond,
-                      elicit, ransom, tacitus, tasks, trackist, up, wiki)
+                      elicit, ransom, tacitus, tasks, trackist, up, vault, wiki)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -47,6 +47,7 @@ PROPERTIES = {
     "blog": blog.build,
     "dashboard": dashboard.build,
     "trackist": trackist.build,
+    "vault": vault.build,
 }
 
 LANDING = """<!doctype html>
@@ -100,6 +101,7 @@ patch, check, dispatch, history. never delete.</p>
 <p><code>POST /blog</code> — published posts read; draft creation only, no publish tool.</p>
 <p><code>POST /dashboard</code> — read-only status/today from the public view payload. no push tool by design.</p>
 <p><code>POST /trackist</code> — library search, xrns validate/pattern-read/import-json; pattern proposals land as review tasks, no server grid to overwrite, no server audio render.</p>
+<p><code>POST /vault</code> — secret requests oz fills via a one-time link, sealed to the recipient key. metadata only here: no pull, no fill, secrets never enter chat.</p>
 <p><code>POST /discord</code> — admin tools for oz's discord servers: channels, roles, messages, threads, invites, moderation, declarative structure apply (dry-run first).</p>
 <p class="mut">more properties register here as modules (
 up-service, kinesys, gigglebitch, retention-pond — all live). each wraps its
