@@ -59,7 +59,7 @@ def build(client=None):
         "tool — the recipient retrieves/decrypts outside MCP, and "
         "secret values never enter chat. Write."))
     async def vault_request(
-            name: str, purpose: str, fields: List[dict], scope: str,
+            name: str, purpose: str, fields: List[dict], scope: dict,
             recipient: str, recipient_pubkey_spki_b64: str,
             expires_hours: Optional[float] = None) -> dict:
         if not fields or not all(
