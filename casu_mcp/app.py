@@ -20,9 +20,9 @@ from starlette.routing import Route
 from . import (approval_ledger, card_bus, deck_cards, local_intents,
                oauth, relay, token_minter)
 from .auth import BearerAuthMiddleware
-from .modules import (bouncer, cads, casu, discord, gigglebitch,
-                      kinesys, local, player, pond, elicit, tacitus,
-                      tasks, up)
+from .modules import (blog, bouncer, cads, casu, dashboard, discord,
+                      gigglebitch, kinesys, local, player, pond,
+                      elicit, ransom, tacitus, tasks, trackist, up, wiki)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -42,6 +42,11 @@ PROPERTIES = {
     "local": local.build,
     "elicit": elicit.build,
     "casu": casu.build,
+    "ransom": ransom.build,
+    "wiki": wiki.build,
+    "blog": blog.build,
+    "dashboard": dashboard.build,
+    "trackist": trackist.build,
 }
 
 LANDING = """<!doctype html>
@@ -90,6 +95,11 @@ patch, check, dispatch, history. never delete.</p>
 <p><code>POST /local</code> — local-agent proposal intents: queue an exact exec/ssh proposal intent at the api silently (no creation notification — queued + signable was a double buzz, killed dec 18), laptop claims it outbound and posts the signable proposal; only that signable proposal notifies oz (phone + deck) for his passkey signature. laptop asleep = silence until claim; status via local_proposal_status. issues nothing by itself.</p>
 <p><code>POST /elicit</code> — oz feedback sessions: create a session of items, oz taps verdicts in the elicit ui, agent reads results. responses are oz's; no answering on his behalf.</p>
 <p><code>POST /casu</code> — casu itself for other agents: status, doctor, explain, where, spec list/show/search/doctor, elicit list/create/results, dns, rag search, mcp inventory. read-mostly; only write is elicit create.</p>
+<p><code>POST /ransom</code> — audio ransom note renders, corpus coverage, artists. service-token upstream, rate-capped; wav urls are not public.</p>
+<p><code>POST /wiki</code> — living wiki index search + entry read; propose lands a review task, never a direct wiki write.</p>
+<p><code>POST /blog</code> — published posts read; draft creation only, no publish tool.</p>
+<p><code>POST /dashboard</code> — read-only status/today from the public view payload. no push tool by design.</p>
+<p><code>POST /trackist</code> — library search, xrns validate/pattern-read/import-json; pattern proposals land as review tasks, no server grid to overwrite, no server audio render.</p>
 <p><code>POST /discord</code> — admin tools for oz's discord servers: channels, roles, messages, threads, invites, moderation, declarative structure apply (dry-run first).</p>
 <p class="mut">more properties register here as modules (
 up-service, kinesys, gigglebitch, retention-pond — all live). each wraps its

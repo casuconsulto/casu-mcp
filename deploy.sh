@@ -160,6 +160,11 @@ for name, src, key in copies:
 # the upstream service env, installed blind. The assembly below
 # migrates RATIFY_* values to ELICIT_* blind (values never printed)
 # and drops the old names, so the installed token survives rename.
+# RANSOM_SERVICE_TOKEN + BLOG_WRITE_TOKEN (Dec 23, trimmed mcp
+# set, oz tapped build): twins live in the ransom/blog service
+# envs on cloudzy; installed blind box-to-box into this .env,
+# preserved across deploys, never printed. Wiki/dashboard/trackist
+# upstreams are public reads, no token.
 # BOWNSER_API_BASE: api-host base shared by bouncer + tacitus
 # modules (default https://api.casuconsulto.click/bownser).
 # MCP_PASSCODE_HASH: legacy shared passcode hash (seeded Dec 11 from
@@ -176,7 +181,11 @@ preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "MINTER_PASSCODE_HASH",
             "BOUNCER_MCP_TOKEN", "DISCORD_ADMIN_HMAC_SECRET", "DISCORD_ADMIN_BASE",
             "TACITUS_BOWNSER_TOKEN", "BOWNSER_API_BASE", "INDEXER_TOKEN",
-            "ELICIT_AGENT_TOKEN", "ELICIT_API_BASE"]
+            "ELICIT_AGENT_TOKEN", "ELICIT_API_BASE",
+            "RANSOM_SERVICE_TOKEN", "RANSOM_API_BASE",
+            "BLOG_WRITE_TOKEN", "BLOG_API_BASE",
+            "WIKI_API_BASE", "DASHBOARD_API_BASE",
+            "TRACKIST_API_BASE"]
 # elicit rename (Dec 22): carry RATIFY_* values to ELICIT_* blind;
 # an already-set ELICIT_* wins (post-flip deploys). Old names are
 # dropped below, not passed through.
