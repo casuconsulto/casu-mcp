@@ -75,12 +75,12 @@ def test_request_round_trip_keeps_fill_url():
     mcp = vault.build(client=fake)
     result = call(mcp, "vault_request", {
         "name": "example api key", "purpose": "wire the thing",
-        "fields": FIELDS, "scope": "example service only",
+        "fields": FIELDS, "scope": {"service": "example"},
         "recipient": "example-service",
         "recipient_pubkey_spki_b64": "UFVCTElL"})
     assert fake.calls == [("POST", "/api/requests", {
         "name": "example api key", "purpose": "wire the thing",
-        "fields": FIELDS, "scope": "example service only",
+        "fields": FIELDS, "scope": {"service": "example"},
         "recipient": "example-service",
         "recipient_pubkey_spki_b64": "UFVCTElL"})]
     # fill_url is the one deliberate exception: oz needs the link.
@@ -91,7 +91,7 @@ def test_request_expires_hours_passed_through():
     fake = FakeClient()
     mcp = vault.build(client=fake)
     call(mcp, "vault_request", {
-        "name": "n", "purpose": "p", "fields": FIELDS, "scope": "s",
+        "name": "n", "purpose": "p", "fields": FIELDS, "scope": {"service": "s"},
         "recipient": "r", "recipient_pubkey_spki_b64": "UFVCTElL",
         "expires_hours": 24})
     assert fake.calls[0][2]["expires_hours"] == 24
@@ -102,7 +102,7 @@ def test_bad_fields_rejected_without_upstream_call():
     mcp = vault.build(client=fake)
     result = call(mcp, "vault_request", {
         "name": "n", "purpose": "p", "fields": [{"label": "x"}],
-        "scope": "s", "recipient": "r",
+        "scope": {"service": "s"}, "recipient": "r",
         "recipient_pubkey_spki_b64": "UFVCTElL"})
     assert fake.calls == []
     assert "fields" in str(result)
