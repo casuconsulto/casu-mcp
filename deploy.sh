@@ -152,9 +152,14 @@ for name, src, key in copies:
 # BOUNCER_MCP_TOKEN (Dec 11; repointed Dec 16 vercel-exit):
 # dedicated bearer the bownser daemon api accepts for casu-mcp
 # (acts as oz); twin is BOWNSER_MCP_TOKEN in the daemon .env.
-# RATIFY_AGENT_TOKEN + RATIFY_API_BASE (Dec 22): ratify module
-# upstream bearer + base (dev host until prod flip); token twin is
-# RATIFY_AGENT_TOKEN in the ratify service env, installed blind.
+# ELICIT_AGENT_TOKEN + ELICIT_API_BASE (Dec 22, renamed from
+# RATIFY_* same night, oz: "call it elicit"): elicit module upstream
+# bearer + base (still the pre-rename dev host
+# ratify.dev.casuconsulto.click until the service-side rename/prod
+# flip repoints ELICIT_API_BASE); token twin is the agent token in
+# the upstream service env, installed blind. The assembly below
+# migrates RATIFY_* values to ELICIT_* blind (values never printed)
+# and drops the old names, so the installed token survives rename.
 # BOWNSER_API_BASE: api-host base shared by bouncer + tacitus
 # modules (default https://api.casuconsulto.click/bownser).
 # MCP_PASSCODE_HASH: legacy shared passcode hash (seeded Dec 11 from
@@ -171,7 +176,14 @@ preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "MINTER_PASSCODE_HASH",
             "BOUNCER_MCP_TOKEN", "DISCORD_ADMIN_HMAC_SECRET", "DISCORD_ADMIN_BASE",
             "TACITUS_BOWNSER_TOKEN", "BOWNSER_API_BASE", "INDEXER_TOKEN",
-            "RATIFY_AGENT_TOKEN", "RATIFY_API_BASE"]
+            "ELICIT_AGENT_TOKEN", "ELICIT_API_BASE"]
+# elicit rename (Dec 22): carry RATIFY_* values to ELICIT_* blind;
+# an already-set ELICIT_* wins (post-flip deploys). Old names are
+# dropped below, not passed through.
+for _new, _old in (("ELICIT_AGENT_TOKEN", "RATIFY_AGENT_TOKEN"),
+                   ("ELICIT_API_BASE", "RATIFY_API_BASE")):
+    if not existing.get(_new) and existing.get(_old):
+        existing[_new] = existing[_old]
 for name in preserve:
     if existing.get(name):
         lines.append("%s=%s" % (name, existing[name]))
@@ -184,7 +196,7 @@ known = {"MCP_BEARER_TOKEN", "LOCAL_AGENT_RELAY_KEY",
          "VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "VAPID_SUBJECT"} | {c[0] for c in copies} | set(preserve)
 # dec 16 vercel-exit: BOUNCER_API_BASE pointed at hardchats
 # vercel; nothing reads it now, drop it instead of passing through.
-drop = {"BOUNCER_API_BASE"}
+drop = {"BOUNCER_API_BASE", "RATIFY_AGENT_TOKEN", "RATIFY_API_BASE"}
 for k, v in existing.items():
     if k not in known and k not in drop:
         lines.append("%s=%s" % (k, v))

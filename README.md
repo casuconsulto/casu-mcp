@@ -28,7 +28,7 @@ relay and card-bus contracts, deployment history — is preserved in
   preset tools, read/validate only), `/pond` (video download queue),
   `/bouncer` and `/tacitus` (irc presence for the author and for his
   ai assistant respectively), `/discord` (discord server admin), and
-  `/ratify` (oz feedback sessions: create, list, results, close),
+  `/elicit` (oz feedback sessions: create, list, results, close),
   `/local` (proposing commands for the author's laptop, which the
   laptop claims and the author approves by passkey — this service
   issues nothing by itself).

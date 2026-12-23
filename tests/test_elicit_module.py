@@ -1,9 +1,9 @@
-"""Ratify module tests against a fake upstream client (no network)."""
+"""Elicit module tests against a fake upstream client (no network)."""
 import asyncio
 
 from fastmcp import Client
 
-from casu_mcp.modules import ratify
+from casu_mcp.modules import elicit
 
 
 class FakeClient:
@@ -19,9 +19,9 @@ class FakeClient:
         return {"ok": True, "session": {"id": "x"}}
 
 
-EXPECTED = ["ratify_create_session", "ratify_list_sessions",
-            "ratify_get_session", "ratify_results",
-            "ratify_close_session", "ratify_reopen_session"]
+EXPECTED = ["elicit_create_session", "elicit_list_sessions",
+            "elicit_get_session", "elicit_results",
+            "elicit_close_session", "elicit_reopen_session"]
 
 
 def run(coro):
@@ -31,7 +31,7 @@ def run(coro):
 
 def test_tool_surface_no_answer_no_done():
     fake = FakeClient()
-    mcp = ratify.build(client=fake)
+    mcp = elicit.build(client=fake)
 
     async def go():
         async with Client(mcp) as c:
@@ -46,24 +46,24 @@ def test_tool_surface_no_answer_no_done():
 
 def test_round_trip_calls():
     fake = FakeClient()
-    mcp = ratify.build(client=fake)
+    mcp = elicit.build(client=fake)
 
     async def go():
         async with Client(mcp) as c:
-            await c.call_tool("ratify_create_session", {
+            await c.call_tool("elicit_create_session", {
                 "session_title": "t", "id": "scratch-x",
                 "decision_rule": "2+/3 = go",
                 "items": [{"kind": "pairwise",
                            "payload": {"prompt": "p",
                                        "a": "1", "b": "2"}}]})
-            await c.call_tool("ratify_list_sessions", {})
-            await c.call_tool("ratify_get_session",
+            await c.call_tool("elicit_list_sessions", {})
+            await c.call_tool("elicit_get_session",
                               {"session_id": "scratch-x"})
-            await c.call_tool("ratify_results",
+            await c.call_tool("elicit_results",
                               {"session_id": "scratch-x"})
-            await c.call_tool("ratify_close_session",
+            await c.call_tool("elicit_close_session",
                               {"session_id": "scratch-x"})
-            await c.call_tool("ratify_reopen_session",
+            await c.call_tool("elicit_reopen_session",
                               {"session_id": "scratch-x"})
 
     run(go())
@@ -84,12 +84,12 @@ def test_round_trip_calls():
 
 def test_bad_slug_rejected_without_upstream_call():
     fake = FakeClient()
-    mcp = ratify.build(client=fake)
+    mcp = elicit.build(client=fake)
 
     async def go():
         async with Client(mcp) as c:
             return await c.call_tool(
-                "ratify_results", {"session_id": "../etc"})
+                "elicit_results", {"session_id": "../etc"})
 
     result = run(go())
     assert fake.calls == []
