@@ -29,7 +29,7 @@ relay and card-bus contracts, deployment history — is preserved in
   `/bouncer` and `/tacitus` (irc presence for the author and for his
   ai assistant respectively), `/discord` (discord server admin), and
   `/elicit` (oz feedback sessions: create, list, results, close),
-  `/local` (proposing commands for the author's laptop, which the
+  `/casu` (casu itself for other agents: status/doctor/explain/where/spec/elicit/dns/rag/mcp inventory, read-mostly, only write elicit create), `/local` (proposing commands for the author's laptop, which the
   laptop claims and the author approves by passkey — this service
   issues nothing by itself).
 - **authentication**: the server is its own oauth2 authorization

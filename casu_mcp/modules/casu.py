@@ -1,0 +1,344 @@
+"""Casu module — casu itself as an mcp layer (oz 2026-12-23).
+
+Endpoint: POST https://mcp.casuconsulto.click/casu. casu is
+almost entirely for tacitus; this is the door for other agents
+(mcp tools are not tacitus-only). Thin adapter, allowlisted
+verbs only, no shell passthrough: the casu cli runs on the vm,
+so tools read the surfaces casu publishes — registry/doctor
+payload (vm-computed hourly, generated_at labeled), kb + specs
+from their public github repos, elicit api with its server-side
+token. Only write: casu_elicit_create. casu_spec_new is
+deliberately excluded: scaffold writes to the specs repo and
+the box has no specs checkout or push credentials. Answers and
+done in elicit are oz's — no respond/done tool.
+"""
+import asyncio
+import os
+import re
+import time
+from typing import List, Optional
+
+import httpx
+from fastmcp import FastMCP
+
+from ..clients import PropertyClient
+
+REGISTRY_DOCTOR = "https://api.casuconsulto.click/casu/registry-doctor.json"
+GH = "https://api.github.com/repos/casuconsulto/{repo}/git/trees/main?recursive=1"
+RAW = "https://raw.githubusercontent.com/casuconsulto/{repo}/main/{path}"
+_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_cache = {}
+
+
+async def _fetch(url, method="GET", body=None, headers=None):
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as c:
+            r = await c.request(method, url, json=body,
+                                headers=headers or {})
+    except httpx.HTTPError as exc:
+        return {"ok": False, "status": 0,
+                "error": "unreachable: %s" % exc.__class__.__name__}
+    try:
+        data = r.json()
+    except ValueError:
+        data = {"raw": r.text[:8000]}
+    if r.status_code >= 400:
+        if isinstance(data, dict):
+            data.setdefault("ok", False)
+            data["status"] = r.status_code
+            return data
+        return {"ok": False, "status": r.status_code, "error": data}
+    return data
+
+
+async def _text(fetch, url):
+    d = await fetch(url)
+    return d.get("raw") if isinstance(d, dict) else None
+
+
+async def _corpus(fetch, repo, prefix):
+    """{path: text} for markdown under prefix, cached 5 min."""
+    key = (repo, prefix)
+    hit = _cache.get(key)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    tree = await fetch(GH.format(repo=repo))
+    paths = [t["path"] for t in tree.get("tree", [])
+             if t["path"].startswith(prefix)
+             and t["path"].endswith(".md")] \
+        if isinstance(tree, dict) else []
+    texts = await asyncio.gather(*[
+        _text(fetch, RAW.format(repo=repo, path=p)) for p in paths])
+    out = {p: t for p, t in zip(paths, texts) if t}
+    _cache[key] = (time.time(), out)
+    return out
+
+
+def _grep(corpus, query, limit=10):
+    q = query.lower()
+    hits = []
+    for path, text in sorted(corpus.items()):
+        for i, line in enumerate(text.splitlines(), 1):
+            if q in line.lower():
+                hits.append({"path": path, "line": i,
+                             "excerpt": line.strip()[:200]})
+                break
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def build(client=None, fetch=None):
+    """Return the casu FastMCP instance (mounted at /casu)."""
+    fetch = fetch or _fetch
+    elicit = client or PropertyClient(
+        "ELICIT_API_BASE", "https://elicit.casuconsulto.click",
+        "ELICIT_AGENT_TOKEN")
+    mcp = FastMCP("casu")
+
+    async def _rd():
+        return await fetch(os.environ.get(
+            "CASU_REGISTRY_DOCTOR_URL", REGISTRY_DOCTOR))
+
+    @mcp.tool(description=(
+        "casu status: registry counts by type/tier + doctor debt "
+        "ledger summary. Vm-computed hourly; generated_at and "
+        "staleness are labeled in the payload — check them before "
+        "calling anything current. Read-only."))
+    async def casu_status() -> dict:
+        d = await _rd()
+        if d.get("ok") is False:
+            return d
+        return {"generated_at": d.get("generated_at"),
+                "age_seconds": d.get("age_seconds"),
+                "stale": d.get("stale"), "source": d.get("source"),
+                "status": d.get("status"),
+                "debt": (d.get("doctor") or {}).get("debt")}
+
+    @mcp.tool(description=(
+        "casu doctor: debt ledger by kind with deadlines, plus "
+        "dns/spec/elicit flag sections when published. "
+        "generated_at labeled; hourly vm publish. Read-only."))
+    async def casu_doctor() -> dict:
+        d = await _rd()
+        if d.get("ok") is False:
+            return d
+        doc = d.get("doctor") or {}
+        return {"generated_at": d.get("generated_at"),
+                "age_seconds": d.get("age_seconds"),
+                "stale": d.get("stale"), "projects": doc.get("projects"),
+                "ledger": doc.get("ledger"), "dns": d.get("dns"),
+                "spec_flags": (doc.get("spec") or {}).get("flags"),
+                "elicit_flags": (doc.get("elicit") or {}).get("flags")}
+
+    @mcp.tool(description=(
+        "Explain a casu topic: kb/<topic>.md from the casu repo "
+        "(dns, deploy, mcp, elicit, spec, taxonomy, ...). Unknown "
+        "topic returns the topic list. Read-only."))
+    async def casu_explain(topic: str) -> dict:
+        if not _SLUG.match(topic or ""):
+            return {"ok": False, "status": 400,
+                    "error": "topic must be a slug"}
+        kb = await _corpus(fetch, "casu", "kb/")
+        path = "kb/%s.md" % topic
+        if path in kb:
+            return {"topic": topic, "path": path, "text": kb[path]}
+        return {"ok": False, "error": "unknown topic %s" % topic,
+                "topics": sorted(p[3:-3] for p in kb
+                                 if "/" not in p[3:])}
+
+    @mcp.tool(description=(
+        "Where a project lives: registry entry (type, tier, "
+        "hosting, canonical/preview host, source dir, doctor "
+        "flags) by name or host substring. Read-only."))
+    async def casu_where(project: str) -> dict:
+        d = await _rd()
+        if d.get("ok") is False:
+            return d
+        q = (project or "").lower()
+        items = (d.get("doctor") or {}).get("items") or []
+        hits = [i for i in items
+                if q in (i.get("name") or "").lower()
+                or q in (i.get("canonical_host") or "").lower()
+                or q in (i.get("preview_host") or "").lower()]
+        return {"generated_at": d.get("generated_at"),
+                "matches": hits[:10]}
+
+    async def _specs():
+        return await _corpus(fetch, "specs", "")
+
+    def _spec_rows(corpus):
+        rows = []
+        for path, text in sorted(corpus.items()):
+            if "/" in path or path == "README.md":
+                continue
+            title = next((l[2:].strip() for l in text.splitlines()
+                          if l.startswith("# ")), path[:-3])
+            status = next((l.split(":", 1)[1].strip()
+                           for l in text.splitlines()[:6]
+                           if l.lower().startswith("status:")), None)
+            rows.append({"slug": path[:-3], "title": title,
+                         "status": status,
+                         "twin": "provenance/%s.provenance.md"
+                                 % path[:-3] in corpus})
+        return rows
+
+    @mcp.tool(description=(
+        "List specs in the specs repo: slug, title, status, "
+        "provenance-twin presence. Read-only."))
+    async def casu_spec_list(status: Optional[str] = None) -> dict:
+        rows = _spec_rows(await _specs())
+        if status:
+            rows = [r for r in rows if r["status"] == status]
+        return {"specs": rows, "count": len(rows)}
+
+    @mcp.tool(description=(
+        "One spec body by slug (specification only; provenance "
+        "lives in its twin, provenance=true reads that instead). "
+        "Read-only."))
+    async def casu_spec_show(slug: str,
+                             provenance: bool = False) -> dict:
+        if not _SLUG.match(slug or ""):
+            return {"ok": False, "status": 400,
+                    "error": "slug must be a slug"}
+        corpus = await _specs()
+        path = ("provenance/%s.provenance.md" % slug if provenance
+                else "%s.md" % slug)
+        if path not in corpus:
+            return {"ok": False, "error": "no spec %s" % path,
+                    "slugs": [r["slug"] for r in _spec_rows(corpus)]}
+        return {"slug": slug, "path": path, "text": corpus[path]}
+
+    @mcp.tool(description=(
+        "Grep spec bodies + provenance twins for a query "
+        "(labeled grep; specs are not in the rag corpus yet). "
+        "Read-only."))
+    async def casu_spec_search(query: str) -> dict:
+        return {"query": query, "method": "grep",
+                "hits": _grep(await _specs(), query)}
+
+    @mcp.tool(description=(
+        "Spec doctor: missing provenance twins, verbatim-quote "
+        "blocks in bodies, missing status lines. Flags name "
+        "slug+line, never block. Read-only."))
+    async def casu_spec_doctor() -> dict:
+        corpus = await _specs()
+        flags = []
+        for row in _spec_rows(corpus):
+            slug = row["slug"]
+            if not row["twin"]:
+                flags.append({"kind": "spec-missing-twin", "slug": slug})
+            if not row["status"]:
+                flags.append({"kind": "spec-missing-status",
+                              "slug": slug})
+            for i, line in enumerate(
+                    corpus[slug + ".md"].splitlines(), 1):
+                if line.startswith(">") and "oz" in line.lower():
+                    flags.append({"kind": "spec-verbatim-quote",
+                                  "slug": slug, "line": i})
+                    break
+        return {"specs": len(_spec_rows(corpus)), "flags": flags,
+                "flag_count": len(flags)}
+
+    @mcp.tool(description=(
+        "List elicit feedback sessions with status + progress. "
+        "Same data as /elicit elicit_list_sessions. Read-only."))
+    async def casu_elicit_list() -> dict:
+        return await elicit.get("/api/sessions")
+
+    @mcp.tool(description=(
+        "Create an elicit feedback session for oz (the one write "
+        "on this endpoint): title, items [{kind,payload}], "
+        "purpose/created_by/decision_rule/id optional. Sealed "
+        "mappings never go in items. Give oz the session url; "
+        "answers and done are his. Write."))
+    async def casu_elicit_create(
+            title: str, items: List[dict],
+            purpose: Optional[str] = None,
+            created_by: Optional[str] = None,
+            decision_rule: Optional[str] = None,
+            id: Optional[str] = None) -> dict:
+        if id is not None and not _SLUG.match(id):
+            return {"ok": False, "status": 400,
+                    "error": "id must be a slug"}
+        body = {"title": title, "items": items}
+        for k, v in (("purpose", purpose), ("created_by", created_by),
+                     ("decision_rule", decision_rule), ("id", id)):
+            if v is not None:
+                body[k] = v
+        return await elicit.post("/api/sessions", body)
+
+    @mcp.tool(description=(
+        "Compact elicit results for a session: per-item verdicts, "
+        "counts, progress. Read after oz says done. Read-only."))
+    async def casu_elicit_results(session_id: str) -> dict:
+        if not _SLUG.match(session_id or ""):
+            return {"ok": False, "status": 400,
+                    "error": "session_id must be a slug"}
+        return await elicit.get(
+            "/api/sessions/%s/results" % session_id)
+
+    @mcp.tool(description=(
+        "DNS state from the published doctor payload: "
+        "provisioning, expected-vs-observed flags by host. "
+        "Record list needs the porkbun key provisioned; "
+        "unprovisioned is named, never faked. Read-only."))
+    async def casu_dns_list() -> dict:
+        d = await _rd()
+        if d.get("ok") is False:
+            return d
+        return {"generated_at": d.get("generated_at"),
+                "dns": d.get("dns")}
+
+    @mcp.tool(description=(
+        "DNS doctor flags only: unprovisioned, canonical "
+        "NXDOMAIN, missing/conflict by name. Read-only."))
+    async def casu_dns_doctor() -> dict:
+        d = await _rd()
+        if d.get("ok") is False:
+            return d
+        dns = d.get("dns") or {}
+        return {"generated_at": d.get("generated_at"),
+                "provisioned": dns.get("provisioned"),
+                "flags": dns.get("flags")}
+
+    @mcp.tool(description=(
+        "Search casu knowledge: grep over kb + specs public "
+        "corpora, labeled grep — the rag index (embeddings, "
+        "wiki corpus) lives on the vm and is not reachable from "
+        "here yet. Read-only."))
+    async def casu_rag_search(query: str) -> dict:
+        kb = await _corpus(fetch, "casu", "kb/")
+        specs = await _specs()
+        return {"query": query, "method": "grep-kb+specs",
+                "note": "rag index vm-local, not exposed yet",
+                "hits": _grep(kb, query) + _grep(specs, query)}
+
+    @mcp.tool(description=(
+        "Enumerate mcp sources: casu-mcp endpoints live on this "
+        "server (healthz properties), hosted mcp servers and "
+        "connectors by classification. Full inventory with tool "
+        "counts + unauth probes: casu mcp list|doctor on the vm. "
+        "Read-only."))
+    async def casu_mcp_list() -> dict:
+        health = await fetch("https://mcp.casuconsulto.click/healthz")
+        props = health.get("properties") or [] \
+            if isinstance(health, dict) else []
+        return {
+            "casu_mcp_endpoints": [
+                {"name": p,
+                 "endpoint": "https://mcp.casuconsulto.click/" + p,
+                 "auth": "oauth2/bearer"} for p in sorted(props)],
+            "hosted_mcp": [
+                {"name": "custom.suno",
+                 "endpoint": "https://api.suno.com/mcp",
+                 "auth": "oauth2"}],
+            "mcp_client_connectors": ["custom.casu-mcp",
+                                      "custom.local-agent"],
+            "api_connectors_not_mcp": ["custom.bidipoqo",
+                                       "custom.gemini",
+                                       "custom.groq",
+                                       "custom.substack"],
+            "note": "tool counts + unauth probes: casu mcp doctor"}
+
+    return mcp
