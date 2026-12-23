@@ -2,10 +2,9 @@
 2026-12-22: "call it elicit").
 
 Endpoint: POST https://mcp.casuconsulto.click/elicit. Upstream: the
-feedback service, still on its pre-rename dev host
-ratify.dev.casuconsulto.click until the service-side rename/prod
-flip lands (ELICIT_API_BASE overrides — repoint it then, not
-before), authenticated with ELICIT_AGENT_TOKEN held server-side —
+feedback service at canonical elicit.casuconsulto.click (prod flip
+dec 22 night, oz authorized; ELICIT_API_BASE overrides),
+authenticated with ELICIT_AGENT_TOKEN held server-side —
 the same bearer the upstream api accepts from agent tooling.
 
 The loop: an agent creates a session of items, oz taps answers in
@@ -32,7 +31,7 @@ _KINDS = ("pairwise {prompt,a,b}, verdict/choice/image-verdict "
 def build(client=None):
     """Return the elicit FastMCP instance (mounted at /elicit)."""
     client = client or PropertyClient(
-        "ELICIT_API_BASE", "https://ratify.dev.casuconsulto.click",
+        "ELICIT_API_BASE", "https://elicit.casuconsulto.click",
         "ELICIT_AGENT_TOKEN")
     mcp = FastMCP("casu-elicit")
 

@@ -154,9 +154,9 @@ for name, src, key in copies:
 # (acts as oz); twin is BOWNSER_MCP_TOKEN in the daemon .env.
 # ELICIT_AGENT_TOKEN + ELICIT_API_BASE (Dec 22, renamed from
 # RATIFY_* same night, oz: "call it elicit"): elicit module upstream
-# bearer + base (still the pre-rename dev host
-# ratify.dev.casuconsulto.click until the service-side rename/prod
-# flip repoints ELICIT_API_BASE); token twin is the agent token in
+# bearer + base (canonical elicit.casuconsulto.click since
+# the dec 22 night prod flip; box .env ELICIT_API_BASE repointed
+# then, preserved across deploys); token twin is the agent token in
 # the upstream service env, installed blind. The assembly below
 # migrates RATIFY_* values to ELICIT_* blind (values never printed)
 # and drops the old names, so the installed token survives rename.
