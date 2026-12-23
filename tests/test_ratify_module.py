@@ -51,7 +51,7 @@ def test_round_trip_calls():
     async def go():
         async with Client(mcp) as c:
             await c.call_tool("ratify_create_session", {
-                "title": "t", "id": "scratch-x",
+                "session_title": "t", "id": "scratch-x",
                 "decision_rule": "2+/3 = go",
                 "items": [{"kind": "pairwise",
                            "payload": {"prompt": "p",
@@ -69,6 +69,7 @@ def test_round_trip_calls():
     run(go())
     assert fake.calls[0][0:2] == ("POST", "/api/sessions")
     assert fake.calls[0][2]["id"] == "scratch-x"
+    assert fake.calls[0][2]["title"] == "t"
     assert fake.calls[0][2]["items"][0]["kind"] == "pairwise"
     assert "purpose" not in fake.calls[0][2]
     assert fake.calls[1] == ("GET", "/api/sessions", None)

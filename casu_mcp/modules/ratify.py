@@ -42,7 +42,7 @@ def build(client=None):
         return None
 
     @mcp.tool(description=(
-        "Create a ratify feedback session for oz: title, purpose, "
+        "Create a ratify feedback session for oz: session_title, purpose, "
         "created_by (agent name), decision_rule (free text, e.g. "
         "'8+/12 one side = flip signal'), and items — each "
         "{kind, payload} with kinds " + _KINDS + ". Payload fields "
@@ -53,14 +53,14 @@ def build(client=None):
         "session; give oz its url, he taps answers, says done, then "
         "read ratify_results. Write."))
     async def ratify_create_session(
-            title: str, items: List[dict],
+            session_title: str, items: List[dict],
             purpose: Optional[str] = None,
             created_by: Optional[str] = None,
             decision_rule: Optional[str] = None,
             id: Optional[str] = None) -> dict:
         if id is not None and (bad := _bad_id(id)):
             return bad
-        body = {"title": title, "items": items}
+        body = {"title": session_title, "items": items}
         for key, value in (("purpose", purpose),
                            ("created_by", created_by),
                            ("decision_rule", decision_rule),
