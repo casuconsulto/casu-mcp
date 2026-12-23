@@ -152,6 +152,9 @@ for name, src, key in copies:
 # BOUNCER_MCP_TOKEN (Dec 11; repointed Dec 16 vercel-exit):
 # dedicated bearer the bownser daemon api accepts for casu-mcp
 # (acts as oz); twin is BOWNSER_MCP_TOKEN in the daemon .env.
+# RATIFY_AGENT_TOKEN + RATIFY_API_BASE (Dec 22): ratify module
+# upstream bearer + base (dev host until prod flip); token twin is
+# RATIFY_AGENT_TOKEN in the ratify service env, installed blind.
 # BOWNSER_API_BASE: api-host base shared by bouncer + tacitus
 # modules (default https://api.casuconsulto.click/bownser).
 # MCP_PASSCODE_HASH: legacy shared passcode hash (seeded Dec 11 from
@@ -167,7 +170,8 @@ preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "APPROVE_PASSCODE_HASH", "OAUTH_PASSCODE_HASH",
             "MINTER_PASSCODE_HASH",
             "BOUNCER_MCP_TOKEN", "DISCORD_ADMIN_HMAC_SECRET", "DISCORD_ADMIN_BASE",
-            "TACITUS_BOWNSER_TOKEN", "BOWNSER_API_BASE", "INDEXER_TOKEN"]
+            "TACITUS_BOWNSER_TOKEN", "BOWNSER_API_BASE", "INDEXER_TOKEN",
+            "RATIFY_AGENT_TOKEN", "RATIFY_API_BASE"]
 for name in preserve:
     if existing.get(name):
         lines.append("%s=%s" % (name, existing[name]))
