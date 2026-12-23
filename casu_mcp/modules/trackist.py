@@ -1,7 +1,10 @@
 """Trackist module — web tracker library + xrns tools for agents.
 
 Endpoint: POST https://mcp.casuconsulto.click/trackist. Trackist
-library is public; user projects live on trackist-projects backend (p-<id>, dev/preview),
+library is public; user projects live on the project backend
+(p-<id>) under the trackist host /api/projects/* (oz ruling
+dec 23 2026: part of trackist, no own canonical subdomain;
+preview host base until oz flips canonical routing),
 server project storage is a reserved id namespace (p-<id>) with
 nothing behind it. So this module wraps what actually exists:
 
@@ -142,7 +145,7 @@ def build(client=None, tasks_client=None, clock=time.time,
         "TASKS_BRIDGE_TOKEN", read_token_env="TASKS_READ_TOKEN")
     projects_client = projects_client or PropertyClient(
         "TRACKIST_PROJECTS_API_BASE",
-        "https://trackist-projects.dev.casuconsulto.click",
+        "https://trackist.preview.casuconsulto.click",
         "TRACKIST_PROJECTS_AGENT_TOKEN")
     mcp = FastMCP("casu-trackist")
     cache = {"at": 0.0, "index": None}
@@ -332,7 +335,7 @@ def build(client=None, tasks_client=None, clock=time.time,
     @mcp.tool(description=(
         "Propose a pattern change as a NEW version for review. "
         "With project_id (p-<id>): lands a real proposal on the "
-        "trackist-projects backend, pending oz accept — never "
+        "project backend, pending oz accept — never "
         "overwrites the accepted grid, no mcp accept tool. "
         "Without: lands as a review task. Write."))
     async def trackist_pattern_propose(
