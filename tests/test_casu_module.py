@@ -10,7 +10,8 @@ EXPECTED = ["casu_status", "casu_doctor", "casu_explain",
             "casu_spec_search", "casu_spec_doctor",
             "casu_elicit_list", "casu_elicit_create",
             "casu_elicit_results", "casu_dns_list",
-            "casu_dns_doctor", "casu_rag_search", "casu_mcp_list"]
+            "casu_dns_doctor", "casu_rag_search", "casu_mcp_list",
+            "casu_triage_box", "casu_triage_services"]
 
 RD = {"generated_at": "2026-12-23T06:00:00Z", "age_seconds": 60,
       "stale": False, "source": "vm publish",
@@ -56,6 +57,22 @@ class FakeElicit:
 async def fake_fetch(url, method="GET", body=None, headers=None):
     if "registry-doctor" in url:
         return RD
+    if url.endswith("/status.json"):
+        return {"ok": True, "generated_at": "2026-12-23T06:44:16Z",
+                "host": {"loadavg": [0.1], "load_per_core": 0.05,
+                         "cpu_count": 2, "mem_total_kb": 1048576,
+                         "mem_available_kb": 524288,
+                         "mem_available_ratio": 0.5,
+                         "disk_free_ratio": 0.4},
+                "processes_total": 90, "units_running": 60,
+                "units_failed": []}
+    if url.endswith("/audit.json"):
+        return {"collectors": {"memory": {"values": {
+            "swap_total_kb": 2097148, "swap_free_kb": 1048576}}}}
+    if url.endswith("/units.json"):
+        return {"generated_at": "2026-12-23T06:44:16Z",
+                "running_count": 2, "running": ["a.service"],
+                "failed": ["c.service"]}
     if url.endswith("/healthz"):
         return {"properties": ["casu", "elicit"]}
     for repo, tree in TREES.items():
@@ -144,3 +161,13 @@ def test_elicit_write_is_only_create():
     assert fake.calls[0][2]["created_by"] == "gemini"
     out, fake = call("casu_elicit_results", {"session_id": "s-1"})
     assert fake.calls[0] == ("GET", "/api/sessions/s-1/results")
+
+
+def test_triage_box_services():
+    out, _ = call("casu_triage_box", {"host": "ec2"})
+    assert out["hosts"]["ec2"]["swap"]["swap_used_kb"] == 1048572
+    assert any("caddy" in g for g in out["gaps"])
+    out, _ = call("casu_triage_services", {"host": "cloudzy"})
+    assert out["hosts"]["cloudzy"]["failed"] == ["c.service"]
+    out, _ = call("casu_triage_box", {"host": "mars"})
+    assert out["ok"] is False

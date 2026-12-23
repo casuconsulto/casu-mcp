@@ -341,4 +341,105 @@ def build(client=None, fetch=None):
                                        "custom.substack"],
             "note": "tool counts + unauth probes: casu mcp doctor"}
 
+    TRIAGE_HOSTS = {
+        "ec2": "https://api.casuconsulto.click/casu",
+        "cloudzy": "https://casu-host.preview.casuconsulto.click",
+    }
+    TRIAGE_GAPS = [
+        "log-tail: inventory only, no content surface yet",
+        "per-unit-health: running/failed names only, "
+        "no restarts/since/exit",
+        "caddy-error-rates: not collected anywhere yet",
+        "deploy-state-join: not joined to units",
+    ]
+
+    def _triage_hosts(host):
+        if host in (None, "both"):
+            return list(TRIAGE_HOSTS)
+        return [host] if host in TRIAGE_HOSTS else None
+
+    @mcp.tool(description=(
+        "Triage box info per host (ec2/cloudzy/both): load/core, "
+        "mem available, swap used, disk free, units running/"
+        "failed, from server-casu status + host-audit memory "
+        "collector. Source + generated_at labeled; unreachable "
+        "host named, never fabricated. Spec triage-service. "
+        "Read-only."))
+    async def casu_triage_box(
+            host: Optional[str] = None) -> dict:
+        names = _triage_hosts(host)
+        if names is None:
+            return {"ok": False, "status": 400,
+                    "error": "host must be ec2|cloudzy|both"}
+        out = {}
+        for name in names:
+            base = TRIAGE_HOSTS[name]
+            st, au = await asyncio.gather(
+                fetch(base + "/status.json"),
+                fetch(base + "/audit.json"))
+            if not isinstance(st, dict) or st.get("ok") is False:
+                out[name] = {"host": name, "ok": False,
+                             "source": base + "/status.json",
+                             "error": (st or {}).get(
+                                 "error", "unreachable")}
+                continue
+            h = st.get("host") or {}
+            mem = (((au or {}).get("collectors") or {})
+                   .get("memory") or {}).get("values") \
+                if isinstance(au, dict) else None
+            swap = None
+            if mem and mem.get("swap_total_kb") is not None \
+                    and mem.get("swap_free_kb") is not None:
+                swap = {"swap_total_kb": mem["swap_total_kb"],
+                        "swap_used_kb": mem["swap_total_kb"]
+                        - mem["swap_free_kb"],
+                        "swap_free_kb": mem["swap_free_kb"]}
+            out[name] = {
+                "host": name, "ok": True,
+                "source": base + "/status.json",
+                "generated_at": st.get("generated_at"),
+                "loadavg": h.get("loadavg"),
+                "load_per_core": h.get("load_per_core"),
+                "cpu_count": h.get("cpu_count"),
+                "mem_total_kb": h.get("mem_total_kb"),
+                "mem_available_kb": h.get("mem_available_kb"),
+                "mem_available_ratio":
+                    h.get("mem_available_ratio"),
+                "swap": swap or {"error":
+                                 "memory_collector_missing"},
+                "disk_free_ratio": h.get("disk_free_ratio"),
+                "processes_total": st.get("processes_total"),
+                "units_running": st.get("units_running"),
+                "units_failed": st.get("units_failed")}
+        return {"hosts": out, "gaps": TRIAGE_GAPS}
+
+    @mcp.tool(description=(
+        "Triage services per host (ec2/cloudzy/both): running/"
+        "failed systemd unit names, failed first-class. "
+        "Per-unit restarts/since/exit not collected yet — "
+        "named gap. Read-only."))
+    async def casu_triage_services(
+            host: Optional[str] = None) -> dict:
+        names = _triage_hosts(host)
+        if names is None:
+            return {"ok": False, "status": 400,
+                    "error": "host must be ec2|cloudzy|both"}
+        out = {}
+        for name in names:
+            base = TRIAGE_HOSTS[name]
+            r = await fetch(base + "/units.json")
+            if not isinstance(r, dict) or "running" not in r:
+                out[name] = {"host": name, "ok": False,
+                             "source": base + "/units.json",
+                             "error": (r or {}).get(
+                                 "error", "unreachable")}
+                continue
+            out[name] = {"host": name, "ok": True,
+                         "source": base + "/units.json",
+                         "generated_at": r.get("generated_at"),
+                         "running_count": r.get("running_count"),
+                         "failed": r.get("failed") or [],
+                         "running": r.get("running") or []}
+        return {"hosts": out, "gaps": [TRIAGE_GAPS[1]]}
+
     return mcp
