@@ -30,7 +30,8 @@ _TOP_KEYS = {"schema", "title", "artist", "bpm", "lpb", "octave",
              "template", "templateNotes", "derived_from"}
 _TRACK_KEYS = {"name", "volume", "panning", "mute", "solo",
                "color", "defaultInstrument"}
-_PATTERN_KEYS = {"name", "length", "lines", "tracks", "notes",
+_PATTERN_KEYS = {"name", "length", "numberOfLines",
+                 "lines_count", "lines", "tracks", "notes",
                  "rows"}
 _SEQUENCE_KEYS = {"pattern", "name", "section"}
 _INSTRUMENT_COMMON = {"name", "kind", "volume", "panning"}
