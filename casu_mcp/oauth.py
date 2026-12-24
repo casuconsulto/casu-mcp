@@ -375,7 +375,12 @@ async def authorization_server_metadata(request):
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": list(AUTH_METHODS),
-        "scopes_supported": [SCOPE],
+        # Foreign-agent scopes named here too: a client validating
+        # the per-property resource metadata (scope mcp:wiki)
+        # against this list must find it, or it stops before
+        # registering (gemini, dec 23). Requesting a scope grants
+        # nothing by itself; oz's consent radio decides the grant.
+        "scopes_supported": [SCOPE, "mcp:casu", "mcp:wiki"],
     })
 
 
