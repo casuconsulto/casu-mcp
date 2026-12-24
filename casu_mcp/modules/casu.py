@@ -22,6 +22,7 @@ import httpx
 from fastmcp import FastMCP
 
 from ..clients import PropertyClient
+from . import wiki as wiki_module
 
 REGISTRY_DOCTOR = "https://api.casuconsulto.click/casu/registry-doctor.json"
 GH = "https://api.github.com/repos/casuconsulto/{repo}/git/trees/main?recursive=1"
@@ -95,6 +96,11 @@ def build(client=None, fetch=None):
         "ELICIT_API_BASE", "https://elicit.casuconsulto.click",
         "ELICIT_AGENT_TOKEN")
     mcp = FastMCP("casu")
+    # Wiki tools mounted here too (dec 23): gemini custom apps
+    # dedupe by authorization server, so a foreign agent gets one
+    # app, not two — /casu alone must carry retrieve + contribute.
+    # Same tools, same upstream, as the /wiki endpoint.
+    mcp.mount(wiki_module.build())
 
     async def _rd():
         return await fetch(os.environ.get(

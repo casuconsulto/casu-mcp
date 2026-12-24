@@ -11,7 +11,8 @@ EXPECTED = ["casu_status", "casu_doctor", "casu_explain",
             "casu_elicit_list", "casu_elicit_create",
             "casu_elicit_results", "casu_dns_list",
             "casu_dns_doctor", "casu_rag_search", "casu_mcp_list",
-            "casu_triage_box", "casu_triage_services"]
+            "casu_triage_box", "casu_triage_services",
+            "wiki_search", "wiki_page", "wiki_propose"]
 
 RD = {"generated_at": "2026-12-23T06:00:00Z", "age_seconds": 60,
       "stale": False, "source": "vm publish",
