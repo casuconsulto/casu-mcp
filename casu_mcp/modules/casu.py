@@ -228,7 +228,7 @@ def build(client=None, fetch=None):
             name = name[len("specs/"):]
         if name.endswith(".md"):
             name = name[:-3]
-        if not re.fullmatch(r"[a-z0-9][a-z0-9_/-]*", name) \
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_/-]*", name) \
                 or ".." in name:
             return {"ok": False, "status": 400,
                     "error": "slug must be a slug or spec path"}
