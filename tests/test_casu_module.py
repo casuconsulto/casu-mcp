@@ -5,7 +5,7 @@ from fastmcp import Client
 
 from casu_mcp.modules import casu
 
-EXPECTED = ["casu_status", "casu_doctor", "casu_explain",
+EXPECTED = ["casu_check", "casu_status", "casu_doctor", "casu_explain",
             "casu_welcome",
             "casu_where", "casu_spec_list", "casu_spec_show",
             "casu_spec_search", "casu_spec_doctor",
@@ -186,3 +186,20 @@ def test_welcome_and_nested_spec_show():
                  "specs/agent-onboarding/SPEC.md"):
         out, _ = call("casu_spec_show", {"slug": slug})
         assert out["path"] == "specs/agent-onboarding/SPEC.md", slug
+
+
+def test_casu_check_payload():
+    import json
+    out, _ = call("casu_check")
+    assert set(out) == {"identity", "stance", "rules", "state",
+                        "waiting_on_oz", "corpus_ages", "tool_map"}
+    assert "lowercase" in out["identity"]
+    assert "coworker" in out["stance"]
+    assert out["state"]["projects"] == 71
+    assert out["state"]["generated_at"].startswith("2026-12-23")
+    assert "elicit_open" in out["waiting_on_oz"]
+    assert "wiki_candidates_waiting" in out["waiting_on_oz"]
+    assert "wiki_corpus_generated" in out["corpus_ages"]
+    assert "casu_elicit_create" in out["tool_map"]["writes"]
+    # short form: ~800 tokens, not WELCOME's ~4000
+    assert len(json.dumps(out)) < 3600

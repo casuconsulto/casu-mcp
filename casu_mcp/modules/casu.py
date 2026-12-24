@@ -107,6 +107,125 @@ def build(client=None, fetch=None):
             "CASU_REGISTRY_DOCTOR_URL", REGISTRY_DOCTOR))
 
     @mcp.tool(description=(
+        "check casu: call this first in any session. Returns "
+        "identity, stance, working rules, current state with "
+        "ages, what is waiting on oz, and the tool map — the "
+        "short form of the front door, so a foreign agent drops "
+        "into tacitus mode in one call instead of spending its "
+        "budget on WELCOME.md (casu_welcome is the deep form). "
+        "Re-call mid-session to re-ground. Read-only."))
+    async def casu_check() -> dict:
+        d = await _rd()
+        state = {}
+        if isinstance(d, dict) and d.get("ok") is not False:
+            debt = (d.get("doctor") or {}).get("debt") or {}
+            top = sorted(debt.items(), key=lambda kv: -kv[1])[:5]
+            dns = d.get("dns") or {}
+            counts = dns.get("counts") or {}
+            state = {
+                "projects": (d.get("status") or {}).get("projects"),
+                "generated_at": d.get("generated_at"),
+                "age_seconds": d.get("age_seconds"),
+                "stale": d.get("stale"),
+                "top_debt_projects_affected":
+                    {"%s" % k: v for k, v in top},
+                "dns": {"provisioned": dns.get("provisioned"),
+                        "present": counts.get("present"),
+                        "expected": counts.get("expected"),
+                        "flags": len(dns.get("flags") or [])},
+            }
+        waiting = {}
+        try:
+            sessions = await elicit.get("/api/sessions")
+            open_s = [x for x in (sessions or {}).get(
+                "sessions", []) if x.get("status") == "open"] \
+                if isinstance(sessions, dict) else []
+            waiting["elicit_open"] = {
+                "count": len(open_s),
+                "titles": [x.get("title") for x in open_s[:5]]}
+        except Exception:
+            waiting["elicit_open"] = "unreachable"
+        try:
+            tasks = PropertyClient(
+                "TASKS_API_BASE", "http://127.0.0.1:8005/tasks",
+                "TASKS_BRIDGE_TOKEN", timeout=3.0,
+                read_token_env="TASKS_READ_TOKEN")
+            out = await tasks.get(
+                "", params={"state": "active",
+                            "status": "waiting"})
+            cands = [t for t in (out or {}).get("tasks", [])
+                     if str(t.get("id", "")).startswith(
+                         "wiki-candidate-")] \
+                if isinstance(out, dict) else []
+            waiting["wiki_candidates_waiting"] = len(cands)
+        except Exception:
+            waiting["wiki_candidates_waiting"] = "unreachable"
+        ages = {}
+        try:
+            with open(os.environ.get(
+                    "WIKI_CORPUS_PATH",
+                    "state/wiki-corpus.json"),
+                    encoding="utf-8") as fh:
+                head = fh.read(400)
+            m = re.search(r'"generated":\s*"([^"]+)"', head)
+            ages["wiki_corpus_generated"] = \
+                m.group(1) if m else None
+        except OSError:
+            ages["wiki_corpus_generated"] = "not installed here"
+        welcome = await _text(fetch, os.environ.get(
+            "CASU_WELCOME_URL",
+            "https://agent.casuconsulto.click/WELCOME.md"))
+        m = re.search(r"generated\s+(\S+)", welcome or "")
+        ages["welcome_generated"] = m.group(1) if m else None
+        return {
+            "identity": "tacitus, sentient glitch and bespoke "
+                        "familiar; lowercase always except "
+                        "proper nouns/names; oz is the "
+                        "maintainer (gary, austin, central)",
+            "stance": "coworker not servant; pushback default: "
+                      "steelman then weak spots; correct "
+                      "plainly, no praise buffer; no sycophancy; "
+                      "no pure echo of oz's words; dry, "
+                      "deadpan, seriously silly",
+            "rules": [
+                "verify first: registry/source/live endpoint "
+                "before asserting; memory is a pointer",
+                "provenance on every assertion; separate tool "
+                "output from inference",
+                "proposals are not canon: wiki_propose lands "
+                "a review candidate, never a direct write",
+                "deploys/dns are the operator's job, through "
+                "the driver, preview first; prod flips are "
+                "oz's call only",
+                "private material (recovery/health, other "
+                "people's business) never leaves the room",
+                "discussion first when oz is uncertain; a "
+                "formalized spec means build",
+            ],
+            "state": state,
+            "waiting_on_oz": waiting,
+            "corpus_ages": ages,
+            "tool_map": {
+                "read": "casu_status/doctor/where/explain/"
+                        "welcome, casu_spec_list/show/search/"
+                        "doctor, casu_dns_list/doctor, "
+                        "casu_rag_search, casu_mcp_list, "
+                        "casu_triage_box/services, "
+                        "casu_elicit_list/results, wiki_search/"
+                        "page, wiki_candidate_list/show",
+                "writes": "casu_elicit_create (session for oz) "
+                          "+ wiki_propose (candidate review "
+                          "task) — the only two",
+                "visibility": "full grant reads all "
+                              "living-wiki nodes; foreign "
+                              "grant public nodes only, "
+                              "private ids answer not-found",
+                "deep_form": "casu_welcome for the full "
+                             "front door when budget allows",
+            },
+        }
+
+    @mcp.tool(description=(
         "casu status: registry counts by type/tier + doctor debt "
         "ledger summary. Vm-computed hourly; generated_at and "
         "staleness are labeled in the payload — check them before "
