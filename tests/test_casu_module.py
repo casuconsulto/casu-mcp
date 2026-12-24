@@ -16,6 +16,10 @@ EXPECTED = ["casu_check", "casu_status", "casu_doctor", "casu_explain",
             "wiki_search", "wiki_page", "wiki_candidate_list",
             "wiki_candidate_show", "wiki_propose"]
 
+OPERATOR = ["elicit_close_session", "elicit_reopen_session",
+            "tasks_list", "tasks_get", "tasks_patch",
+            "tasks_check", "wiki_candidate_dismiss"]
+
 RD = {"generated_at": "2026-12-23T06:00:00Z", "age_seconds": 60,
       "stale": False, "source": "vm publish",
       "status": {"projects": 71},
@@ -60,6 +64,28 @@ class FakeElicit:
         return {"ok": True, "id": "s-1"}
 
 
+class FakeTasks:
+    def __init__(self):
+        self.calls = []
+
+    async def get(self, path, params=None):
+        self.calls.append(("GET", path, params))
+        if path == "":
+            return {"ok": True, "count": 2, "tasks": [
+                {"id": "wiki-candidate-x", "status": "waiting"},
+                {"id": "other", "status": "waiting"}]}
+        return {"ok": True, "task": {"id": path[1:]}}
+
+    async def post(self, path, json_body=None):
+        self.calls.append(("POST", path, json_body))
+        return {"ok": True}
+
+    async def patch(self, path, json_body):
+        self.calls.append(("PATCH", path, json_body))
+        return {"ok": True, "task": {"id": path[1:],
+                                     "state": json_body.get("state")}}
+
+
 async def fake_fetch(url, method="GET", body=None, headers=None):
     if "registry-doctor" in url:
         return RD
@@ -95,102 +121,121 @@ def run(coro):
     ).run_until_complete(coro)
 
 
-def call(name, args=None):
+def call(name, args=None, scope=None):
     fake = FakeElicit()
-    mcp = casu.build(client=fake, fetch=fake_fetch)
+    tasks = FakeTasks()
+    mcp = casu.build(client=fake, fetch=fake_fetch,
+                     tasks_client=tasks,
+                     scope_fn=lambda: scope)
 
     async def go():
         async with Client(mcp) as c:
             r = await c.call_tool(name, args or {})
-            return r.data if hasattr(r, "data") else r
+            if getattr(r, "data", None) is not None:
+                return r.data
+            # tool hidden from list (operator tier, narrow
+            # grant): no structured validation, denial dict
+            # rides in text content
+            import json
+            return json.loads(r.content[0].text)
 
-    return run(go()), fake
+    return run(go()), fake, tasks
 
 
-def test_tool_surface_read_mostly():
-    mcp = casu.build(client=FakeElicit(), fetch=fake_fetch)
+def list_names(scope=None):
+    mcp = casu.build(client=FakeElicit(), fetch=fake_fetch,
+                     tasks_client=FakeTasks(),
+                     scope_fn=lambda: scope)
 
     async def go():
         async with Client(mcp) as c:
-            return await c.list_tools()
+            return [t.name for t in await c.list_tools()]
 
-    tools = run(go())
-    assert [t.name for t in tools] == EXPECTED
+    return run(go())
+
+
+def test_tool_surface_read_mostly():
+    # no scope / narrow grant: operator tier hidden entirely
+    assert list_names() == EXPECTED
+    assert list_names("mcp:casu mcp:wiki") == EXPECTED
+    # full grant: operator tier visible (before mounted wiki)
+    assert list_names("mcp") == EXPECTED[:19] + OPERATOR \
+        + EXPECTED[19:]
     # no shell, no spec write, no elicit respond/done
-    assert not any(w in t.name for t in tools
+    assert not any(w in n for n in EXPECTED + OPERATOR
                    for w in ("shell", "exec", "spec_new",
                              "respond", "done", "deploy"))
 
 
 def test_status_doctor_where_dns():
-    out, _ = call("casu_status")
+    out, _, _ = call("casu_status")
     assert out["status"]["projects"] == 71
     assert out["generated_at"].startswith("2026-12-23")
-    out, _ = call("casu_doctor")
+    out, _, _ = call("casu_doctor")
     assert out["ledger"][0]["kind"] == "x"
-    out, _ = call("casu_where", {"project": "elicit"})
+    out, _, _ = call("casu_where", {"project": "elicit"})
     assert out["matches"][0]["name"] == "elicit"
-    out, _ = call("casu_dns_doctor")
+    out, _, _ = call("casu_dns_doctor")
     assert out["provisioned"] is False
     assert out["flags"][0]["kind"] == "dns-unprovisioned"
 
 
 def test_explain_spec_rag_mcp():
-    out, _ = call("casu_explain", {"topic": "mcp"})
+    out, _, _ = call("casu_explain", {"topic": "mcp"})
     assert "inventory" in out["text"]
-    out, _ = call("casu_explain", {"topic": "nope"})
+    out, _, _ = call("casu_explain", {"topic": "nope"})
     assert out["ok"] is False and "mcp" in out["topics"]
-    out, _ = call("casu_spec_list")
+    out, _, _ = call("casu_spec_list")
     rows = {r["slug"]: r for r in out["specs"]}
     assert rows["vault"]["twin"] is True
     assert rows["vault"]["status"] == "proposed"
     assert rows["old"]["twin"] is False
-    out, _ = call("casu_spec_doctor")
+    out, _, _ = call("casu_spec_doctor")
     kinds = {(f["kind"], f["slug"]) for f in out["flags"]}
     assert ("spec-missing-twin", "old") in kinds
     assert ("spec-verbatim-quote", "old") in kinds
     assert ("spec-missing-status", "old") in kinds
-    out, _ = call("casu_rag_search", {"query": "porkbun"})
+    out, _, _ = call("casu_rag_search", {"query": "porkbun"})
     assert out["method"] == "grep-kb+specs"
     assert out["hits"][0]["path"] == "kb/dns.md"
-    out, _ = call("casu_mcp_list")
+    out, _, _ = call("casu_mcp_list")
     names = [e["name"] for e in out["casu_mcp_endpoints"]]
     assert names == ["casu", "elicit"]
     assert out["hosted_mcp"][0]["name"] == "custom.suno"
 
 
 def test_elicit_write_is_only_create():
-    out, fake = call("casu_elicit_create", {
+    out, fake, _ = call("casu_elicit_create", {
         "title": "t", "created_by": "gemini",
         "items": [{"kind": "note", "payload": {"prompt": "?"}}]})
     assert fake.calls[0][0:2] == ("POST", "/api/sessions")
     assert fake.calls[0][2]["created_by"] == "gemini"
-    out, fake = call("casu_elicit_results", {"session_id": "s-1"})
+    out, fake, _ = call("casu_elicit_results", {"session_id": "s-1"})
     assert fake.calls[0] == ("GET", "/api/sessions/s-1/results")
 
 
 def test_triage_box_services():
-    out, _ = call("casu_triage_box", {"host": "ec2"})
+    out, _, _ = call("casu_triage_box", {"host": "ec2"})
     assert out["hosts"]["ec2"]["swap"]["swap_used_kb"] == 1048572
     assert any("caddy" in g for g in out["gaps"])
-    out, _ = call("casu_triage_services", {"host": "cloudzy"})
+    out, _, _ = call("casu_triage_services", {"host": "cloudzy"})
     assert out["hosts"]["cloudzy"]["failed"] == ["c.service"]
-    out, _ = call("casu_triage_box", {"host": "mars"})
+    out, _, _ = call("casu_triage_box", {"host": "mars"})
     assert out["ok"] is False
 
 
 def test_welcome_and_nested_spec_show():
-    out, _ = call("casu_welcome")
+    out, _, _ = call("casu_welcome")
     assert "front door" in out["text"]
     for slug in ("agent-onboarding", "agent-onboarding/SPEC",
                  "specs/agent-onboarding/SPEC.md"):
-        out, _ = call("casu_spec_show", {"slug": slug})
+        out, _, _ = call("casu_spec_show", {"slug": slug})
         assert out["path"] == "specs/agent-onboarding/SPEC.md", slug
 
 
 def test_casu_check_payload():
     import json
-    out, _ = call("casu_check")
+    out, _, _ = call("casu_check")
     assert set(out) == {"identity", "stance", "rules", "state",
                         "waiting_on_oz", "corpus_ages", "tool_map"}
     assert "lowercase" in out["identity"]
@@ -203,3 +248,65 @@ def test_casu_check_payload():
     assert "casu_elicit_create" in out["tool_map"]["writes"]
     # short form: ~800 tokens, not WELCOME's ~4000
     assert len(json.dumps(out)) < 3600
+
+
+def test_operator_tier_narrow_denied():
+    for scope in (None, "mcp:casu mcp:wiki", "mcp:casu"):
+        out, fake, tasks = call(
+            "elicit_close_session", {"session_id": "s-1"},
+            scope=scope)
+        assert out["ok"] is False
+        assert out["error"] == "insufficient_scope"
+        assert out["required_scope"] == "mcp"
+        assert fake.calls == []
+        out, fake, tasks = call(
+            "wiki_candidate_dismiss",
+            {"candidate_id": "wiki-candidate-x"}, scope=scope)
+        assert out["ok"] is False and tasks.calls == []
+        out, fake, tasks = call("tasks_list", {}, scope=scope)
+        assert out["ok"] is False and tasks.calls == []
+
+
+def test_operator_tier_full_allowed():
+    out, fake, tasks = call(
+        "elicit_close_session", {"session_id": "s-1"},
+        scope="mcp")
+    assert fake.calls[0][0:2] == ("POST",
+                                   "/api/sessions/s-1/close")
+    out, fake, tasks = call(
+        "elicit_reopen_session", {"session_id": "s-1"},
+        scope="mcp")
+    assert fake.calls[0][0:2] == ("POST",
+                                   "/api/sessions/s-1/reopen")
+    out, _, tasks = call("tasks_list", {"state": "active",
+                                        "limit": 1}, scope="mcp")
+    assert out["count"] == 1
+    assert tasks.calls[0] == ("GET", "", {"state": "active"})
+    out, _, tasks = call("tasks_get", {"id": "x"}, scope="mcp")
+    assert out["task"]["id"] == "x"
+    out, _, tasks = call(
+        "tasks_patch", {"id": "x", "state": "na",
+                        "note": "prune"}, scope="mcp")
+    assert tasks.calls[0] == ("PATCH", "/x",
+                              {"state": "na", "note": "prune"})
+    out, _, tasks = call("tasks_check", {"id": "x",
+                                         "note": "done"},
+                         scope="mcp")
+    assert tasks.calls[0] == ("POST", "/x/check",
+                              {"note": "done"})
+
+
+def test_candidate_dismiss_guard_and_patch():
+    out, _, tasks = call(
+        "wiki_candidate_dismiss",
+        {"candidate_id": "some-real-task", "note": "no"},
+        scope="mcp")
+    assert out["ok"] is False and tasks.calls == []
+    out, _, tasks = call(
+        "wiki_candidate_dismiss",
+        {"candidate_id": "wiki-candidate-x",
+         "note": "test handoff, spent"}, scope="mcp")
+    assert out["ok"] is True and out["state"] == "na"
+    assert tasks.calls[0] == (
+        "PATCH", "/wiki-candidate-x",
+        {"state": "na", "note": "test handoff, spent"})

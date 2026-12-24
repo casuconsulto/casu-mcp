@@ -7,10 +7,17 @@ verbs only, no shell passthrough: the casu cli runs on the vm,
 so tools read the surfaces casu publishes — registry/doctor
 payload (vm-computed hourly, generated_at labeled), kb + specs
 from their public github repos, elicit api with its server-side
-token. Writes: casu_elicit_create + mounted wiki_propose. casu_spec_new is
-deliberately excluded: scaffold writes to the specs repo and
-the box has no specs checkout or push credentials. Answers and
-done in elicit are oz's — no respond/done tool.
+token. Writes: casu_elicit_create + mounted wiki_propose.
+Operator tier (dec 23, oz: a foreign agent granted everything
+acts as operator; tiers are grant scope, not foreign-safety
+classes): elicit close/reopen, tasks list/get/patch/check,
+wiki_candidate_dismiss — mounted here, visible and callable
+only under the full grant (oauth scope exactly "mcp" or the
+static bearer); narrow grants neither see nor can call them.
+casu_spec_new is deliberately excluded: scaffold writes to the
+specs repo and the box has no specs checkout or push
+credentials. Answers and done in elicit are oz's — no
+respond/done tool.
 """
 import asyncio
 import os
@@ -20,9 +27,36 @@ from typing import List, Optional
 
 import httpx
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware
 
+from .. import auth
 from ..clients import PropertyClient
 from . import wiki as wiki_module
+from .tasks import MODEL as _TASK_MODEL
+
+OPERATOR_TOOLS = frozenset({
+    "elicit_close_session", "elicit_reopen_session",
+    "tasks_list", "tasks_get", "tasks_patch", "tasks_check",
+    "wiki_candidate_dismiss"})
+
+_OPERATOR = ("Operator tier: full grant only (oauth scope "
+             "'everything' / static bearer). Narrow foreign "
+             "grants neither see nor can call this. ")
+
+
+class _OperatorGate(Middleware):
+    """Hide operator tools from non-full grants in list_tools.
+    Call-time checks inside each tool are the enforcement;
+    this is visibility, so a narrow agent's map is honest."""
+
+    def __init__(self, scope_fn):
+        self._scope_fn = scope_fn
+
+    async def on_list_tools(self, context, call_next):
+        tools = await call_next(context)
+        if self._scope_fn() == "mcp":
+            return tools
+        return [t for t in tools if t.name not in OPERATOR_TOOLS]
 
 REGISTRY_DOCTOR = "https://api.casuconsulto.click/casu/registry-doctor.json"
 GH = "https://api.github.com/repos/casuconsulto/{repo}/git/trees/main?recursive=1"
@@ -89,18 +123,37 @@ def _grep(corpus, query, limit=10):
     return hits
 
 
-def build(client=None, fetch=None):
+def build(client=None, fetch=None, tasks_client=None,
+          scope_fn=None):
     """Return the casu FastMCP instance (mounted at /casu)."""
     fetch = fetch or _fetch
+    scope_fn = scope_fn or auth.current_scope
     elicit = client or PropertyClient(
         "ELICIT_API_BASE", "https://elicit.casuconsulto.click",
         "ELICIT_AGENT_TOKEN")
+    tasks = tasks_client or PropertyClient(
+        "TASKS_API_BASE", "http://127.0.0.1:8005/tasks",
+        "TASKS_BRIDGE_TOKEN", read_token_env="TASKS_READ_TOKEN")
     mcp = FastMCP("casu")
+    mcp.add_middleware(_OperatorGate(scope_fn))
     # Wiki tools mounted here too (dec 23): gemini custom apps
     # dedupe by authorization server, so a foreign agent gets one
     # app, not two — /casu alone must carry retrieve + contribute.
     # Same tools, same upstream, as the /wiki endpoint.
-    mcp.mount(wiki_module.build())
+    mcp.mount(wiki_module.build(tasks_client=tasks,
+                                scope_fn=scope_fn))
+
+    def _denied():
+        """Operator-tier call-time gate; None when allowed.
+        Fail closed: no scope (in-process, no middleware)
+        is not the full grant."""
+        if scope_fn() == "mcp":
+            return None
+        return {"ok": False, "error": "insufficient_scope",
+                "required_scope": "mcp",
+                "note": "operator tier needs the full grant "
+                        "(consent: everything); narrow grants "
+                        "are read/propose only"}
 
     async def _rd():
         return await fetch(os.environ.get(
@@ -215,7 +268,11 @@ def build(client=None, fetch=None):
                         "page, wiki_candidate_list/show",
                 "writes": "casu_elicit_create (session for oz) "
                           "+ wiki_propose (candidate review "
-                          "task) — the only two",
+                          "task)",
+                "operator": "full grant only, hidden otherwise: "
+                            "elicit_close/reopen_session, "
+                            "tasks_list/get/patch/check, "
+                            "wiki_candidate_dismiss",
                 "visibility": "full grant reads all "
                               "living-wiki nodes; foreign "
                               "grant public nodes only, "
@@ -606,5 +663,138 @@ def build(client=None, fetch=None):
                          "failed": r.get("failed") or [],
                          "running": r.get("running") or []}
         return {"hosts": out, "gaps": [TRIAGE_GAPS[1]]}
+
+    # --- operator tier (full grant only) ---------------------
+
+    @mcp.tool(description=(
+        _OPERATOR + "Close an elicit session (cleanup once "
+        "results are read / probe is spent). Distinct from oz's "
+        "done button, which only oz presses. Write."))
+    async def elicit_close_session(session_id: str) -> dict:
+        if denied := _denied():
+            return denied
+        if not _SLUG.match(session_id or ""):
+            return {"ok": False, "status": 400,
+                    "error": "session_id must be a slug"}
+        return await elicit.post(
+            "/api/sessions/" + session_id + "/close", {})
+
+    @mcp.tool(description=(
+        _OPERATOR + "Reopen a closed/done elicit session so oz "
+        "can answer or revise (re-answering replaces). Write."))
+    async def elicit_reopen_session(session_id: str) -> dict:
+        if denied := _denied():
+            return denied
+        if not _SLUG.match(session_id or ""):
+            return {"ok": False, "status": 400,
+                    "error": "session_id must be a slug"}
+        return await elicit.post(
+            "/api/sessions/" + session_id + "/reopen", {})
+
+    @mcp.tool(description=(
+        _OPERATOR + "List tasks from oz's durable task store, "
+        "optionally filtered; limit trims locally. " + _TASK_MODEL
+        + " Default dashboard view is state=active. Returns "
+        "{ok, tasks, count}. Read-only."))
+    async def tasks_list(area: Optional[str] = None,
+                         status: Optional[str] = None,
+                         priority: Optional[str] = None,
+                         state: Optional[str] = None,
+                         recurring: Optional[bool] = None,
+                         limit: Optional[int] = None) -> dict:
+        if denied := _denied():
+            return denied
+        params = {k: v for k, v in
+                  (("area", area), ("status", status),
+                   ("priority", priority), ("state", state))
+                  if v is not None}
+        if recurring is not None:
+            params["recurring"] = "true" if recurring else "false"
+        out = await tasks.get("", params=params)
+        if limit and isinstance(out, dict) \
+                and isinstance(out.get("tasks"), list):
+            out = dict(out)
+            out["tasks"] = out["tasks"][:max(1, limit)]
+            out["count"] = len(out["tasks"])
+        return out
+
+    @mcp.tool(description=(
+        _OPERATOR + "Get one task by id, with its full history. "
+        + _TASK_MODEL + " Read-only."))
+    async def tasks_get(id: str) -> dict:
+        if denied := _denied():
+            return denied
+        return await tasks.get("/" + id)
+
+    @mcp.tool(description=(
+        _OPERATOR + "Patch fields on a task (summary/status/"
+        "priority/state/area/headline/details/request/recurring) "
+        "and record why in note. " + _TASK_MODEL + " Pruning = "
+        "state=na with a note (doesn't apply anymore); "
+        "state=hibernating = still wanted, not active; "
+        "state=done is only for verifiably completed work. "
+        "status is needs_you|working|waiting|watching — 'done' "
+        "is a state, never a status. Write."))
+    async def tasks_patch(id: str,
+                          summary: Optional[str] = None,
+                          status: Optional[str] = None,
+                          priority: Optional[str] = None,
+                          state: Optional[str] = None,
+                          area: Optional[str] = None,
+                          headline: Optional[str] = None,
+                          details: Optional[str] = None,
+                          request: Optional[str] = None,
+                          recurring: Optional[bool] = None,
+                          note: Optional[str] = None) -> dict:
+        if denied := _denied():
+            return denied
+        body = {k: v for k, v in
+                (("summary", summary), ("status", status),
+                 ("priority", priority), ("state", state),
+                 ("area", area), ("headline", headline),
+                 ("details", details), ("request", request),
+                 ("recurring", recurring), ("note", note))
+                if v is not None}
+        return await tasks.patch("/" + id, body)
+
+    @mcp.tool(description=(
+        _OPERATOR + "Check a task off: state=done with done "
+        "date, history kept, never deleted. Only when done-ness "
+        "is verifiable — to prune something that no longer "
+        "applies use tasks_patch state=na instead. "
+        + _TASK_MODEL + " Write."))
+    async def tasks_check(id: str,
+                          note: Optional[str] = None) -> dict:
+        if denied := _denied():
+            return denied
+        return await tasks.post("/" + id + "/check",
+                                {"note": note} if note else {})
+
+    @mcp.tool(description=(
+        _OPERATOR + "Dismiss a wiki candidate from the review "
+        "queue: wiki-candidate-<slug> ids only (from "
+        "wiki_candidate_list), patches state=na with your note "
+        "saying why — history kept, never deleted, wiki itself "
+        "untouched. This is the prune move for test handoffs "
+        "and superseded candidates. Write."))
+    async def wiki_candidate_dismiss(
+            candidate_id: str,
+            note: Optional[str] = None) -> dict:
+        if denied := _denied():
+            return denied
+        if not re.fullmatch(r"wiki-candidate-[a-z0-9-]+",
+                            candidate_id or ""):
+            return {"ok": False, "error": "no such candidate",
+                    "note": "dismiss takes wiki-candidate-* ids "
+                            "only; other tasks go through "
+                            "tasks_patch"}
+        out = await tasks.patch("/" + candidate_id, {
+            "state": "na",
+            "note": note or "dismissed via "
+                            "wiki_candidate_dismiss"})
+        if isinstance(out, dict) and out.get("ok") is not False:
+            return {"ok": True, "dismissed": candidate_id,
+                    "state": "na", "task": out}
+        return out
 
     return mcp
