@@ -1,8 +1,8 @@
 """Vault module — secret requests oz fills, agents never read.
 
 Endpoint: POST https://mcp.casuconsulto.click/vault. Upstream: the
-vault service at vault.dev.casuconsulto.click (VAULT_API_BASE
-overrides), authenticated with VAULT_AGENT_TOKEN held server-side.
+vault service at vault.casuconsulto.click (canonical;
+VAULT_API_BASE overrides; dev instance retired 2026-12-23), authenticated with VAULT_AGENT_TOKEN held server-side.
 
 The loop: an agent creates a request naming the fields it needs and
 the recipient public key the filled values are sealed to; oz opens
@@ -39,11 +39,13 @@ def _scrub(value):
     return value
 
 
+DEFAULT_BASE = "https://vault.casuconsulto.click"
+
+
 def build(client=None):
     """Return the vault FastMCP instance (mounted at /vault)."""
     client = client or PropertyClient(
-        "VAULT_API_BASE", "https://vault.dev.casuconsulto.click",
-        "VAULT_AGENT_TOKEN")
+        "VAULT_API_BASE", DEFAULT_BASE, "VAULT_AGENT_TOKEN")
     mcp = FastMCP("casu-vault")
 
     @mcp.tool(description=(

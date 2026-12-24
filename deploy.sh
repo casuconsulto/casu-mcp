@@ -183,9 +183,11 @@ for name, src, key in copies:
 # upstreams are public reads, no token. TRACKIST_PROJECTS_* (Dec 23):
 # p-<id> backend agent token, twin in trackist-projects service env
 # on cloudzy; installed blind, preserved, never printed.
-# VAULT_AGENT_TOKEN + VAULT_API_BASE (Dec 23, vault ratified):
-# vault module upstream bearer + base (default
-# https://vault.dev.casuconsulto.click in the module). Token twin
+# VAULT_AGENT_TOKEN + VAULT_API_BASE (Dec 23, vault ratified;
+# dev retired Dec 23): vault module upstream bearer + base
+# (default https://vault.casuconsulto.click in the module; a box
+# .env still pinning the retired dev host migrates to canonical
+# below). Token twin
 # is minted by the vault service lane to ~/.config/vault/agent-token
 # on the VM and installed blind by the step above (incoming file
 # folded in below, then deleted); preserved across deploys after
@@ -221,6 +223,12 @@ for _new, _old in (("ELICIT_AGENT_TOKEN", "RATIFY_AGENT_TOKEN"),
                    ("ELICIT_API_BASE", "RATIFY_API_BASE")):
     if not existing.get(_new) and existing.get(_old):
         existing[_new] = existing[_old]
+# vault dev retirement (Dec 23): a preserved VAULT_API_BASE pinning
+# the retired dev host migrates to canonical; unset stays unset
+# (module default is canonical).
+if existing.get("VAULT_API_BASE") == "https://vault.dev.casuconsulto.click":
+    existing["VAULT_API_BASE"] = "https://vault.casuconsulto.click"
+    print("vault api base migrated dev -> canonical")
 # trackist canonical flip (dec 23 2026): a preserved
 # TRACKIST_PROJECTS_API_BASE pinning the preview or dev host
 # migrates to canonical; unset stays unset (module default

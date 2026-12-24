@@ -130,3 +130,9 @@ def test_bad_id_rejected_without_upstream_call():
     result = call(mcp, "vault_status", {"request_id": "../etc"})
     assert fake.calls == []
     assert "request_id" in str(result)
+
+
+def test_default_base_is_canonical(monkeypatch):
+    # dev vault retired 2026-12-23: no client may pin the dev host.
+    monkeypatch.delenv("VAULT_API_BASE", raising=False)
+    assert vault.DEFAULT_BASE == "https://vault.casuconsulto.click"
