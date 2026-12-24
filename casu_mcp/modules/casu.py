@@ -154,6 +154,21 @@ def build(client=None, fetch=None):
                                  if "/" not in p[3:])}
 
     @mcp.tool(description=(
+        "The onboarding front door: WELCOME.md from "
+        "agent.casuconsulto.click, served through mcp for agents "
+        "with no http fetch tool (gemini foreign test, dec 23). "
+        "Read this first when arriving cold. Read-only."))
+    async def casu_welcome() -> dict:
+        url = os.environ.get(
+            "CASU_WELCOME_URL",
+            "https://agent.casuconsulto.click/WELCOME.md")
+        text = await _text(fetch, url)
+        if not text:
+            return {"ok": False, "error": "welcome unreachable",
+                    "url": url}
+        return {"url": url, "text": text}
+
+    @mcp.tool(description=(
         "Where a project lives: registry entry (type, tier, "
         "hosting, canonical/preview host, source dir, doctor "
         "flags) by name or host substring. Read-only."))
@@ -204,14 +219,28 @@ def build(client=None, fetch=None):
         "Read-only."))
     async def casu_spec_show(slug: str,
                              provenance: bool = False) -> dict:
-        if not _SLUG.match(slug or ""):
+        # Accept what casu_spec_search hands back: a flat slug, a
+        # nested path (agent-onboarding/SPEC), or a repo path
+        # (specs/agent-onboarding/SPEC.md). A bare directory slug
+        # resolves to its SPEC.md (gemini foreign test, dec 23).
+        name = (slug or "").strip()
+        if name.startswith("specs/"):
+            name = name[len("specs/"):]
+        if name.endswith(".md"):
+            name = name[:-3]
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_/-]*", name) \
+                or ".." in name:
             return {"ok": False, "status": 400,
-                    "error": "slug must be a slug"}
+                    "error": "slug must be a slug or spec path"}
         corpus = await _specs()
-        path = ("provenance/%s.provenance.md" % slug if provenance
-                else "%s.md" % slug)
-        if path not in corpus:
-            return {"ok": False, "error": "no spec %s" % path,
+        if provenance:
+            candidates = ["provenance/%s.provenance.md" % name]
+        else:
+            candidates = [name + ".md", name + "/SPEC.md",
+                          name + "/spec.md"]
+        path = next((c for c in candidates if c in corpus), None)
+        if path is None:
+            return {"ok": False, "error": "no spec %s" % candidates[0],
                     "slugs": [r["slug"] for r in _spec_rows(corpus)]}
         return {"slug": slug, "path": path, "text": corpus[path]}
 
