@@ -97,6 +97,47 @@ never re-buzz the phone. Enrollment ceremonies are not
 proposals and do not fit the contract, so they are not
 surfaced. Deck failure never touches the proposal or phone.
 
+Proposal queue + cap override (oz dec 23 2026): proposals queue
+fifo in the agent (max 8 queued + 1 signable); an ssh proposal at
+the head while the live-grant cap (default 1) is full sits
+blocked-on-cap until a grant ends or oz signs a cap_override
+admitting that one proposal. Relay side, the agent may post a
+proposal payload early with queue_state "queued" or
+"blocked-on-cap" (plus queue_position / blocked_reason): stored,
+ledger "queued" event, NO phone push, NO deck fan-out, and the
+page cannot answer it (409 -- queued proposals carry no nonce
+and are not signable). Promotion is an agent re-post of the same
+request_id with queue_state "admitted" (or legacy no-state) and a
+fresh signable expiry/canonical: that re-post, and only it, fires
+push + deck + the ledger pending event (plus
+"admitted-by-override" when admitted_via="override"). Payloads
+with no queue_state are signable exactly as before, so the
+current agent is unaffected; unknown fields pass through.
+Queue state contract (approve slice): {node_id, queue:
+{max_live_ssh, live_ssh_grants:[{id,purpose,fingerprint,
+expires_at,user}], signable:{request_id,kind,purpose,expires_at}
+|null, queued:[{request_id,kind,purpose,position,blocked_reason,
+expires_at,fingerprint}], cap_override|null}} -- embedded in a
+proposal payload as its queue object, posted standalone to
+agent POST /queue-state {node_id, queue}, and relay-served to
+the approve page at GET /page/queue/<node_id> (unknown node
+404s). The latest snapshot also rides deck args (queue object +
+live_grants/cap aliases). Cap override passthrough: the approve
+page POSTs /page/cap-overrides {node_id, message:{kind:
+"cap_override", cap_override, nonce, assertion}} (challenge
+sha256(canonical||nonce||node_id); shape-checked only here, the
+agent verifies); the relay stores it separately from the
+proposal answer (admission is not approval -- answered/deck
+state untouched), records ledger override-signed, and forwards
+it to the agent mailbox (GET /cap-overrides?node_id=, DELETE
+/cap-overrides/{admit_id}, per-proposal GET/DELETE
+/proposals/{id}/cap-override-response, also inline on
+queue-state / proposal re-posts / intent claim+list while
+pending). Override expiry records ledger override-expired
+(relay sweep at the signed expiry, or earlier when the agent
+reports it via queue-state ledger_events); expiry never touches
+live grants or the admitted proposal.
+
 Subscriptions are the one persisted thing here, deliberately:
 they are config-like (a phone subscribes once and expects the
 doorbell to keep working across relay restarts/deploys), while the
@@ -145,6 +186,15 @@ APPROVE_ORIGIN = "https://approve.casuconsulto.click"
 GRACE_SECONDS = 60          # serve/store a little past expires_at
 MAX_TTL_SECONDS = 20 * 60   # agent sets 15 min (oz dec 18); cap
                             # storage lifetime with skew headroom
+MAX_QUEUE_TTL_SECONDS = 4 * 3600 + 15 * 60  # queued entries wait
+                            # <=4h (oz dec 23) + skew headroom
+MAX_OVERRIDE_TTL_SECONDS = 4 * 3600 + 5 * 60  # cap_override
+                            # expires_at <=4h + skew headroom
+QUEUE_STATES = ("queued", "blocked-on-cap", "admitted")
+# "signable" is accepted as an alias for admitted on the wire.
+SIGNABLE_STATES = ("admitted",)
+MAX_QUEUE_SNAPSHOT = 9      # 8 queued + 1 signable (oz dec 23)
+MAX_LIVE_GRANTS_SNAPSHOT = 8
 REVOCATION_TTL = 15 * 60    # agent freshness window is 5 min
 MAX_ENTRIES = 64            # per kind; one node, one pending at a time
 AGENT_BODY_CAP = 64 * 1024
@@ -166,7 +216,11 @@ _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 # clock is injectable for tests
 now_fn = time.time
 
-_proposals = {}    # request_id -> {payload, expires, response}
+_proposals = {}    # request_id -> {payload, expires, response, ...}
+_queue_snapshot = None  # latest agent {node_id, queue, live_grants,
+                   # cap, updated_at}; in-memory like the mailbox
+_overrides = {}    # admit_request_id -> {answer, node_id, expires,
+                   # override_id, ledger_signed, ledger_expired}
 _enrollments = {}  # enrollment_id -> {payload, expires, response}
 _revocations = []  # [{id, node_id, message, expires}]
 _rate = {}         # (bucket, ip) -> [timestamps]
@@ -186,10 +240,13 @@ push_transport = None
 
 def _reset_for_tests():
     global _subs_cache, _subs_cache_path, _deck_unconfigured_warned
+    global _queue_snapshot
     for task in list(_deck_delivery.values()):
         task.cancel()
     _deck_delivery.clear()
     _proposals.clear()
+    _queue_snapshot = None
+    _overrides.clear()
     _enrollments.clear()
     _revocations.clear()
     _rate.clear()
@@ -208,10 +265,23 @@ def _sweep():
         # expiry is a resolution the deck must hear about, unless an
         # answer already cleared its entry. Unknown id deck-side
         # clears nothing, so a duplicate would be harmless; the
-        # flag just keeps the audit resolution truthful.
-        if not entry.get("deck_cleared"):
+        # flag just keeps the audit resolution truthful. Queued /
+        # blocked entries never reached the deck (fan-out is
+        # signable-only), so they expire ledger-only.
+        if entry.get("signable_ever") and not entry.get("deck_cleared"):
             _schedule_deck_clear(key, "expired")
+        if not entry.get("deck_cleared"):
             _ledger_resolved(entry, "expired")
+    # cap overrides: signed expiry passing is a ledger event
+    # (override-expired) exactly once; the record then lingers an
+    # hour so a late agent poll still sees the answer, then goes.
+    for key in list(_overrides):
+        record = _overrides[key]
+        if record["expires"] <= now and not record["ledger_expired"]:
+            record["ledger_expired"] = True
+            _ledger_override_event(record, "override-expired")
+        if record["expires"] + 3600 <= now:
+            del _overrides[key]
     for key in [k for k, v in _enrollments.items()
                 if v["expires"] <= now]:
         del _enrollments[key]
@@ -283,7 +353,7 @@ async def _read_json(request, cap):
     return obj, None
 
 
-def _parse_expiry(payload):
+def _parse_expiry(payload, max_ttl=MAX_TTL_SECONDS):
     """expires_at (rfc3339) -> epoch deadline incl. grace, or None."""
     raw = payload.get("expires_at")
     if not isinstance(raw, str):
@@ -296,9 +366,346 @@ def _parse_expiry(payload):
         dt = dt.replace(tzinfo=timezone.utc)
     deadline = dt.timestamp() + GRACE_SECONDS
     now = now_fn()
-    if deadline <= now or deadline > now + MAX_TTL_SECONDS + GRACE_SECONDS:
+    if deadline <= now or deadline > now + max_ttl + GRACE_SECONDS:
         return None
     return deadline
+
+
+def _parse_iso_epoch(raw):
+    if not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+# --- proposal queue state (oz dec 23 2026) ----------------------------------
+# Vocabulary: queued (waiting fifo in the agent), blocked-on-cap
+# (queue head, ssh, live-grant cap full, not signable), admitted
+# (signable; "signable" accepted as a wire alias). Absent
+# queue_state = admitted, the pre-queue wire shape.
+
+def _queue_state_of(payload):
+    """Normalized queue_state, None when absent (legacy signable),
+    or False when present but unknown (refuse at the door rather
+    than guess signability)."""
+    raw = payload.get("queue_state")
+    if raw is None:
+        prop = payload.get("proposal")
+        if isinstance(prop, dict):
+            raw = prop.get("queue_state")
+    if raw is None:
+        return None
+    if raw == "signable":
+        return "admitted"
+    return raw if raw in QUEUE_STATES else False
+
+
+def _is_signable_state(state):
+    return state is None or state in SIGNABLE_STATES
+
+
+def _clean_str(value, cap):
+    if not isinstance(value, str):
+        return None
+    cleaned = " ".join(value.split())
+    return _truncate(cleaned, cap) if cleaned else None
+
+
+def _clean_int(value, lo, hi):
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and lo <= value <= hi:
+        return value
+    return None
+
+
+def _sanitize_live_ssh_grants(raw):
+    """live_ssh_grants -> [{id, purpose, fingerprint, expires_at,
+    user}] (approve-slice contract). Summary only."""
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for item in raw[:MAX_LIVE_GRANTS_SNAPSHOT]:
+        if not isinstance(item, dict):
+            continue
+        entry = {
+            "id": _clean_str(item.get("id", item.get("grant_id")), 128),
+            "purpose": _clean_str(
+                item.get("purpose", item.get("reason")), 512),
+            "fingerprint": _clean_str(item.get("fingerprint"), 128),
+            "expires_at": _clean_str(item.get("expires_at"), 40),
+            "user": _clean_str(item.get("user"), 64),
+        }
+        out.append({k: v for k, v in entry.items() if v is not None})
+    return out
+
+
+def _sanitize_queued_entries(raw):
+    """queued -> [{request_id, kind, purpose, position,
+    blocked_reason, expires_at, fingerprint}] (approve-slice
+    contract). Legacy queue_state/reason spellings tolerated on
+    input; output is the contract shape only."""
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for item in raw[:MAX_QUEUE_SNAPSHOT]:
+        if not isinstance(item, dict):
+            continue
+        state = item.get("queue_state", item.get("state"))
+        blocked_reason = _clean_str(item.get("blocked_reason"), 200)
+        if blocked_reason is None and state == "blocked-on-cap":
+            blocked_reason = "blocked-on-cap"
+        entry = {
+            "request_id": _clean_str(item.get("request_id"), 128),
+            "kind": _clean_str(item.get("kind"), 32),
+            "purpose": _clean_str(
+                item.get("purpose", item.get("reason")), 512),
+            "position": _clean_int(
+                item.get("position", item.get("queue_position")),
+                1, MAX_QUEUE_SNAPSHOT),
+            "blocked_reason": blocked_reason,
+            "expires_at": _clean_str(
+                item.get("expires_at",
+                         item.get("queue_expires_at")), 40),
+            "fingerprint": _clean_str(item.get("fingerprint"), 128),
+        }
+        out.append({k: v for k, v in entry.items() if v is not None})
+    return out
+
+
+def _sanitize_signable(raw):
+    if not isinstance(raw, dict):
+        return None
+    entry = {
+        "request_id": _clean_str(raw.get("request_id"), 128),
+        "kind": _clean_str(raw.get("kind"), 32),
+        "purpose": _clean_str(
+            raw.get("purpose", raw.get("reason")), 512),
+        "expires_at": _clean_str(raw.get("expires_at"), 40),
+    }
+    entry = {k: v for k, v in entry.items() if v is not None}
+    return entry or None
+
+
+def _sanitize_cap_override(raw):
+    if not isinstance(raw, dict):
+        return None
+    entry = {
+        "id": _clean_str(raw.get("id"), 128),
+        "admit_request_id": _clean_str(
+            raw.get("admit_request_id"), 128),
+        "max_live_ssh": _clean_int(raw.get("max_live_ssh"), 2, 4),
+        "expires_at": _clean_str(raw.get("expires_at"), 40),
+        "issued_at": _clean_str(raw.get("issued_at"), 40),
+    }
+    entry = {k: v for k, v in entry.items() if v is not None}
+    return entry or None
+
+
+def _empty_queue_object():
+    return {"max_live_ssh": 1, "live_ssh_grants": [],
+            "signable": None, "queued": [], "cap_override": None}
+
+
+def _sanitize_queue_object(raw):
+    """The approve-slice queue contract object:
+    {max_live_ssh, live_ssh_grants:[{id,purpose,fingerprint,
+    expires_at,user}], signable:{request_id,kind,purpose,
+    expires_at}|null, queued:[{request_id,kind,purpose,position,
+    blocked_reason,expires_at,fingerprint}], cap_override|null}.
+    Whitelisted summary fields only -- no canonical bytes, nonce,
+    or key material rides a snapshot."""
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "max_live_ssh": _clean_int(raw.get("max_live_ssh"), 1, 4)
+        or 1,
+        "live_ssh_grants": _sanitize_live_ssh_grants(
+            raw.get("live_ssh_grants")) or [],
+        "signable": _sanitize_signable(raw.get("signable")),
+        "queued": _sanitize_queued_entries(raw.get("queued")) or [],
+        "cap_override": _sanitize_cap_override(
+            raw.get("cap_override")),
+    }
+
+
+def _set_queue_snapshot(node_id, body):
+    """Store the latest agent queue snapshot from any carrier
+    (proposal payload queue object, intent claim, queue-state
+    post). The contract shape is body["queue"] as an object;
+    legacy carriers naming queue as a list and/or live_grants /
+    cap merge into the same object. Returns True when stored."""
+    global _queue_snapshot
+    raw_queue = body.get("queue")
+    queue_obj = _sanitize_queue_object(raw_queue)
+    legacy_queued = _sanitize_queued_entries(raw_queue) \
+        if isinstance(raw_queue, list) else None
+    legacy_grants = _sanitize_live_ssh_grants(body.get("live_grants"))
+    cap = body.get("cap") if isinstance(body.get("cap"), dict) \
+        else None
+    if queue_obj is None and legacy_queued is None \
+            and legacy_grants is None and cap is None:
+        return False
+    snap = dict(_queue_snapshot or {})
+    if isinstance(node_id, str) and node_id:
+        snap["node_id"] = node_id
+    if queue_obj is not None:
+        snap["queue"] = queue_obj
+        # an explicit cap_override (incl. null = cap returned)
+        # from the agent outranks relay-synthesized override state
+        snap["cap_override_explicit"] = "cap_override" in raw_queue
+    else:
+        merged = dict(snap.get("queue") or _empty_queue_object())
+        if legacy_queued is not None:
+            merged["queued"] = legacy_queued
+        if legacy_grants is not None:
+            merged["live_ssh_grants"] = legacy_grants
+        if cap is not None:
+            max_live = _clean_int(cap.get("max_live_ssh"), 1, 4)
+            if max_live is not None:
+                merged["max_live_ssh"] = max_live
+        snap["queue"] = merged
+    snap["updated_at"] = datetime.fromtimestamp(
+        now_fn(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _queue_snapshot = snap
+    return True
+
+
+def _purpose_of(payload):
+    prop = payload.get("proposal")
+    for candidate in (payload.get("ssh"), payload.get("exec"),
+                      prop if isinstance(prop, dict) else None,
+                      payload):
+        if isinstance(candidate, dict):
+            purpose = _clean_str(
+                candidate.get("reason", candidate.get("purpose")),
+                512)
+            if purpose:
+                return purpose
+    return None
+
+
+def _synthesized_queue_object(node_id=None):
+    """Queue contract object from mailbox entries when the agent
+    has not posted a snapshot: queued/blocked in position order,
+    the signable one, cap 1, no live grants known."""
+    queue_obj = _empty_queue_object()
+    queued = []
+    for request_id, entry in _proposals.items():
+        payload = entry["payload"]
+        if node_id and payload.get("node_id") not in (None, node_id):
+            continue
+        state = entry.get("queue_state")
+        if _is_signable_state(state):
+            if queue_obj["signable"] is None:
+                queue_obj["signable"] = {
+                    k: v for k, v in {
+                        "request_id": request_id,
+                        "kind": _proposal_kind(payload),
+                        "purpose": _purpose_of(payload),
+                        "expires_at": _clean_str(
+                            payload.get("expires_at"), 40),
+                    }.items() if v is not None}
+            continue
+        queued.append({k: v for k, v in {
+            "request_id": request_id,
+            "kind": _proposal_kind(payload),
+            "purpose": _purpose_of(payload),
+            "position": _clean_int(payload.get("queue_position"), 1,
+                                   MAX_QUEUE_SNAPSHOT),
+            "blocked_reason": _clean_str(
+                payload.get("blocked_reason"), 200)
+            or ("blocked-on-cap" if state == "blocked-on-cap"
+                else None),
+            "expires_at": _clean_str(payload.get("expires_at"), 40),
+        }.items() if v is not None})
+    queued.sort(key=lambda e: e.get("position")
+                or MAX_QUEUE_SNAPSHOT + 1)
+    queue_obj["queued"] = queued
+    return queue_obj
+
+
+def _active_cap_override(node_id=None):
+    """Relay-known unexpired cap override as a queue-object
+    cap_override summary, or None."""
+    now = now_fn()
+    for admit_id, record in _overrides.items():
+        if record["expires"] <= now or record.get("ledger_expired"):
+            continue
+        if node_id and record.get("node_id") not in (None, node_id):
+            continue
+        message = record.get("answer") or {}
+        signed = message.get("cap_override") \
+            if isinstance(message, dict) else None
+        signed = signed if isinstance(signed, dict) else message
+        return {k: v for k, v in {
+            "id": record.get("override_id"),
+            "admit_request_id": admit_id,
+            "max_live_ssh": _clean_int(
+                signed.get("max_live_ssh"), 2, 4),
+            "expires_at": record.get("expires_at"),
+            "issued_at": _clean_str(signed.get("issued_at"), 40),
+        }.items() if v is not None}
+    return None
+
+
+def _queue_view(node_id=None):
+    """{node_id, queue, updated_at}: latest agent snapshot in the
+    approve-slice contract shape, synthesized from the mailbox
+    when the agent has not posted one for this node. A relay-held
+    signed override fills cap_override unless the agent snapshot
+    explicitly states it (incl. null)."""
+    snap = _queue_snapshot or {}
+    if snap.get("queue") is not None and (
+            node_id is None or snap.get("node_id") in (None, node_id)):
+        queue_obj = dict(snap["queue"])
+        if not snap.get("cap_override_explicit"):
+            queue_obj["cap_override"] = \
+                queue_obj.get("cap_override") \
+                or _active_cap_override(node_id or snap.get("node_id"))
+        return {"node_id": snap.get("node_id") or node_id,
+                "queue": queue_obj,
+                "updated_at": snap.get("updated_at")}
+    queue_obj = _synthesized_queue_object(node_id)
+    queue_obj["cap_override"] = _active_cap_override(node_id)
+    return {"node_id": node_id, "queue": queue_obj,
+            "updated_at": None}
+
+
+def _known_queue_request(request_id):
+    """True when request_id is a mailbox proposal or named in the
+    latest queue snapshot (signable or queued)."""
+    if request_id in _proposals:
+        return True
+    snap = _queue_snapshot or {}
+    queue_obj = snap.get("queue") or {}
+    signable = queue_obj.get("signable") or {}
+    if signable.get("request_id") == request_id:
+        return True
+    return any(isinstance(q, dict)
+               and q.get("request_id") == request_id
+               for q in queue_obj.get("queued") or [])
+
+
+def _pending_overrides(node_id=None):
+    """Signed cap_override messages awaiting agent pickup:
+    [{admit_request_id, message}] (answer mirrors message for
+    readers built against the proposal-response shape)."""
+    now = now_fn()
+    out = []
+    for admit_id, record in _overrides.items():
+        if record["answer"] is None or record["expires"] <= now:
+            continue
+        if node_id and record.get("node_id") not in (None, node_id):
+            continue
+        out.append({"admit_request_id": admit_id,
+                    "message": record["answer"],
+                    "answer": record["answer"]})
+    return out
 
 
 # --- web push (phase 2b.1 slice B) ----------------------------------------
@@ -842,9 +1249,14 @@ def _deck_proposal_args(payload):
     """__local_proposal args from the same summary the phone
     doorbell carries: title + scope summary + approve deep link.
     No canonical bytes, no nonce/challenge, nothing signable --
-    the deck entry is notification only."""
+    the deck entry is notification only. When the agent reports
+    queue state (oz dec 23), the args also carry the queue +
+    live grants + cap snapshot (latest known, refreshed on every
+    delivery-loop re-publish) so the deck approvals queue can show
+    queued/blocked state beside the signable entry. Legacy
+    payloads with no queue reporting keep the exact old shape."""
     note = _push_payload(payload)
-    return {
+    args = {
         "id": payload.get("request_id"),
         "proposal_kind": _proposal_kind(payload),
         "title": note["title"],
@@ -852,6 +1264,21 @@ def _deck_proposal_args(payload):
         "approve_url": note["url"],
         "expires_at": payload.get("expires_at"),
     }
+    state = _queue_state_of(payload)
+    if state is not None or _queue_snapshot is not None:
+        view = _queue_view()
+        args["queue_state"] = state or "admitted"
+        args["queue_position"] = _clean_int(
+            payload.get("queue_position"), 1, MAX_QUEUE_SNAPSHOT)
+        args["blocked"] = state == "blocked-on-cap"
+        args["blocked_reason"] = _clean_str(
+            payload.get("blocked_reason"), 200)
+        args["queue"] = view["queue"]
+        args["live_grants"] = view["queue"]["live_ssh_grants"]
+        args["cap"] = {"max_live_ssh": view["queue"]["max_live_ssh"],
+                       "live_ssh": len(
+                           view["queue"]["live_ssh_grants"])}
+    return args
 
 
 async def _publish_deck(cmd, args):
@@ -1005,6 +1432,54 @@ def _ledger_proposed(payload):
     return base
 
 
+def _ledger_queue_event(entry, resolution, summary_suffix=""):
+    """queued / admitted-by-override event on the proposal's own
+    ledger arc (same id/base as proposed/resolved)."""
+    base = entry.get("ledger_base")
+    if not base:
+        return
+    from . import approval_ledger
+    event = dict(base)
+    if summary_suffix:
+        event["scope_summary"] = _truncate(
+            (event["scope_summary"] + " · " + summary_suffix).strip(" ·"),
+            1000)
+    approval_ledger.record(
+        resolution=resolution,
+        resolved_at=approval_ledger._iso(now_fn()), **event)
+
+
+def _ledger_override_event(record, resolution):
+    """override-signed / override-expired on the override's own
+    arc (id = override request id, class local-agent.cap-override;
+    summary names the admitted proposal, cap, and expiry -- never
+    the signature)."""
+    from . import approval_ledger
+    answer = record.get("answer") or {}
+    signed = answer.get("cap_override") \
+        if isinstance(answer, dict) else None
+    signed = signed if isinstance(signed, dict) else answer
+    admit = record.get("admit_request_id")
+    max_live = signed.get("max_live_ssh")
+    summary = "cap override admitting %s" % admit
+    if isinstance(max_live, int):
+        summary += ", max_live_ssh %d" % max_live
+    if record.get("expires_at"):
+        summary += ", expires " + str(record["expires_at"])
+    approval_ledger.record(
+        id=record.get("override_id") or ("override-" + str(admit)),
+        kind="ssh", class_="local-agent.cap-override",
+        title="local-agent ssh cap override",
+        scope_summary=summary, origin="local-agent",
+        requested_at=record.get("requested_at")
+        or approval_ledger._iso(now_fn()),
+        expires_at=record.get("expires_at"),
+        resolution=resolution,
+        resolved_at=approval_ledger._iso(now_fn()),
+        answered_via="phone-passkey"
+        if resolution == "override-signed" else None)
+
+
 def _ledger_resolved(entry, resolution, answered_via=None):
     base = entry.get("ledger_base")
     if not base or entry.get("ledger_resolved"):
@@ -1044,13 +1519,38 @@ async def agent_post_proposal(request):
             or len(set(kinds)) > 1:
         return _err(
             "proposal kind must be grant, update, exec, or ssh", 400)
-    deadline = _parse_expiry(payload)
+    # queue state (oz dec 23): absent = signable (legacy wire);
+    # queued/blocked-on-cap posts are stored silently -- no push,
+    # no deck, not answerable -- until a promotion re-post admits
+    # the same request_id. Unknown states refuse rather than
+    # guess signability.
+    state = _queue_state_of(payload)
+    if state is False:
+        return _err("queue_state must be queued, blocked-on-cap, "
+                    "or admitted", 400)
+    signable = _is_signable_state(state)
+    admitted_via = payload.get("admitted_via")
+    if admitted_via is not None and admitted_via not in (
+            "promotion", "override"):
+        return _err("admitted_via must be promotion or override", 400)
+    deadline = _parse_expiry(
+        payload, MAX_TTL_SECONDS if signable
+        else MAX_QUEUE_TTL_SECONDS)
     if deadline is None:
         return _err("expires_at missing, past, or too far out", 400)
     if request_id not in _proposals and len(_proposals) >= MAX_ENTRIES:
         return _err("mailbox full", 429)
     existing = _proposals.get(request_id)
-    _proposals[request_id] = {
+    if existing is not None and existing.get("signable_ever") \
+            and not signable:
+        # a signable proposal never demotes back into the queue:
+        # oz may be looking at it, and its nonce is live.
+        return _err("proposal already signable; cannot re-queue", 409)
+    # any queue/grants snapshot riding the payload refreshes the
+    # latest-known view for deck + approve page.
+    _set_queue_snapshot(payload.get("node_id"), payload)
+    was_signable = bool(existing and existing.get("signable_ever"))
+    entry = {
         "payload": payload, "expires": deadline,
         # re-posting the same proposal must not wipe an answer that
         # already landed (agent re-posts only until first 2xx, but a
@@ -1065,18 +1565,67 @@ async def agent_post_proposal(request):
         if existing else 0,
         "deck_delivered": existing.get("deck_delivered", False)
         if existing else False,
+        "queue_state": state,
+        "signable_ever": was_signable or signable,
+        "ledger_queued": existing.get("ledger_queued", False)
+        if existing else False,
+        "ledger_proposed": existing.get("ledger_proposed", False)
+        if existing else False,
     }
-    if existing is None:
-        _proposals[request_id]["ledger_base"] = \
-            _ledger_proposed(payload)
-        # new proposal only: phone push once (signable only --
-        # the queued-intent doorbell is gone, oz dec 18). Deck
-        # delivery loop runs until answered/expired.
+    _proposals[request_id] = entry
+    if entry["ledger_base"] is None:
+        from . import approval_ledger
+        entry["ledger_base"] = _ledger_base(
+            payload, approval_ledger._iso(now_fn()))
+    if not signable:
+        # queued/blocked: ledger "queued" on entry and on state
+        # change (queued <-> blocked-on-cap); position-only
+        # re-posts stay silent. No fan-out of any kind.
+        if not entry["ledger_queued"] or (
+                existing is not None
+                and existing.get("queue_state") != state):
+            entry["ledger_queued"] = True
+            suffix = state
+            position = _clean_int(payload.get("queue_position"), 1,
+                                  MAX_QUEUE_SNAPSHOT)
+            if position:
+                suffix += " position %d" % position
+            reason = _clean_str(payload.get("blocked_reason"), 200)
+            if reason:
+                suffix += ": " + reason
+            _ledger_queue_event(entry, "queued", suffix)
+    elif not was_signable:
+        # first signable post -- a brand-new proposal, or the
+        # promotion re-post of a queued/blocked one. This is the
+        # fan-out moment (oz dec 23: fan-out only when signable):
+        # ledger pending (+ admitted-by-override), phone push
+        # once, deck delivery loop.
+        # refresh the base from the signable payload (expiry +
+        # summary are the signable ones now, not the queue wait's);
+        # requested_at stays the first-seen time.
+        entry["ledger_base"] = _ledger_base(
+            payload, entry["ledger_base"]["requested_at"])
+        if admitted_via == "override":
+            _ledger_queue_event(entry, "admitted-by-override",
+                                "admitted by cap override")
+        from . import approval_ledger
+        approval_ledger.record_proposed(**entry["ledger_base"])
+        entry["ledger_proposed"] = True
         _schedule_push(payload)
-    # every post (re-)arms deck delivery: a re-post must not
-    # re-buzz the phone, but it heals a loop lost to a restart.
-    _schedule_deck_proposal(payload)
-    return _json({"ok": True, "request_id": request_id})
+    if signable:
+        # every signable post (re-)arms deck delivery: a re-post
+        # must not re-buzz the phone, but it heals a loop lost to
+        # a restart.
+        _schedule_deck_proposal(payload)
+    out = {"ok": True, "request_id": request_id,
+           "queue_state": state or "admitted",
+           "signable": signable}
+    pending = _pending_overrides(payload.get("node_id"))
+    if pending:
+        # override pickup rides the re-post the agent is already
+        # making while blocked; no extra poll needed.
+        out["overrides"] = pending
+    return _json(out)
 
 
 async def agent_post_enrollment(request):
@@ -1200,6 +1749,114 @@ async def agent_delete_push_subscriptions(request):
     return _json({"ok": True, "removed": removed})
 
 
+async def agent_post_queue_state(request):
+    """Queue/grants snapshot heartbeat (oz dec 23): the agent
+    posts {node_id, queue, live_grants, cap} whenever the queue or
+    live grants change without a proposal post (grant ends,
+    override cap returns). Stored latest-only for deck args + the
+    approve page queue view. Optional ledger_events report
+    agent-observed lifecycle the relay cannot see itself
+    (override-expired early cap return, admitted-by-override);
+    vocabulary is closed and deduped where the relay also emits.
+    Response carries pending signed cap_override answers, so the
+    heartbeat doubles as override pickup."""
+    auth = _agent_authorized(request)
+    if auth is None:
+        return _err("relay key not configured", 503)
+    if not auth:
+        return _err("unauthorized", 401)
+    _sweep()
+    payload, err = await _read_json(request, AGENT_BODY_CAP)
+    if err:
+        return err
+    node_id = payload.get("node_id")
+    if node_id is not None and not (
+            isinstance(node_id, str) and _ID_RE.match(node_id)):
+        return _err("node_id malformed", 400)
+    _set_queue_snapshot(node_id, payload)
+    events = payload.get("ledger_events")
+    if events is not None:
+        if not isinstance(events, list) or len(events) > 16:
+            return _err("ledger_events must be a list of at most 16",
+                        400)
+        for event in events:
+            if not isinstance(event, dict):
+                return _err("ledger_events entries must be objects",
+                            400)
+            name = event.get("event")
+            if name not in ("override-expired",
+                            "admitted-by-override"):
+                return _err("ledger event must be override-expired "
+                            "or admitted-by-override", 400)
+            if name == "override-expired":
+                admit = event.get("admit_request_id")
+                record = _overrides.get(admit) \
+                    if isinstance(admit, str) else None
+                if record is not None:
+                    if not record["ledger_expired"]:
+                        record["ledger_expired"] = True
+                        _ledger_override_event(
+                            record, "override-expired")
+                elif isinstance(event.get("id"), str) \
+                        and _ID_RE.match(event["id"]):
+                    # override the relay never carried (agent-local
+                    # expiry after a relay restart): still record.
+                    _ledger_override_event(
+                        {"override_id": event["id"],
+                         "admit_request_id": admit,
+                         "answer": {}, "expires_at": None},
+                        "override-expired")
+            else:
+                request_id = event.get("request_id",
+                                       event.get("admit_request_id"))
+                entry = _proposals.get(request_id) \
+                    if isinstance(request_id, str) else None
+                if entry is not None:
+                    _ledger_queue_event(
+                        entry, "admitted-by-override",
+                        "admitted by cap override")
+    return _json({"ok": True,
+                  "overrides": _pending_overrides(node_id)})
+
+
+async def agent_cap_override_response(request):
+    """Signed cap_override pickup, mirroring the proposal
+    response route: GET returns the page's signed answer, DELETE
+    acks it (the record stays until override expiry so the
+    ledger override-expired event still fires)."""
+    auth = _agent_authorized(request)
+    if auth is None:
+        return _err("relay key not configured", 503)
+    if not auth:
+        return _err("unauthorized", 401)
+    _sweep()
+    record = _overrides.get(request.path_params["request_id"])
+    if request.method == "DELETE":
+        if record is not None:
+            record["answer"] = None
+        return _json({"ok": True})
+    if record is None or record["answer"] is None:
+        return _err("no cap override yet", 404)
+    return _json(record["answer"])
+
+
+async def agent_list_cap_overrides(request):
+    """Agent mailbox for signed cap_override messages:
+    GET /cap-overrides?node_id= -> {ok, overrides:
+    [{admit_request_id, message}]}. Ack with DELETE
+    /cap-overrides/{admit_request_id} (or the per-proposal
+    cap-override-response route)."""
+    auth = _agent_authorized(request)
+    if auth is None:
+        return _err("relay key not configured", 503)
+    if not auth:
+        return _err("unauthorized", 401)
+    _sweep()
+    node_id = request.query_params.get("node_id") or None
+    return _json({"ok": True,
+                  "overrides": _pending_overrides(node_id)})
+
+
 # --- page routes (approval origin, no credential; signature is it) -------
 
 async def page_options(request):
@@ -1224,7 +1881,198 @@ async def page_get_proposal(request):
         return _err("proposal not found or expired", 404, cors=True)
     out = dict(entry["payload"])
     out["answered"] = entry["response"] is not None
+    if entry.get("queue_state") is not None \
+            or _queue_snapshot is not None:
+        # queue view rides along once the agent reports queue
+        # state (oz dec 23): the approve page renders queued /
+        # blocked / live-grants from this. Legacy payloads keep
+        # the exact pre-queue shape.
+        view = _queue_view()
+        out["queue_state"] = entry.get("queue_state") or "admitted"
+        out["signable"] = _is_signable_state(entry.get("queue_state"))
+        out["queue"] = view["queue"]
+        out["live_grants"] = view["queue"]["live_ssh_grants"]
+        out["cap"] = {"max_live_ssh": view["queue"]["max_live_ssh"],
+                      "live_ssh": len(
+                          view["queue"]["live_ssh_grants"])}
     return _json(out, cors=True)
+
+
+async def page_get_queue(request):
+    """Approve-page queue payload (approve-slice contract):
+    GET /page/queue/<node_id> -> {node_id, queue:{max_live_ssh,
+    live_ssh_grants:[{id,purpose,fingerprint,expires_at,user}],
+    signable:{request_id,kind,purpose,expires_at}|null,
+    queued:[{request_id,kind,purpose,position,blocked_reason,
+    expires_at,fingerprint}], cap_override|null}}. Relay-served
+    from the agent's latest embedded/posted snapshot, synthesized
+    from the mailbox when none. Unknown node 404s -- no listing
+    of nodes."""
+    gate = _page_gate(request)
+    if gate:
+        return gate
+    node_id = request.path_params["node_id"]
+    snap = _queue_snapshot or {}
+    known = snap.get("node_id") == node_id or any(
+        entry["payload"].get("node_id") == node_id
+        for entry in _proposals.values())
+    if not known:
+        return _err("queue not found or expired", 404, cors=True)
+    view = _queue_view(node_id)
+    return _json({"node_id": node_id, "queue": view["queue"]},
+                 cors=True)
+
+
+def _store_cap_override(node_id, message):
+    """Validate + store one signed cap_override message
+    {kind:"cap_override", cap_override:{action,id,
+    admit_request_id,max_live_ssh,expires_at,issued_at,node_id},
+    nonce, assertion}. Shape checks only: the challenge is
+    sha256(canonical||nonce||node_id) and the agent verifies the
+    assertion -- the relay is an untrusted mailbox and forwards
+    the message unchanged. Returns (record, error_response)."""
+    if not isinstance(message, dict) \
+            or message.get("kind") != "cap_override":
+        return None, _err("message.kind must be cap_override", 400,
+                          cors=True)
+    signed = message.get("cap_override")
+    if not isinstance(signed, dict):
+        return None, _err("message.cap_override required", 400,
+                          cors=True)
+    if signed.get("action") is not None and not isinstance(
+            signed["action"], str):
+        return None, _err("cap_override.action malformed", 400,
+                          cors=True)
+    override_id = signed.get("id")
+    if not isinstance(override_id, str) \
+            or not _ID_RE.match(override_id):
+        return None, _err("cap_override.id required", 400, cors=True)
+    admit_id = signed.get("admit_request_id")
+    if not isinstance(admit_id, str) or not _ID_RE.match(admit_id):
+        return None, _err("cap_override.admit_request_id required",
+                          400, cors=True)
+    if signed.get("node_id") not in (None, node_id):
+        return None, _err("cap_override.node_id mismatch", 400,
+                          cors=True)
+    max_live = signed.get("max_live_ssh")
+    if not isinstance(max_live, int) or isinstance(max_live, bool) \
+            or not 2 <= max_live <= 4:
+        return None, _err("max_live_ssh must be an integer in 2..4",
+                          400, cors=True)
+    expires = _parse_iso_epoch(signed.get("expires_at"))
+    now = now_fn()
+    if expires is None or expires <= now \
+            or expires > now + MAX_OVERRIDE_TTL_SECONDS:
+        return None, _err("expires_at missing, past, or too far out",
+                          400, cors=True)
+    nonce = message.get("nonce")
+    if not isinstance(nonce, str) or not nonce or len(nonce) > 512:
+        return None, _err("message.nonce required", 400, cors=True)
+    if not isinstance(message.get("assertion"), dict):
+        return None, _err("message.assertion required", 400,
+                          cors=True)
+    if not _known_queue_request(admit_id):
+        return None, _err("proposal not found or expired", 404,
+                          cors=True)
+    entry = _proposals.get(admit_id)
+    if entry is not None and entry["payload"].get("node_id") \
+            not in (None, node_id):
+        return None, _err("node_id mismatch", 400, cors=True)
+    existing = _overrides.get(admit_id)
+    record = {
+        "answer": message, "node_id": node_id,
+        "admit_request_id": admit_id, "override_id": override_id,
+        "expires": expires, "expires_at": signed.get("expires_at"),
+        "requested_at": signed.get("issued_at")
+        if isinstance(signed.get("issued_at"), str) else None,
+        "ledger_signed": bool(existing
+                              and existing["override_id"] == override_id
+                              and existing["ledger_signed"]),
+        "ledger_expired": False,
+    }
+    _overrides[admit_id] = record
+    if _queue_snapshot is not None:
+        # a fresh signed override outranks an agent snapshot that
+        # explicitly said cap_override null before it existed
+        _queue_snapshot["cap_override_explicit"] = False
+    if not record["ledger_signed"]:
+        record["ledger_signed"] = True
+        _ledger_override_event(record, "override-signed")
+    return record, None
+
+
+async def page_post_cap_overrides(request):
+    """Signed cap_override from the approve page queue view
+    (approve-slice contract): POST /page/cap-overrides
+    {node_id, message:{kind:"cap_override", cap_override,
+    nonce, assertion}}. Stored separately from the proposal
+    answer (admission is not approval -- answered/deck state
+    untouched) and forwarded to the agent mailbox. Last answer
+    wins until the agent acks, same raced-garbage reasoning as
+    proposal answers."""
+    gate = _page_gate(request)
+    if gate:
+        return gate
+    body, err = await _read_json(request, PAGE_BODY_CAP)
+    if err:
+        return err
+    node_id = body.get("node_id")
+    if not isinstance(node_id, str) or not _ID_RE.match(node_id):
+        return _err("node_id required", 400, cors=True)
+    record, err = _store_cap_override(node_id, body.get("message"))
+    if err:
+        return err
+    return _json({"ok": True,
+                  "admit_request_id": record["admit_request_id"]},
+                 cors=True)
+
+
+async def page_post_cap_override(request):
+    """Per-proposal alias of POST /page/cap-overrides: accepts
+    the contract {node_id, message} body or a flat signed
+    cap_override object, with admit_request_id pinned to the
+    path. The contract endpoint above is canonical."""
+    gate = _page_gate(request)
+    if gate:
+        return gate
+    admit_id = request.path_params["request_id"]
+    body, err = await _read_json(request, PAGE_BODY_CAP)
+    if err:
+        return err
+    if isinstance(body.get("message"), dict):
+        node_id = body.get("node_id")
+        message = body["message"]
+        signed = message.get("cap_override")
+        if isinstance(signed, dict) and signed.get(
+                "admit_request_id") not in (None, admit_id):
+            return _err("admit_request_id mismatch", 400, cors=True)
+        if isinstance(signed, dict):
+            signed.setdefault("admit_request_id", admit_id)
+    else:
+        # flat legacy shape: wrap into the contract message
+        signed = {k: body[k] for k in (
+            "action", "id", "admit_request_id", "max_live_ssh",
+            "expires_at", "issued_at", "node_id") if k in body}
+        if signed.get("admit_request_id") not in (None, admit_id):
+            return _err("admit_request_id mismatch", 400, cors=True)
+        signed["admit_request_id"] = admit_id
+        node_id = body.get("node_id")
+        message = {"kind": body.get("kind"), "cap_override": signed,
+                   "nonce": body.get("nonce"),
+                   "assertion": body.get("assertion")}
+    if node_id is None:
+        entry = _proposals.get(admit_id)
+        node_id = entry["payload"].get("node_id") \
+            if entry is not None else (_queue_snapshot or {}).get(
+                "node_id")
+    if not isinstance(node_id, str) or not _ID_RE.match(node_id):
+        return _err("node_id required", 400, cors=True)
+    record, err = _store_cap_override(node_id, message)
+    if err:
+        return err
+    return _json({"ok": True,
+                  "admit_request_id": record["admit_request_id"]},
+                 cors=True)
 
 
 async def page_post_proposal_response(request):
@@ -1234,6 +2082,12 @@ async def page_post_proposal_response(request):
     entry = _proposals.get(request.path_params["request_id"])
     if entry is None:
         return _err("proposal not found or expired", 404, cors=True)
+    if not _is_signable_state(entry.get("queue_state")):
+        # queued/blocked proposals carry no nonce and are not
+        # signable (oz dec 23); an answer here could only be
+        # garbage racing the promotion.
+        return _err("proposal is %s, not signable"
+                    % entry.get("queue_state"), 409, cors=True)
     msg, err = await _read_json(request, PAGE_BODY_CAP)
     if err:
         return err
@@ -1444,6 +2298,14 @@ def routes():
         Route(p + "/proposals", agent_post_proposal, methods=["POST"]),
         Route(p + "/proposals/{request_id}/response",
               agent_proposal_response, methods=["GET", "DELETE"]),
+        Route(p + "/proposals/{request_id}/cap-override-response",
+              agent_cap_override_response, methods=["GET", "DELETE"]),
+        Route(p + "/cap-overrides", agent_list_cap_overrides,
+              methods=["GET"]),
+        Route(p + "/cap-overrides/{request_id}",
+              agent_cap_override_response, methods=["DELETE"]),
+        Route(p + "/queue-state", agent_post_queue_state,
+              methods=["POST"]),
         Route(p + "/enrollments", agent_post_enrollment, methods=["POST"]),
         Route(p + "/enrollments/{enrollment_id}/response",
               agent_enrollment_response, methods=["GET", "DELETE"]),
@@ -1458,6 +2320,12 @@ def routes():
               methods=["GET", "OPTIONS"]),
         Route(p + "/page/proposals/{request_id}/response",
               page_post_proposal_response, methods=["POST", "OPTIONS"]),
+        Route(p + "/page/proposals/{request_id}/cap-override",
+              page_post_cap_override, methods=["POST", "OPTIONS"]),
+        Route(p + "/page/cap-overrides", page_post_cap_overrides,
+              methods=["POST", "OPTIONS"]),
+        Route(p + "/page/queue/{node_id}", page_get_queue,
+              methods=["GET", "OPTIONS"]),
         Route(p + "/page/enrollments/by-code/{code_hash}",
               page_get_enrollment_by_code, methods=["GET", "OPTIONS"]),
         Route(p + "/page/enrollments/{enrollment_id}",

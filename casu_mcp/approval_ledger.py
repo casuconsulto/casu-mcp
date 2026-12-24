@@ -13,8 +13,13 @@ sync merges by id, latest seq wins for current state. Rows are
 hash-chained (prev_hash/entry_hash over canonical fields) so
 tampering with the file is detectable, not just impolite.
 
-Recorded: local-agent relay proposals (grant/update/exec) and
-card-bus cards (approval/dialogue), proposed + resolved.
+Recorded: local-agent relay proposals (grant/update/exec/ssh) and
+card-bus cards (approval/dialogue), proposed + resolved. Proposal
+queue + cap override (oz dec 23 2026) adds queue lifecycle events
+on the same rows: queued (waiting in the agent queue, incl.
+blocked-on-cap), admitted-by-override, override-signed,
+override-expired. Admission is not approval: an admitted proposal
+still gets its own pending -> approved/denied/expired arc.
 Never recorded: canonical bytes, nonce, challenge, signatures,
 approve urls. Title/scope summary only -- the same summary the
 phone doorbell and deck toast already carry.
@@ -40,7 +45,9 @@ from starlette.responses import JSONResponse
 log = logging.getLogger(__name__)
 
 PREFIX = "/approvals/v1"
-RESOLUTIONS = ("pending", "approved", "denied", "expired", "refused")
+RESOLUTIONS = ("pending", "approved", "denied", "expired", "refused",
+               "queued", "admitted-by-override", "override-signed",
+               "override-expired")
 MAX_LIMIT = 500
 DEFAULT_LIMIT = 100
 

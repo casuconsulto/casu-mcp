@@ -50,7 +50,11 @@ relay and card-bus contracts, deployment history — is preserved in
 - **approval plumbing** beside the mcp endpoints: a relay mailbox
   and "card bus" that carry approval requests to the author's phone
   and desktop, with web-push notifications, so gated actions wait
-  for a human answer.
+  for a human answer. proposals queue fifo on the laptop (one
+  signable at a time; an ssh proposal held by the live-grant cap
+  sits blocked-on-cap) and only the signable one notifies; the
+  author can passkey-sign a cap override from the approval page's
+  queue view to admit one queued proposal past the cap.
 
 ## how it works
 

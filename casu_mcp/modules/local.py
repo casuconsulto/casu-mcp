@@ -24,7 +24,8 @@ def _summary(intent):
         "approval_url", "proposal_expires_at", "completed_at",
         "detail", "jobs", "cwd", "reason", "max_job_seconds",
         "max_concurrent", "ttl_seconds", "intent_ttl_seconds",
-        "public_key")}
+        "public_key", "queue_state", "queue_position", "blocked",
+        "blocked_reason", "admitted_via", "queue_expires_at")}
 
 
 def build(store=None):
@@ -151,13 +152,19 @@ def build(store=None):
         "Status of a local-agent proposal intent by intent_id "
         "(from local_exec_propose or local_ssh_propose; kind "
         "names exec vs ssh), or the latest intent when "
-        "omitted. Statuses: queued (waiting for laptop pickup), "
-        "claimed (laptop picked it up; request_id/approval_url/"
-        "proposal_expires_at name the signable proposal once "
-        "posted), approved / denied / expired / refused (detail "
-        "carries denial text or the agent's refusal reason; jobs "
-        "lists started job records when approved), cancelled. "
-        "Also returns the current queued count. Read-only."))
+        "omitted. Statuses: queued (waiting for laptop pickup, "
+        "claimed_at null; or claimed into the laptop's fifo "
+        "proposal queue, claimed_at set, queue_position 1=head), "
+        "blocked-on-cap (queue head held because the ssh "
+        "live-grant cap is full; blocked_reason says why, oz "
+        "may sign a cap override on the approve page or cancel "
+        "it), admitted / claimed (signable proposal posted; "
+        "request_id/approval_url/proposal_expires_at name it, "
+        "admitted_via promotion|override), approved / denied / "
+        "expired / refused (detail carries denial text or the "
+        "agent's refusal reason; jobs lists started job records "
+        "when approved), cancelled. Also returns the current "
+        "queued-for-pickup count. Read-only."))
     async def local_proposal_status(
             intent_id: Optional[str] = None) -> dict:
         try:
@@ -175,12 +182,14 @@ def build(store=None):
 
     @mcp.tool(description=(
         "Cancel a queued local-agent proposal intent by "
-        "intent_id, before the laptop claims it. Once claimed "
-        "this refuses: the signable proposal may already be "
-        "live, and withdrawing it means denying it on the "
-        "approval page or letting it expire -- this queue cannot "
-        "unsend it. Cancelling an already-cancelled intent is "
-        "idempotent ok."))
+        "intent_id: waiting for pickup, queued in the laptop's "
+        "proposal queue, or blocked-on-cap at its head "
+        "(cancelling the blocked head unblocks the fifo behind "
+        "it). Once admitted/claimed signable this refuses: the "
+        "proposal may already be live, and withdrawing it "
+        "means denying it on the approval page or letting it "
+        "expire -- this queue cannot unsend it. Cancelling an "
+        "already-cancelled intent is idempotent ok."))
     async def local_proposal_cancel(intent_id: str) -> dict:
         try:
             intent = store.cancel(intent_id)

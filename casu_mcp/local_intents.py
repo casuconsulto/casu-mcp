@@ -57,6 +57,29 @@ the signable proposal may already be live, and withdrawing it is
 the agent's/oz's call, not this queue's), queued -> expired
 (intent_ttl_seconds elapsed unclaimed), claimed -> expired
 (proposal_expires_at + grace elapsed without a completion).
+
+Proposal queue + cap override (oz dec 23 2026): the agent may
+claim an intent into its own fifo proposal queue instead of only
+claiming when nothing is pending. The claim body may carry
+queue_state queued|blocked-on-cap|admitted ("signable" alias),
+queue_position (1 = head), blocked_reason, admitted_via
+promotion|override, queue_expires_at, node_id, and queue /
+live_grants / cap snapshots (forwarded to the relay's latest
+queue view for deck + approve page). Status vocabulary:
+queued (api queue, claimed_at null; or agent queue, claimed_at
+set -- list ?status=queued is pickup-only, unclaimed),
+blocked-on-cap (queue head held by the ssh live-grant cap),
+admitted (signable proposal posted), claimed (legacy claim with
+no queue_state, signable assumed). Re-claiming reports
+transitions (queued -> blocked-on-cap -> admitted); admitted /
+legacy claimed never demote. Agent-queued/blocked intents expire
+after the 4h queue wait (queue_expires_at when the agent names
+one), not on intent expiry, which bounds pickup only. Cancel
+removes a queued/blocked intent (the agent reconciles via
+?status=claimed|all and drops it from its queue); admitted /
+legacy claimed refuse, the signable proposal may be live.
+Claim/list responses carry pending signed cap_override answers
+when node_id is known, mirroring the relay pickup.
 """
 import base64
 import json
@@ -76,10 +99,15 @@ log = logging.getLogger(__name__)
 
 PREFIX = relay.PREFIX  # /local-agent/relay/v1
 
-STATUSES = ("queued", "claimed", "approved", "denied", "expired",
-            "refused", "cancelled")
+STATUSES = ("queued", "claimed", "blocked-on-cap", "admitted",
+            "approved", "denied", "expired", "refused", "cancelled")
 TERMINAL = ("approved", "denied", "expired", "refused", "cancelled")
 COMPLETE_STATUSES = ("approved", "denied", "expired", "refused")
+# claimed-family: agent has accepted the intent (into its queue,
+# blocked at its head, admitted signable, or legacy claimed).
+CLAIMED_FAMILY = ("claimed", "blocked-on-cap", "admitted")
+QUEUE_STATES = ("queued", "blocked-on-cap", "admitted")
+QUEUE_WAIT_SECONDS = 4 * 3600  # agent queue wait cap (oz dec 23)
 
 # shape caps mirror local-agent exec.go where they exist there;
 # the agent remains the authority and re-checks all of them.
@@ -205,22 +233,45 @@ def _save(intents):
         raise StoreError("intent state unwritable; failing closed")
 
 
+def _is_agent_queued(intent):
+    """Claimed into the agent queue / blocked at its head: waiting,
+    not signable. Status queued with claimed_at set, or
+    blocked-on-cap."""
+    return intent["status"] == "blocked-on-cap" or (
+        intent["status"] == "queued"
+        and intent.get("claimed_at") is not None)
+
+
+def _is_active(intent):
+    return intent["status"] == "queued" \
+        or intent["status"] in CLAIMED_FAMILY
+
+
 def _sweep(intents):
     """Expire queued/claimed intents past their windows. Returns
     True when anything changed (caller persists)."""
     now = now_fn()
     changed = False
     for intent in intents:
-        if intent["status"] == "queued":
+        deadline = None
+        detail = None
+        if intent["status"] == "queued" \
+                and intent.get("claimed_at") is None:
             deadline = _parse_iso(intent.get("intent_expires_at"))
-            if deadline is not None and deadline <= now:
-                intent["status"] = "expired"
-                intent["detail"] = intent.get("detail") or \
-                    "intent expired before laptop pickup"
-                intent["completed_at"] = _iso(now)
-                intent["updated_at"] = _iso(now)
-                changed = True
-        elif intent["status"] == "claimed":
+            detail = "intent expired before laptop pickup"
+        elif _is_agent_queued(intent):
+            # queue wait, not intent expiry (which bounds pickup
+            # only) and not signable ttl (not yet admitted):
+            # agent-named queue_expires_at, else claimed_at + 4h.
+            deadline = _parse_iso(intent.get("queue_expires_at"))
+            if deadline is None:
+                claimed = _parse_iso(intent.get("claimed_at"))
+                deadline = (claimed + QUEUE_WAIT_SECONDS
+                            if claimed is not None else None)
+            if deadline is not None:
+                deadline += CLAIMED_GRACE_SECONDS
+            detail = "proposal queue wait elapsed without admission"
+        elif intent["status"] in ("claimed", "admitted"):
             deadline = _parse_iso(intent.get("proposal_expires_at"))
             if deadline is not None:
                 deadline += CLAIMED_GRACE_SECONDS
@@ -228,13 +279,13 @@ def _sweep(intents):
                 claimed = _parse_iso(intent.get("claimed_at"))
                 deadline = (claimed + CLAIM_FALLBACK_SECONDS
                             if claimed is not None else None)
-            if deadline is not None and deadline <= now:
-                intent["status"] = "expired"
-                intent["detail"] = intent.get("detail") or \
-                    "proposal window elapsed without completion"
-                intent["completed_at"] = _iso(now)
-                intent["updated_at"] = _iso(now)
-                changed = True
+            detail = "proposal window elapsed without completion"
+        if deadline is not None and deadline <= now:
+            intent["status"] = "expired"
+            intent["detail"] = intent.get("detail") or detail
+            intent["completed_at"] = _iso(now)
+            intent["updated_at"] = _iso(now)
+            changed = True
     return changed
 
 
@@ -271,8 +322,20 @@ def _find(intents, intent_id):
     return None
 
 
+_QUEUE_FIELD_DEFAULTS = {
+    "queue_state": None, "queue_position": None, "blocked": False,
+    "blocked_reason": None, "admitted_via": None,
+    "queue_expires_at": None, "node_id": None,
+}
+
+
 def _public(intent):
-    return json.loads(json.dumps(intent))
+    out = json.loads(json.dumps(intent))
+    # records stored before the queue slice lack these fields;
+    # readers always see the full vocabulary.
+    for key, default in _QUEUE_FIELD_DEFAULTS.items():
+        out.setdefault(key, default)
+    return out
 
 
 # --- validation (shape/size/shell-form; agent is the authority) ------------
@@ -591,11 +654,17 @@ def _queue(fields, kind):
         "completed_at": None,
         "detail": None,
         "jobs": [],
+        "queue_state": None,
+        "queue_position": None,
+        "blocked": False,
+        "blocked_reason": None,
+        "admitted_via": None,
+        "queue_expires_at": None,
+        "node_id": None,
     })
 
     def mutate(intents):
-        active = sum(1 for i in intents
-                     if i["status"] in ("queued", "claimed"))
+        active = sum(1 for i in intents if _is_active(i))
         if active >= MAX_ACTIVE:
             raise IntentError(
                 "intent queue full (%d active); wait for pickup or "
@@ -615,7 +684,11 @@ def status(intent_id=None):
     (intent|None, queued_count). Raises IntentError for an
     unknown explicit id."""
     def mutate(intents):
-        queued = sum(1 for i in intents if i["status"] == "queued")
+        # pickup queue only: agent-queued intents are claimed,
+        # their position/blocked state rides the intent itself.
+        queued = sum(1 for i in intents
+                     if i["status"] == "queued"
+                     and i.get("claimed_at") is None)
         if intent_id is not None:
             intent = _find(intents, intent_id)
             if intent is None:
@@ -627,16 +700,20 @@ def status(intent_id=None):
 
 
 def cancel(intent_id):
-    """Cancel a queued intent. Claimed refuses: the signable
-    proposal may already be live and this queue cannot withdraw
-    it. Already-cancelled is idempotent ok."""
+    """Cancel a queued intent -- api-queued, agent-queued, or
+    blocked-on-cap (oz dec 23: cancel removes a queued entry;
+    cancelling the blocked head unblocks the fifo behind it).
+    The agent reconciles cancelled entries out of its queue via
+    the claimed/all list. Admitted / legacy claimed refuse: the
+    signable proposal may already be live and this queue cannot
+    withdraw it. Already-cancelled is idempotent ok."""
     def mutate(intents):
         intent = _find(intents, intent_id)
         if intent is None:
             raise IntentError("unknown intent_id %r" % intent_id)
         if intent["status"] == "cancelled":
             return _public(intent), False
-        if intent["status"] == "claimed":
+        if intent["status"] in ("claimed", "admitted"):
             raise IntentError(
                 "intent already claimed by the laptop; the signable "
                 "proposal may be live and cannot be cancelled here "
@@ -682,16 +759,85 @@ def _agent_view(intent):
 
 
 def list_for_agent(status_filter="queued"):
-    """FIFO pickup list for the agent. Default queued only;
-    status_filter claimed|all for reconciliation after a restart."""
+    """FIFO pickup list for the agent. Default queued = unclaimed
+    pickup only (agent-queued intents are already the agent's).
+    claimed = whole claimed family (agent-queued, blocked-on-cap,
+    admitted, legacy claimed) for reconciliation after a restart
+    or a cancel; blocked-on-cap|admitted narrow it; all = every
+    record."""
     def mutate(intents):
         if status_filter == "all":
             picked = intents
+        elif status_filter == "queued":
+            picked = [i for i in intents
+                      if i["status"] == "queued"
+                      and i.get("claimed_at") is None]
+        elif status_filter == "claimed":
+            picked = [i for i in intents
+                      if i["status"] in CLAIMED_FAMILY
+                      or _is_agent_queued(i)]
         else:
             picked = [i for i in intents
                       if i["status"] == status_filter]
         return [_agent_view(i) for i in picked], False
     return _transact(mutate)
+
+
+def _check_queue_fields(body):
+    """Validate optional agent-queue report fields on a claim
+    (oz dec 23). Returns the provided subset, normalized:
+    queue_state queued|blocked-on-cap|admitted ("signable"
+    alias), queue_position 1..9 (1 = head), blocked_reason,
+    admitted_via promotion|override, queue_expires_at (<=4h
+    wait + headroom), node_id. Unknown fields elsewhere in the
+    body stay tolerated; known fields with bad shapes refuse so
+    a typo never silently reads as signable."""
+    fields = {}
+    raw_state = body.get("queue_state")
+    if raw_state is not None:
+        if raw_state == "signable":
+            raw_state = "admitted"
+        if raw_state not in QUEUE_STATES:
+            raise IntentError(
+                "queue_state must be queued, blocked-on-cap, "
+                "or admitted")
+        fields["queue_state"] = raw_state
+    if body.get("queue_position") is not None:
+        position = body["queue_position"]
+        if not _is_int(position) or not 1 <= position <= 9:
+            raise IntentError(
+                "queue_position must be an integer in 1..9 "
+                "(1 = queue head)")
+        fields["queue_position"] = position
+    if body.get("blocked_reason") is not None:
+        reason = body["blocked_reason"]
+        if not isinstance(reason, str) or len(reason) > 200 \
+                or not _clean_text(reason):
+            raise IntentError(
+                "blocked_reason must be a clean string of at "
+                "most 200 chars")
+        fields["blocked_reason"] = reason.strip() or None
+    if body.get("admitted_via") is not None:
+        if body["admitted_via"] not in ("promotion", "override"):
+            raise IntentError(
+                "admitted_via must be promotion or override")
+        fields["admitted_via"] = body["admitted_via"]
+    if body.get("queue_expires_at") is not None:
+        deadline = _parse_iso(body["queue_expires_at"])
+        now = now_fn()
+        if deadline is None or deadline <= now or deadline > \
+                now + QUEUE_WAIT_SECONDS + 15 * 60:
+            raise IntentError(
+                "queue_expires_at missing, past, or beyond the "
+                "4h queue wait")
+        fields["queue_expires_at"] = _iso(deadline)
+    if body.get("node_id") is not None:
+        node_id = body["node_id"]
+        if not isinstance(node_id, str) \
+                or not relay._ID_RE.match(node_id):
+            raise IntentError("node_id malformed")
+        fields["node_id"] = node_id
+    return fields
 
 
 def _check_claim_fields(body):
@@ -736,12 +882,20 @@ def _apply_linkage(intent, fields):
 
 
 def claim(intent_id, body):
-    """queued -> claimed (agent pickup). Linkage fields
-    (request_id/approval_url/proposal_expires_at) are optional so
-    the agent may claim before or after posting the proposal;
-    re-claiming a claimed intent fills them in. Terminal or
-    expired intents refuse with their status."""
-    fields = _check_claim_fields(body or {})
+    """Agent pickup / queue report. Without queue_state this is
+    the legacy claim: queued -> claimed (signable assumed),
+    linkage fields (request_id/approval_url/
+    proposal_expires_at) optional, re-claim fills them in.
+    With queue_state (oz dec 23) the agent claims into its fifo
+    queue and reports transitions by re-claiming: queued
+    (position rides along) -> blocked-on-cap -> admitted.
+    Admitted and legacy claimed never demote to queued/blocked.
+    Queue/grants snapshots in the body forward to the relay's
+    latest queue view. Terminal intents refuse with status."""
+    body = body or {}
+    fields = _check_claim_fields(body)
+    queue_fields = _check_queue_fields(body)
+    state = queue_fields.get("queue_state")
 
     def mutate(intents):
         intent = _find(intents, intent_id)
@@ -749,13 +903,61 @@ def claim(intent_id, body):
             raise IntentError("unknown intent_id %r" % intent_id)
         if intent["status"] in TERMINAL:
             raise IntentError("intent already %s" % intent["status"])
+        current = intent["status"]
+        if state in ("queued", "blocked-on-cap") and current in (
+                "claimed", "admitted"):
+            raise IntentError(
+                "intent already %s; a signable proposal does not "
+                "demote into the queue" % current)
         _apply_linkage(intent, fields)
-        if intent["status"] == "queued":
-            intent["status"] = "claimed"
+        if intent.get("claimed_at") is None:
             intent["claimed_at"] = _iso(now_fn())
+        if state is None:
+            if current == "queued" \
+                    and intent.get("queue_state") is None:
+                # legacy first claim (claimed_at was just set
+                # above, or an old record): signable assumed.
+                intent["status"] = "claimed"
+            # agent-queued/blocked re-claim without queue_state:
+            # linkage fill only, state unchanged.
+        else:
+            intent["queue_state"] = state
+            intent["status"] = state
+            intent["blocked"] = state == "blocked-on-cap"
+            if state == "admitted":
+                intent["queue_position"] = None
+                intent["blocked_reason"] = None
+                intent["queue_expires_at"] = None
+                if "admitted_via" in queue_fields:
+                    intent["admitted_via"] = \
+                        queue_fields["admitted_via"]
+                elif current in ("queued", "blocked-on-cap"):
+                    intent["admitted_via"] = "promotion"
+            else:
+                if "queue_position" in queue_fields:
+                    intent["queue_position"] = \
+                        queue_fields["queue_position"]
+                elif state == "blocked-on-cap":
+                    intent["queue_position"] = 1
+                if "blocked_reason" in queue_fields:
+                    intent["blocked_reason"] = \
+                        queue_fields["blocked_reason"]
+                elif state == "queued":
+                    intent["blocked_reason"] = None
+                if "queue_expires_at" in queue_fields:
+                    intent["queue_expires_at"] = \
+                        queue_fields["queue_expires_at"]
+            if "node_id" in queue_fields:
+                intent["node_id"] = queue_fields["node_id"]
         intent["updated_at"] = _iso(now_fn())
         return _public(intent), True
-    return _transact(mutate)
+
+    intent = _transact(mutate)
+    # snapshot forwarding is visibility only; failure there must
+    # not fail the claim (relay sanitizers never raise on shape).
+    relay._set_queue_snapshot(
+        queue_fields.get("node_id") or intent.get("node_id"), body)
+    return intent
 
 
 def complete(intent_id, body):
@@ -854,13 +1056,20 @@ async def agent_list_intents(request):
     if gate:
         return gate
     status_filter = request.query_params.get("status", "queued")
-    if status_filter not in ("queued", "claimed", "all"):
-        return _err("status must be queued, claimed, or all", 400)
+    if status_filter not in ("queued", "claimed", "blocked-on-cap",
+                             "admitted", "all"):
+        return _err("status must be queued, claimed, "
+                    "blocked-on-cap, admitted, or all", 400)
     try:
         intents = list_for_agent(status_filter)
     except StoreError as exc:
         return _err(str(exc), 500)
-    return _json({"ok": True, "intents": intents})
+    out = {"ok": True, "intents": intents}
+    node_id = request.query_params.get("node_id")
+    if node_id:
+        # pickup poll doubles as cap-override pickup (oz dec 23)
+        out["overrides"] = relay._pending_overrides(node_id)
+    return _json(out)
 
 
 async def agent_claim_intent(request):
@@ -876,7 +1085,12 @@ async def agent_claim_intent(request):
         return _err(str(exc), _intent_error_status(exc))
     except StoreError as exc:
         return _err(str(exc), 500)
-    return _json({"ok": True, "intent": intent})
+    out = {"ok": True, "intent": intent}
+    pending = relay._pending_overrides(
+        body.get("node_id") or intent.get("node_id"))
+    if pending:
+        out["overrides"] = pending
+    return _json(out)
 
 
 async def agent_complete_intent(request):
