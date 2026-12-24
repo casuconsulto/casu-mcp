@@ -62,3 +62,10 @@ def test_endpoint_isolation_and_exact_path():
 def test_auth_fails_closed_without_token(monkeypatch):
     monkeypatch.delenv("MCP_BEARER_TOKEN", raising=False)
     assert not authorized({"authorization": "Bearer anything"})
+
+
+def test_all_endpoints_matches_properties():
+    from casu_mcp import oauth
+    from casu_mcp.app import PROPERTIES
+    assert sorted(oauth.ALL_ENDPOINTS) == sorted(PROPERTIES)
+    assert set(oauth.OPERATOR_ENDPOINTS) < set(PROPERTIES)

@@ -13,6 +13,7 @@ EXPECTED = ["casu_check", "casu_status", "casu_doctor", "casu_explain",
             "casu_elicit_results", "casu_dns_list",
             "casu_dns_doctor", "casu_rag_search", "casu_mcp_list",
             "casu_triage_box", "casu_triage_services",
+            "casu_tools", "casu_call",
             "wiki_search", "wiki_page", "wiki_candidate_list",
             "wiki_candidate_show", "wiki_propose"]
 
@@ -121,12 +122,12 @@ def run(coro):
     ).run_until_complete(coro)
 
 
-def call(name, args=None, scope=None):
+def call(name, args=None, scope=None, registry=None):
     fake = FakeElicit()
     tasks = FakeTasks()
     mcp = casu.build(client=fake, fetch=fake_fetch,
                      tasks_client=tasks,
-                     scope_fn=lambda: scope)
+                     scope_fn=lambda: scope, registry=registry)
 
     async def go():
         async with Client(mcp) as c:
@@ -159,8 +160,8 @@ def test_tool_surface_read_mostly():
     assert list_names() == EXPECTED
     assert list_names("mcp:casu mcp:wiki") == EXPECTED
     # full grant: operator tier visible (before mounted wiki)
-    assert list_names("mcp") == EXPECTED[:19] + OPERATOR \
-        + EXPECTED[19:]
+    assert list_names("mcp") == EXPECTED[:21] + OPERATOR \
+        + EXPECTED[21:]
     # no shell, no spec write, no elicit respond/done
     assert not any(w in n for n in EXPECTED + OPERATOR
                    for w in ("shell", "exec", "spec_new",
@@ -257,7 +258,7 @@ def test_operator_tier_narrow_denied():
             scope=scope)
         assert out["ok"] is False
         assert out["error"] == "insufficient_scope"
-        assert out["required_scope"] == "mcp"
+        assert out["required_scope"] == "mcp or mcp:operator"
         assert fake.calls == []
         out, fake, tasks = call(
             "wiki_candidate_dismiss",
@@ -310,3 +311,81 @@ def test_candidate_dismiss_guard_and_patch():
     assert tasks.calls[0] == (
         "PATCH", "/wiki-candidate-x",
         {"state": "na", "note": "test handoff, spent"})
+
+
+def _proxy_registry():
+    from casu_mcp.modules import tasks as tasks_module
+    return {"tasks": tasks_module.build(client=FakeTasks())}
+
+
+def test_proxy_narrow_denied():
+    for scope in (None, "mcp:casu mcp:wiki", "mcp:casu"):
+        out, _, _ = call("casu_tools", {"endpoint": "tasks"},
+                         scope=scope, registry=_proxy_registry())
+        assert out["ok"] is False
+        assert out["error"] == "insufficient_scope"
+        assert "tasks" not in out["reachable"]
+        out, _, _ = call(
+            "casu_call",
+            {"endpoint": "tasks", "tool": "tasks_list",
+             "args": {"state": "active"}},
+            scope=scope, registry=_proxy_registry())
+        assert out["ok"] is False
+        assert out["error"] == "insufficient_scope"
+
+
+def test_proxy_full_and_operator_allowed():
+    for scope in ("mcp", "mcp:operator"):
+        out, _, _ = call("casu_tools", {"endpoint": "tasks"},
+                         scope=scope, registry=_proxy_registry())
+        assert out["ok"] is True and out["count"] >= 7
+        by_name = {t["name"]: t for t in out["tools"]}
+        assert "never delete" in \
+            by_name["tasks_list"]["description"].lower()
+        assert by_name["tasks_list"]["input_schema"]["type"] \
+            == "object"
+        out, _, _ = call(
+            "casu_call",
+            {"endpoint": "tasks", "tool": "tasks_list",
+             "args": {"state": "active"}},
+            scope=scope, registry=_proxy_registry())
+        assert out["ok"] is True
+        assert out["result"]["count"] == 2
+    # operator tier stops at the excluded surfaces
+    for endpoint in ("bouncer", "discord", "local", "vault",
+                     "cads"):
+        out, _, _ = call("casu_tools", {"endpoint": endpoint},
+                         scope="mcp:operator",
+                         registry=_proxy_registry())
+        assert out["ok"] is False, endpoint
+        assert out["tier"] == "operator"
+
+
+def test_proxy_unknown_endpoint_and_tool():
+    out, _, _ = call("casu_tools", {"endpoint": "nope"},
+                     scope="mcp", registry=_proxy_registry())
+    assert out["ok"] is False
+    assert out["error"] == "unknown endpoint"
+    assert "tasks" in out["endpoints"]
+    out, _, _ = call(
+        "casu_call",
+        {"endpoint": "tasks", "tool": "tasks_nope", "args": {}},
+        scope="mcp", registry=_proxy_registry())
+    assert out["ok"] is False and out["error"] == "unknown tool"
+    assert "tasks_list" in out["available"]
+    out, _, _ = call(
+        "casu_call",
+        {"endpoint": "casu", "tool": "casu_call", "args": {}},
+        scope="mcp", registry=_proxy_registry())
+    assert out["ok"] is False
+    assert out["error"] == "no recursive proxy"
+
+
+def test_operator_scope_sees_operator_tools():
+    names = list_names("mcp:operator")
+    assert names == EXPECTED[:21] + OPERATOR + EXPECTED[21:]
+    out, fake, _ = call(
+        "elicit_close_session", {"session_id": "s-1"},
+        scope="mcp:operator")
+    assert fake.calls[0][0:2] == ("POST",
+                                   "/api/sessions/s-1/close")

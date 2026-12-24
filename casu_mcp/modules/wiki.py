@@ -8,8 +8,8 @@ at deploy time — never the old docs-site dataset (dec 23, oz:
 "the wiki thing should be based off of the wiki we are building
 now").
 
-Visibility is scope-aware (oz, dec 23): full grant ("mcp", muse /
-static bearer) searches and reads every node; a foreign downscoped
+Visibility is scope-aware (oz, dec 23): full/operator grant
+searches and reads every node; a narrow downscoped
 grant sees only visibility: public nodes (currently none — a miss
 is labeled as such, private titles never surface). There is no
 wiki write api, deliberately: wiki_propose lands a candidate as a
@@ -23,7 +23,7 @@ from typing import Optional
 
 from fastmcp import FastMCP
 
-from .. import auth
+from .. import auth, oauth
 from ..clients import PropertyClient
 
 _NODE_ID = re.compile(r"^wiki:[a-z]+/[a-z0-9-]+$")
@@ -61,7 +61,7 @@ def build(client=None, tasks_client=None, clock=time.time,
         if doc is None:
             return None, None
         nodes = doc.get("nodes", [])
-        if scope_fn() == "mcp":
+        if oauth.scope_is_operator(scope_fn()):
             return nodes, "operator (all nodes)"
         return ([n for n in nodes
                  if n.get("visibility") == "public"],

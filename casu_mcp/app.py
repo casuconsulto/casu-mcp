@@ -144,8 +144,25 @@ def build_app(properties=None):
     properties = PROPERTIES if properties is None else properties
     sub_apps = {}
     lifespans = []
+    # Shared instances for proxy chaining: casu gets the
+    # registry dict (filled with every property, itself
+    # included) so casu_tools/casu_call forward in-process to
+    # the same modules the endpoints serve.
+    registry = {}
+    instances = {}
     for name, build in properties.items():
-        mcp = build()
+        if name == "casu":
+            continue
+        instances[name] = build()
+    registry.update(instances)
+    if "casu" in properties:
+        build = properties["casu"]
+        try:
+            instances["casu"] = build(registry=registry)
+        except TypeError:
+            instances["casu"] = build()
+        registry["casu"] = instances["casu"]
+    for name, mcp in instances.items():
         sub = mcp.http_app(path="/", transport="streamable-http",
                            stateless_http=True, json_response=True)
         sub_apps["/" + name] = sub

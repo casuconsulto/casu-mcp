@@ -60,7 +60,23 @@ SCOPE = "mcp"
 # the token opens (enforced in auth.py). Metadata still advertises
 # only "mcp" so clients do not request the full set by enumeration —
 # narrowing is oz's consent-time choice, never the client's.
-GRANT_SCOPES = ("mcp:casu mcp:wiki", "mcp:casu", SCOPE)
+OPERATOR_SCOPE = "mcp:operator"
+# Every property endpoint on this server (app.PROPERTIES keys;
+# a chassis test pins the two lists equal).
+ALL_ENDPOINTS = (
+    "blog", "bouncer", "cads", "casu", "dashboard", "discord",
+    "elicit", "gigglebitch", "kinesys", "local", "player",
+    "pond", "ransom", "tacitus", "tasks", "trackist", "up",
+    "vault", "wiki")
+# Operator tier (dec 23, oz approved proxy chaining with tier
+# allowlists): everything except the surfaces that send as oz,
+# touch his laptop/secrets, or carry recovery check-ins.
+OPERATOR_ENDPOINTS = (
+    "blog", "casu", "dashboard", "elicit", "gigglebitch",
+    "kinesys", "player", "pond", "ransom", "tacitus", "tasks",
+    "trackist", "up", "wiki")
+GRANT_SCOPES = ("mcp:casu mcp:wiki", "mcp:casu",
+                OPERATOR_SCOPE, SCOPE)
 CODE_TTL = 300            # authorization codes: 5 minutes, single-use
 ACCESS_TTL = 3600         # access tokens: 1 hour
 REFRESH_TTL = 30 * 86400  # refresh tokens: 30 days, rotating
@@ -257,17 +273,52 @@ def access_token_scope(token):
     return row["scope"]
 
 
-def scope_allows_path(scope, path):
-    """True when a granted scope opens this property endpoint path.
+def scope_endpoints(scope):
+    """Endpoint names a granted scope reaches (proxy allowlist
+    and endpoint enforcement share this one map).
 
-    Bare "mcp" is the full surface (muse's grant). Otherwise every
-    part must be "mcp:<property>" and the path must name one of them.
+    Bare "mcp" = all 19. "mcp:operator" = OPERATOR_ENDPOINTS.
+    "mcp:<property>" parts name endpoints directly. Anything
+    else (incl. no scope) reaches nothing — fail closed.
     """
     parts = (scope or "").split()
     if SCOPE in parts:
+        return list(ALL_ENDPOINTS)
+    out = []
+    if OPERATOR_SCOPE in parts:
+        out.extend(OPERATOR_ENDPOINTS)
+    for part in parts:
+        if part.startswith("mcp:") and part != OPERATOR_SCOPE:
+            name = part[len("mcp:"):]
+            if name in ALL_ENDPOINTS and name not in out:
+                out.append(name)
+    return out
+
+
+def scope_tier(scope):
+    """full | operator | narrow | none, for tool maps/labels."""
+    parts = (scope or "").split()
+    if SCOPE in parts:
+        return "full"
+    if OPERATOR_SCOPE in parts:
+        return "operator"
+    return "narrow" if scope_endpoints(scope) else "none"
+
+
+def scope_is_operator(scope):
+    """Operator-tier tools (mounted on /casu) open for the full
+    grant and the operator grant, never narrow."""
+    return scope_tier(scope) in ("full", "operator")
+
+
+def scope_allows_path(scope, path):
+    """True when a granted scope opens this property endpoint path.
+    Full grant opens every path (a property registered tomorrow
+    is included); narrower tiers check the endpoint map."""
+    if SCOPE in (scope or "").split():
         return True
     prop = (path or "").strip("/")
-    return bool(prop) and ("mcp:" + prop) in parts
+    return bool(prop) and prop in scope_endpoints(scope)
 
 
 # ---------------------------------------------------------------- helpers
@@ -413,7 +464,8 @@ async def authorization_server_metadata(request):
         # against this list must find it, or it stops before
         # registering (gemini, dec 23). Requesting a scope grants
         # nothing by itself; oz's consent radio decides the grant.
-        "scopes_supported": [SCOPE, "mcp:casu", "mcp:wiki"],
+        "scopes_supported": [SCOPE, "mcp:casu", "mcp:wiki",
+                             OPERATOR_SCOPE],
     })
 
 
@@ -606,6 +658,11 @@ _GRANT_LABELS = (
      "casu + wiki only — operator reads, wiki propose; "
      "foreign-agent test scope"),
     ("mcp:casu", "casu only — operator reads, elicit create"),
+    (OPERATOR_SCOPE,
+     "operator — casu chaining to tasks, elicit, dashboard, "
+     "player, trackist, tacitus, blog, up, pond, kinesys, "
+     "ransom, gigglebitch, wiki; no bouncer/discord/local/"
+     "vault/cads"),
     (SCOPE, "everything — all property endpoints, incl. cads, "
             "discord admin, local proposals, bouncer send"),
 )

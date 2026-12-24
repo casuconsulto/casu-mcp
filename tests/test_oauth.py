@@ -379,3 +379,49 @@ def test_grant_duration_must_be_a_known_choice(client):
         grant_duration="forever"))
     assert r.status_code == 302
     assert "error=invalid_request" in r.headers["location"]
+
+
+def test_operator_scope_tier_endpoints():
+    eps = oauth.scope_endpoints("mcp:operator")
+    assert oauth.scope_tier("mcp:operator") == "operator"
+    assert oauth.scope_is_operator("mcp:operator")
+    assert oauth.scope_is_operator("mcp")
+    assert not oauth.scope_is_operator("mcp:casu mcp:wiki")
+    for name in ("casu", "wiki", "tasks", "elicit", "dashboard",
+                 "player", "trackist", "tacitus", "blog", "up",
+                 "pond", "kinesys", "ransom", "gigglebitch"):
+        assert name in eps, name
+        assert oauth.scope_allows_path("mcp:operator", "/" + name)
+    for name in ("bouncer", "discord", "local", "vault", "cads"):
+        assert name not in eps, name
+        assert not oauth.scope_allows_path(
+            "mcp:operator", "/" + name)
+    assert oauth.scope_endpoints("mcp") == list(
+        oauth.ALL_ENDPOINTS)
+    assert len(oauth.ALL_ENDPOINTS) == 19
+    assert oauth.scope_endpoints("mcp:casu mcp:wiki") == [
+        "casu", "wiki"]
+    assert oauth.scope_endpoints(None) == []
+    assert oauth.scope_tier(None) == "none"
+
+
+def test_operator_grant_consent_and_endpoints(client):
+    reg = register(client)
+    _, challenge = pkce()
+    r = client.get("/authorize", params=authorize_params(
+        reg["client_id"], challenge))
+    assert 'value="mcp:operator"' in r.text
+    assert "no bouncer/discord/local/vault/cads" in r.text
+    _, tokens = _grant(client, "mcp:operator")
+    assert tokens["scope"] == "mcp:operator"
+    auth = dict(ACCEPT,
+                authorization="Bearer " + tokens["access_token"])
+    assert client.post("/casu", json=INIT,
+                       headers=auth).status_code == 200
+    assert client.post("/wiki", json=INIT,
+                       headers=auth).status_code == 200
+    r = client.post("/cads", json=INIT, headers=auth)
+    assert r.status_code == 403
+    # operator refresh defaults to a day, like narrow
+    left = _refresh_ttl_left(tokens)
+    assert left <= oauth.FOREIGN_REFRESH_TTL
