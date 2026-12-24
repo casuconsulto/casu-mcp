@@ -221,6 +221,15 @@ for _new, _old in (("ELICIT_AGENT_TOKEN", "RATIFY_AGENT_TOKEN"),
                    ("ELICIT_API_BASE", "RATIFY_API_BASE")):
     if not existing.get(_new) and existing.get(_old):
         existing[_new] = existing[_old]
+# trackist canonical flip (dec 23 2026): a preserved
+# TRACKIST_PROJECTS_API_BASE pinning the preview or dev host
+# migrates to canonical; unset stays unset (module default
+# canonical).
+if existing.get("TRACKIST_PROJECTS_API_BASE") in (
+        "https://trackist.preview.casuconsulto.click",
+        "https://trackist-projects.dev.casuconsulto.click"):
+    existing["TRACKIST_PROJECTS_API_BASE"] = "https://trackist.casuconsulto.click"
+    print("trackist projects api base migrated -> canonical")
 # vault token blind install: a freshly streamed token wins over the
 # preserved box value; the incoming file is deleted either way.
 _vault_incoming = "/home/ubuntu/casu-mcp/.vault-agent-token.incoming"

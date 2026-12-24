@@ -4,7 +4,7 @@ Endpoint: POST https://mcp.casuconsulto.click/trackist. Trackist
 library is public; user projects live on the project backend
 (p-<id>) under the trackist host /api/projects/* (oz ruling
 dec 23 2026: part of trackist, no own canonical subdomain;
-preview host base until oz flips canonical routing),
+canonical host base since the dec 23 flip),
 server project storage is a reserved id namespace (p-<id>) with
 nothing behind it. So this module wraps what actually exists:
 
@@ -145,7 +145,7 @@ def build(client=None, tasks_client=None, clock=time.time,
         "TASKS_BRIDGE_TOKEN", read_token_env="TASKS_READ_TOKEN")
     projects_client = projects_client or PropertyClient(
         "TRACKIST_PROJECTS_API_BASE",
-        "https://trackist.preview.casuconsulto.click",
+        "https://trackist.casuconsulto.click",
         "TRACKIST_PROJECTS_AGENT_TOKEN")
     mcp = FastMCP("casu-trackist")
     cache = {"at": 0.0, "index": None}
