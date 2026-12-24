@@ -10,11 +10,35 @@ Fallback path (box loopback tooling): the static bearer
 Comparison is constant-time. Fails closed: neither credential
 configured/valid means every MCP request is rejected.
 """
+import contextvars
 import hmac
 import json
 import os
 
 from . import oauth
+
+
+# Granted scope of the request being served ("mcp" = full surface,
+# static bearer included; "mcp:casu mcp:wiki" = foreign grant).
+# Tools with visibility tiers (wiki) read this; set by middleware.
+_current_scope = contextvars.ContextVar("casu_mcp_scope",
+                                       default=None)
+
+
+def current_scope():
+    return _current_scope.get()
+
+
+def grant_scope(headers):
+    """Scope string for a credential, or None when invalid."""
+    header = headers.get("authorization", "")
+    if not header.startswith("Bearer "):
+        return None
+    presented = header[len("Bearer "):]
+    token = expected_token()
+    if token and hmac.compare_digest(presented, token):
+        return "mcp"
+    return oauth.access_token_scope(presented)
 
 
 def expected_token():
@@ -94,6 +118,7 @@ class BearerAuthMiddleware:
                    for k, v in scope.get("headers", [])}
         status = authorization_status(headers, scope.get("path", ""))
         if status == "ok":
+            _current_scope.set(grant_scope(headers))
             await self.app(scope, receive, send)
             return
         forbidden = status == "forbidden"

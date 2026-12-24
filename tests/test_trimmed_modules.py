@@ -86,27 +86,36 @@ def test_ransom_artists_trim():
 
 
 def test_wiki_search_page_propose():
-    index = {"generated": "2026-11-23", "branches": [
-        {"name": "creative", "entries": [
-            {"id": "abc123def456", "title": "about-creative",
-             "path": "wiki/creative/about.md",
-             "modified": "2026-11-12"},
-            {"id": "fff000fff000", "title": "other",
-             "path": "wiki/x/other.md", "modified": None}]}]}
-    fake = FakeClient(replies={
-        "/api/wiki.json": index,
-        "/entry/abc123def456/": {"branch": "creative",
-                                 "entry": {"body": "hi"}}})
+    corpus = {"generated": "2026-12-23T00:00:00Z", "nodes": [
+        {"id": "wiki:identity/oz", "kind": "identity",
+         "title": "oz", "summary": "the maintainer",
+         "visibility": "private", "status": "current",
+         "updated": "2026-12-22", "path": "wiki/nodes/identity-oz.md",
+         "body": "gary, goes by oz"},
+        {"id": "wiki:topic/onboarding", "kind": "topic",
+         "title": "onboarding", "summary": "front door",
+         "visibility": "public", "status": "current",
+         "updated": "2026-12-23", "path": "wiki/nodes/topic-onboarding.md",
+         "body": "welcome"}]}
     tasks = FakeClient(replies={"": {"ok": True, "id": "t1"}})
-    mcp = wiki.build(client=fake, tasks_client=tasks,
-                     clock=lambda: 1000.0)
-    out = call(mcp, "wiki_search", {"query": "about-creative"})
+    # operator tier: all nodes
+    mcp = wiki.build(tasks_client=tasks, corpus=corpus,
+                     scope_fn=lambda: "mcp")
+    out = call(mcp, "wiki_search", {"query": "maintainer"})
     assert out["total"] == 1
-    assert out["results"][0]["id"] == "abc123def456"
-    assert out["index_stale"] is True
-    assert "casu_rag_search" in out["note"]
-    out = call(mcp, "wiki_page", {"entry_id": "abc123def456"})
-    assert out["entry"]["body"] == "hi"
+    assert out["results"][0]["id"] == "wiki:identity/oz"
+    out = call(mcp, "wiki_page", {"entry_id": "wiki:identity/oz"})
+    assert out["node"]["body"] == "gary, goes by oz"
+    # foreign tier: public only, private id == missing id
+    mcp = wiki.build(tasks_client=tasks, corpus=corpus,
+                     scope_fn=lambda: "mcp:casu mcp:wiki")
+    out = call(mcp, "wiki_search", {"query": "maintainer"})
+    assert out["total"] == 0 and out["nodes_visible"] == 1
+    assert "public nodes only" in out["note"]
+    out = call(mcp, "wiki_search", {"query": "onboarding"})
+    assert out["total"] == 1
+    out = call(mcp, "wiki_page", {"entry_id": "wiki:identity/oz"})
+    assert out["ok"] is False
     out = call(mcp, "wiki_page", {"entry_id": "../etc"})
     assert out["status"] == 400
     out = call(mcp, "wiki_propose",
@@ -115,7 +124,6 @@ def test_wiki_search_page_propose():
     assert out["ok"] is True
     assert tasks.calls[0][2]["id"] == "wiki-candidate-new-node"
     assert "because" in tasks.calls[0][2]["details"]
-
 
 def test_blog_draft_forces_draft():
     fake = FakeClient(replies={"/posts": {"slug": "x",

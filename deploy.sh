@@ -41,6 +41,19 @@ venv/bin/pip install -q --upgrade pip
 venv/bin/pip install -q -r requirements.txt
 REMOTE_EOF
 
+echo "== living wiki corpus snapshot (private, state/) =="
+# wiki_search/wiki_page serve the living wiki being built now
+# (dec 23): snapshot nodes on the vm, install mode-600 into
+# state/ (never git, never public). Visibility enforced at read
+# time by grant scope in casu_mcp/modules/wiki.py.
+if python3 "$HERE/tools/build_wiki_corpus.py" > /tmp/wiki-corpus.json 2>/tmp/wiki-corpus.log; then
+  cat /tmp/wiki-corpus.log
+  ssh -i "$KEY" "$BOX" 'mkdir -p /home/ubuntu/casu-mcp/state && umask 077 && cat > /home/ubuntu/casu-mcp/state/wiki-corpus.json' < /tmp/wiki-corpus.json
+else
+  echo "wiki corpus build failed; preserving box snapshot if any"
+  cat /tmp/wiki-corpus.log || true
+fi
+
 echo "== vault agent token (blind install if present) =="
 # VAULT_AGENT_TOKEN (Dec 23, vault ratified): upstream bearer for the
 # vault module, twin minted by the vault service lane into

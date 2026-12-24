@@ -1,114 +1,131 @@
 """Wiki module — living wiki read + candidate proposal for agents.
 
-Endpoint: POST https://mcp.casuconsulto.click/wiki. Upstream reads:
-wiki.casuconsulto.click machine twins (/api/wiki.json index,
-/entry/<id>/?format=json) — public, no token. Search runs over the
-index (title/path/branch; bodies are not in the index, so search is
-labeled index-search, not full text).
+Endpoint: POST https://mcp.casuconsulto.click/wiki (tools also
+mounted on /casu). Corpus: the living wiki being built now
+(~/workspace/living-wiki/wiki/nodes, 115 nodes, private repo),
+snapshotted by tools/build_wiki_corpus.py into state/ on the box
+at deploy time — never the old docs-site dataset (dec 23, oz:
+"the wiki thing should be based off of the wiki we are building
+now").
 
-There is no wiki write api, deliberately: promotion is reviewed.
-wiki_propose therefore lands a candidate as a task (tasks api,
-token already held server-side) for oz/tacitus review — never a
-direct wiki write.
+Visibility is scope-aware (oz, dec 23): full grant ("mcp", muse /
+static bearer) searches and reads every node; a foreign downscoped
+grant sees only visibility: public nodes (currently none — a miss
+is labeled as such, private titles never surface). There is no
+wiki write api, deliberately: wiki_propose lands a candidate as a
+review task, never a direct wiki write.
 """
-import datetime
+import json
+import os
 import re
 import time
 from typing import Optional
 
 from fastmcp import FastMCP
 
+from .. import auth
 from ..clients import PropertyClient
 
-_ENTRY_ID = re.compile(r"^[a-z0-9]{6,32}$")
-_INDEX_TTL = 600.0
+_NODE_ID = re.compile(r"^wiki:[a-z]+/[a-z0-9-]+$")
+_CORPUS_PATH = os.environ.get(
+    "WIKI_CORPUS_PATH", "state/wiki-corpus.json")
 
 
-def build(client=None, tasks_client=None, clock=time.time):
+def build(client=None, tasks_client=None, clock=time.time,
+          corpus=None, scope_fn=None):
     """Return the wiki FastMCP instance (mounted at /wiki)."""
-    client = client or PropertyClient(
-        "WIKI_API_BASE", "https://wiki.casuconsulto.click")
     tasks_client = tasks_client or PropertyClient(
         "TASKS_API_BASE", "http://127.0.0.1:8005/tasks",
         "TASKS_BRIDGE_TOKEN", read_token_env="TASKS_READ_TOKEN")
+    scope_fn = scope_fn or auth.current_scope
     mcp = FastMCP("casu-wiki")
-    cache = {"at": 0.0, "index": None}
+    cache = {"mtime": None, "doc": corpus}
 
-    async def _index():
-        now = clock()
-        if cache["index"] is not None and now - cache["at"] < _INDEX_TTL:
-            return cache["index"]
-        out = await client.get("/api/wiki.json")
-        if isinstance(out, dict) and "branches" in out:
-            cache.update(at=now, index=out)
-        return out
+    def _corpus():
+        if corpus is not None:
+            return corpus
+        try:
+            mtime = os.path.getmtime(_CORPUS_PATH)
+        except OSError:
+            return None
+        if cache["doc"] is None or cache["mtime"] != mtime:
+            with open(_CORPUS_PATH, encoding="utf-8") as fh:
+                cache.update(mtime=mtime, doc=json.load(fh))
+        return cache["doc"]
+
+    def _visible():
+        """(nodes, tier) for this grant. Full grant: all nodes.
+        Foreign grant: public only. No scope (in-process tests
+        without middleware): public only, fail closed."""
+        doc = _corpus()
+        if doc is None:
+            return None, None
+        nodes = doc.get("nodes", [])
+        if scope_fn() == "mcp":
+            return nodes, "operator (all nodes)"
+        return ([n for n in nodes
+                 if n.get("visibility") == "public"],
+                "foreign (public nodes only)")
 
     @mcp.tool(description=(
-        "Search the living wiki index by title/path/branch "
-        "(index-search: entry bodies are not in the index, so a "
-        "miss does not prove absence — try fewer terms). Returns "
-        "entry id, title, branch, path, modified, url. Read-only."))
+        "Search the living wiki (nodes oz/tacitus are building "
+        "now) by title/summary/kind/body terms. Visibility is "
+        "scope-aware: foreign grants see public nodes only. "
+        "Returns id, kind, title, summary, status, updated. "
+        "Read-only."))
     async def wiki_search(query: str, limit: int = 20) -> dict:
         terms = [t for t in re.split(r"\W+", (query or "").lower())
                  if t]
         if not terms:
             return {"ok": False, "status": 400,
                     "error": "query required"}
-        index = await _index()
-        if not isinstance(index, dict) or "branches" not in index:
-            return index
+        nodes, tier = _visible()
+        if nodes is None:
+            return {"ok": False, "error": "wiki corpus not "
+                    "installed on this box"}
         hits = []
-        for branch in index["branches"]:
-            for entry in branch.get("entries", []):
-                hay = "%s %s %s" % (entry.get("title", ""),
-                                    entry.get("path", ""),
-                                    branch.get("name", ""))
-                score = sum(1 for t in terms if t in hay.lower())
-                if score == len(terms):  # all terms must match
-                    hits.append((score, {
-                        "id": entry.get("id"),
-                        "title": entry.get("title"),
-                        "branch": branch.get("name"),
-                        "path": entry.get("path"),
-                        "modified": entry.get("modified"),
-                        "url": "%s/entry/%s/" % (
-                            client.base, entry.get("id")),
-                    }))
-        hits.sort(key=lambda h: -h[0])
+        for n in nodes:
+            hay = " ".join(str(n.get(k) or "") for k in
+                           ("id", "kind", "title", "summary",
+                            "body")).lower()
+            if all(t in hay for t in terms):
+                hits.append({k: n.get(k) for k in
+                             ("id", "kind", "title", "summary",
+                              "status", "visibility", "updated",
+                              "path")})
         limit = max(1, min(100, limit))
-        # Name the index age plainly (gemini test, dec 23): the
-        # dataset is a dated copy, and a 0-hit answer against a
-        # stale index must not read as absence.
-        generated = index.get("generated")
-        age_days = None
-        try:
-            gen = datetime.date.fromisoformat(str(generated)[:10])
-            age_days = (datetime.date.today() - gen).days
-        except ValueError:
-            pass
-        stale = age_days is not None and age_days > 14
-        out = {"query": query, "search": "index (title/path/branch)",
-               "total": len(hits),
-               "results": [h[1] for h in hits[:limit]],
-               "index_generated": generated,
-               "index_age_days": age_days, "index_stale": stale}
-        if stale or not hits:
-            out["note"] = (
-                "index is a dated dataset copy; a miss here does "
-                "not prove absence — try casu_rag_search (kb+specs) "
-                "or casu_spec_search for current material")
+        doc = _corpus()
+        out = {"query": query, "search": "living wiki nodes",
+               "visibility_tier": tier,
+               "corpus_generated": doc.get("generated"),
+               "nodes_visible": len(nodes),
+               "total": len(hits), "results": hits[:limit]}
+        if not hits and tier.startswith("foreign"):
+            out["note"] = ("no public wiki nodes match (foreign "
+                           "grants see public nodes only); try "
+                           "casu_rag_search or casu_spec_search "
+                           "for current material")
         return out
 
     @mcp.tool(description=(
-        "One living wiki entry in full (body markdown, excerpt, "
-        "path, branch) by id from wiki_search. Read-only."))
+        "One living wiki node in full by id (wiki:<kind>/<slug> "
+        "from wiki_search). Foreign grants: public nodes only; "
+        "a private id answers exactly like a missing one. "
+        "Read-only."))
     async def wiki_page(entry_id: str) -> dict:
-        if not _ENTRY_ID.match(entry_id or ""):
+        if not _NODE_ID.match(entry_id or ""):
             return {"ok": False, "status": 400,
-                    "error": "entry_id must be the id from "
-                             "wiki_search"}
-        return await client.get(
-            "/entry/%s/" % entry_id, params={"format": "json"})
+                    "error": "entry_id must be wiki:<kind>/<slug> "
+                             "from wiki_search"}
+        nodes, tier = _visible()
+        if nodes is None:
+            return {"ok": False, "error": "wiki corpus not "
+                    "installed on this box"}
+        for n in nodes:
+            if n.get("id") == entry_id:
+                return {"node": n, "visibility_tier": tier}
+        return {"ok": False, "error": "no such node",
+                "visibility_tier": tier}
 
     @mcp.tool(description=(
         "Propose a living wiki candidate node. There is no wiki "
