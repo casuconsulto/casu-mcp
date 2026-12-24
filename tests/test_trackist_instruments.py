@@ -623,3 +623,319 @@ def test_bake_instrument_shapes_and_clamp():
     out = call(mcp, "trackist_project_bake_instrument",
                {"project_id": PID})
     assert out["ok"] is False
+
+
+# -- sub-instruments: the pool -----------------------------------
+
+def pool_song(**over):
+    """Pool form: kit in instruments, subs in instrumentPool,
+    snare shared by two metas."""
+    base = {
+        "schema": "trackist-project-song/1",
+        "title": "pool test", "bpm": 132, "lpb": 4,
+        "tracks": [{"name": "drums", "defaultInstrument": 0},
+                   {"name": "bass", "defaultInstrument": 2}],
+        "instruments": [
+            {"name": "acid kit", "kind": "meta",
+             "children": ["kick", "snare"],
+             "mapping": {"type": "kit", "pads": [
+                 {"note": "C-4", "child": "kick"},
+                 {"note": "D-4", "child": "snare",
+                  "choke": "hat"}]}},
+            {"name": "phonk kit", "kind": "meta",
+             "children": ["snare"],
+             "mapping": {"type": "kit", "pads": [
+                 {"note": "C-4", "child": "snare"}]}},
+            {"name": "bass", "kind": "synth",
+             "engine": "subtractive",
+             "params": {"cutoff": 0.4},
+             "settings": {"oscType": "sawtooth"}},
+        ],
+        "instrumentPool": [
+            {"id": "kick", "name": "kick", "kind": "synth",
+             "engine": "drum", "params": {"decay": 0.3},
+             "settings": {"model": "kick"}},
+            {"id": "snare", "name": "snare", "kind": "synth",
+             "engine": "drum",
+             "settings": {"model": "snare"}},
+        ],
+        "patterns": [{"name": "intro", "length": 16, "tracks": [
+            {"lines": {"0": [{"note": "C-4"}],
+                       "4": [{"note": "D-4"}]}},
+            {"lines": {"0": [{"note": "C-2",
+                              "instrument": 2}]}},
+        ]}],
+        "sequence": [{"pattern": 0, "name": "intro"}],
+    }
+    base.update(over)
+    return base
+
+
+def test_pool_form_shared_sub_across_two_metas_valid():
+    result = tv.validate_song(pool_song(), SCHEMA)
+    assert result["errors"] == []
+    assert result["warnings"] == []
+    # orphan pool entry is fine (pool management view owns it)
+    s = pool_song()
+    s["instrumentPool"].append(
+        {"id": "orphan", "name": "orphan", "kind": "synth",
+         "engine": "fm"})
+    result = tv.validate_song(s, SCHEMA)
+    assert result["errors"] == []
+
+
+def test_pool_layer_and_split_children_by_id():
+    s = pool_song()
+    s["instruments"][0] = {
+        "name": "stack", "kind": "meta",
+        "children": ["kick", "snare"],
+        "mapping": {"type": "layer", "layers": [
+            {"child": "kick"}, {"child": "snare",
+                                 "detuneCents": 7}]}}
+    s["instruments"][1] = {
+        "name": "split", "kind": "meta",
+        "mapping": {"type": "split", "zones": [
+            {"from": "C-0", "to": "B-2", "child": "kick"},
+            {"from": "C-3", "to": "B-5", "child": "snare"}]}}
+    result = tv.validate_song(s, SCHEMA)
+    assert result["errors"] == []
+
+
+def test_reject_dangling_pool_references_named():
+    for mutate in (
+            lambda s: s["instruments"][0]["mapping"]["pads"]
+                [0].update(child="ghost"),
+            lambda s: s["instruments"][0].update(
+                children=["kick", "ghost"]),
+            lambda s: s.update(instrumentPool=[]),
+            lambda s: s.pop("instrumentPool")):
+        s = pool_song()
+        mutate(s)
+        result = tv.validate_song(s, SCHEMA)
+        assert any("dangling pool reference" in e
+                   for e in result["errors"]), result["errors"]
+    s = pool_song()
+    s["instruments"][0]["mapping"]["pads"][0]["child"] = "ghost"
+    result = tv.validate_song(s, SCHEMA)
+    assert any("'ghost'" in e for e in result["errors"])
+
+
+def test_reject_pattern_note_pool_id_named():
+    s = pool_song()
+    s["patterns"][0]["tracks"][0]["lines"]["8"] = [
+        {"note": "C-4", "instrument": "kick"}]
+    result = tv.validate_song(s, SCHEMA)
+    assert any("pool instrument id" in e and "'kick'" in e
+               and "pattern columns" in e
+               for e in result["errors"])
+    s = pool_song()
+    s["tracks"][0]["defaultInstrument"] = "snare"
+    result = tv.validate_song(s, SCHEMA)
+    assert any("defaultInstrument 'snare' is a pool "
+               "instrument id" in e for e in result["errors"])
+
+
+def test_pool_entry_id_required_and_unique():
+    s = pool_song()
+    del s["instrumentPool"][0]["id"]
+    result = tv.validate_song(s, SCHEMA)
+    assert any("missing stable string id" in e
+               for e in result["errors"])
+    s = pool_song()
+    s["instrumentPool"][1]["id"] = "kick"
+    result = tv.validate_song(s, SCHEMA)
+    assert any("duplicate pool instrument id" in e
+               for e in result["errors"])
+    s = pool_song()
+    s["instrumentPool"][0] = "kick"
+    result = tv.validate_song(s, SCHEMA)
+    assert any("pool instrument 0" in e
+               for e in result["errors"])
+
+
+def test_pool_synth_params_clamp_and_unknown_warns():
+    s = pool_song()
+    s["instrumentPool"][0]["params"] = {"decay": 99}
+    s["instrumentPool"][0]["wobble"] = 1
+    result = tv.validate_song(s, SCHEMA)
+    assert result["errors"] == []
+    assert "param-clamped" in codes(result)
+    assert "unknown-field" in codes(result)
+    assert result["song"]["instrumentPool"][0]["params"][
+        "decay"] == 2
+    assert result["song"]["instrumentPool"][0]["id"] == "kick"
+    # schema None: pool structure still validated
+    s = pool_song()
+    s["instruments"][0]["mapping"]["pads"][0]["child"] = "ghost"
+    result = tv.validate_song(s, None)
+    assert any("dangling pool reference" in e
+               for e in result["errors"])
+    assert tv.needs_schema(pool_song()) is True
+
+
+def _pool_meta(pid, child):
+    return {"id": pid, "name": pid, "kind": "meta",
+            "children": [child],
+            "mapping": {"type": "layer",
+                        "layers": [{"child": child}]}}
+
+
+def test_nested_meta_in_pool_depth_cap_four():
+    # kit -> m1 -> m2 -> m3 -> kick is depth 4: fine
+    s = pool_song()
+    s["instruments"][0] = {
+        "name": "kit", "kind": "meta", "children": ["m1"],
+        "mapping": {"type": "layer",
+                    "layers": [{"child": "m1"}]}}
+    s["instruments"] = s["instruments"][:1] + \
+        s["instruments"][2:]
+    s["tracks"] = [{"name": "drums", "defaultInstrument": 0}]
+    s["instrumentPool"] += [_pool_meta("m1", "m2"),
+                            _pool_meta("m2", "m3"),
+                            _pool_meta("m3", "kick")]
+    result = tv.validate_song(s, SCHEMA)
+    assert not any("depth" in e for e in result["errors"]), \
+        result["errors"]
+    # one more level: depth 5 rejects named
+    s["instrumentPool"].append(_pool_meta("m4", "kick"))
+    for entry in s["instrumentPool"]:
+        if entry["id"] == "m3":
+            entry["children"] = ["m4"]
+            entry["mapping"]["layers"] = [{"child": "m4"}]
+    result = tv.validate_song(s, SCHEMA)
+    assert any("depth" in e and "cap 4" in e
+               for e in result["errors"])
+
+
+def test_reject_pool_meta_cycle_and_self():
+    s = pool_song()
+    s["instrumentPool"] += [_pool_meta("a", "b"),
+                            _pool_meta("b", "a")]
+    result = tv.validate_song(s, SCHEMA)
+    assert any("cycle" in e and "pool 'a'" in e
+               for e in result["errors"])
+    s = pool_song()
+    s["instrumentPool"].append(_pool_meta("selfish", "selfish"))
+    result = tv.validate_song(s, SCHEMA)
+    assert any("maps to itself" in e for e in result["errors"])
+
+
+def test_pool_partial_patch_context():
+    # pool-only patch validates against itself
+    result = tv.validate_song(
+        {"instrumentPool": pool_song()["instrumentPool"]},
+        SCHEMA, partial=True)
+    assert result["errors"] == []
+    # instruments-only patch referencing pool ids: pool is
+    # unknown context, dangling check skips (merged validation
+    # in the tool covers it when the current song is readable)
+    result = tv.validate_song(
+        {"instruments": pool_song()["instruments"]},
+        SCHEMA, partial=True)
+    assert result["errors"] == []
+    # both sections present: dangling still rejects
+    s = {"instruments": pool_song()["instruments"],
+         "instrumentPool": []}
+    result = tv.validate_song(s, SCHEMA, partial=True)
+    assert any("dangling pool reference" in e
+               for e in result["errors"])
+
+
+def test_schema_tool_documents_pool_form():
+    mcp, _, _ = build_mcp()  # stub schema has no pool section
+    out = call(mcp, "trackist_instrument_schema", {})
+    assert out["ok"] is True
+    assert "instrumentPool" in out
+    assert "child" in out["instrumentPool"]["description"]
+    assert out["instrumentPool"]["patch_section"] == \
+        "instrumentPool"
+    # a published pool section passes through untouched
+    published = dict(SCHEMA)
+    published["instrumentPool"] = {"description": "frontend"}
+    mcp, _, _ = build_mcp(schema_reply=published)
+    out = call(mcp, "trackist_instrument_schema", {})
+    assert out["instrumentPool"] == {"description": "frontend"}
+
+
+def test_propose_patch_instrument_pool_merges_and_clamps():
+    current = {"ok": True, "project": {
+        "id": PID, "version": 3, "song": pool_song()}}
+    replies = {"/api/projects/" + PID: current,
+               "/api/projects/%s/proposals" % PID:
+                   {"ok": True, "proposal": {"id": 9},
+                    "warnings": []}}
+    mcp, _, projects = build_mcp(project_replies=replies)
+    pool = pool_song()["instrumentPool"]
+    pool[0]["params"] = {"decay": 99}
+    out = call(mcp, "trackist_project_propose",
+               {"project_id": PID, "title": "longer kick",
+                "payload": {"patch": {"instrumentPool": pool}},
+                "base_version": 3})
+    assert out["ok"] is True
+    sent = projects.calls[-1][2]["payload"]["patch"][
+        "instrumentPool"]
+    assert sent[0]["params"]["decay"] == 2  # clamped
+    assert sent[0]["id"] == "kick"
+    # dangling against the merged song rejects, nothing posted
+    posts = len([c for c in projects.calls if c[0] == "POST"])
+    out = call(mcp, "trackist_project_propose",
+               {"project_id": PID, "title": "drop snare",
+                "payload": {"patch": {"instrumentPool":
+                                      pool[:1]}}})
+    assert out["ok"] is False
+    assert "dangling pool reference" in out["error"]
+    assert len([c for c in projects.calls
+                if c[0] == "POST"]) == posts
+
+
+def test_create_pool_song_and_pattern_pool_id_reject():
+    mcp, _, projects = build_mcp(project_replies={
+        "/api/projects": {"ok": True,
+                          "project": {"id": PID},
+                          "warnings": []}})
+    out = call(mcp, "trackist_project_create",
+               {"title": "pool", "song": pool_song()})
+    assert out["ok"] is True
+    sent = projects.calls[-1][2]["song"]
+    assert [e["id"] for e in sent["instrumentPool"]] == \
+        ["kick", "snare"]
+    s = pool_song()
+    s["patterns"][0]["tracks"][0]["lines"]["8"] = [
+        {"note": "C-4", "instrument": "kick"}]
+    out = call(mcp, "trackist_project_create",
+               {"title": "bad", "song": s})
+    assert out["ok"] is False
+    assert "pool instrument id" in out["error"]
+
+
+def test_bake_pool_id_and_pad_note_shapes():
+    replies = {"/api/projects/%s/bake-instrument" % PID: {
+        "ok": True, "proposal": {"id": 4},
+        "asset": "sha256:" + "c" * 64,
+        "instrument": {"id": "kick", "name": "kick",
+                       "kind": "sample"},
+        "pool_id": "kick", "warnings": []}}
+    mcp, _, projects = build_mcp(project_replies=replies)
+
+    out = call(mcp, "trackist_project_bake_instrument",
+               {"project_id": PID, "pool_id": "kick"})
+    assert out["ok"] is True
+    assert projects.calls[-1][2] == {"pool_id": "kick"}
+
+    out = call(mcp, "trackist_project_bake_instrument",
+               {"project_id": PID, "instrument_index": 0,
+                "pad_note": "C-4"})
+    assert out["ok"] is True
+    assert projects.calls[-1][2] == {"instrument_index": 0,
+                                     "pad_note": "C-4"}
+
+    for args in ({"project_id": PID, "pad_note": "C-4"},
+                 {"project_id": PID, "pool_id": "kick",
+                  "instrument_index": 0},
+                 {"project_id": PID, "pool_id": "kick",
+                  "replace_index": 0},
+                 {"project_id": PID, "instrument_index": 0,
+                  "pad_note": "C-4", "replace_index": 0}):
+        out = call(mcp, "trackist_project_bake_instrument",
+                   args)
+        assert out["ok"] is False, args

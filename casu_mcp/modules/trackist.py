@@ -12,8 +12,14 @@ Endpoint: POST https://mcp.casuconsulto.click/trackist.
   trackist host /api/projects/*: create (song json with
   parametric synth/meta/sample instruments, or from_template),
   list, read, propose (full song | {pattern_index, pattern} |
-  {patch:{...}} payloads, base_version guard), template list,
-  bake-instrument. Proposals land pending oz accept — never an
+  {patch:{...}} payloads incl. instrumentPool, base_version
+  guard), template list, bake-instrument (incl. pool_id and
+  meta pad_note bakes). Sub-instruments live in the song's
+  instrumentPool[] with stable string ids; meta mappings
+  reference them as child: "<pool-id>" (legacy integer child
+  references still accepted), two metas may share a sub, and
+  dangling pool references / pattern references to a pool id
+  reject named. Proposals land pending oz accept — never an
   overwrite of the accepted song, and there is no mcp accept
   tool. The frontend loads p-<id> projects live in the editor
   and player.
@@ -279,7 +285,8 @@ def build(client=None, tasks_client=None, clock=time.time,
         if isinstance(payload, dict) and "lines" in payload \
                 and not any(k in payload for k in
                             ("patterns", "instruments",
-                             "tracks", "sequence")):
+                             "instrumentPool", "tracks",
+                             "sequence")):
             # legacy bare-pattern payload (alias path): check
             # its notes against the current instruments when
             # readable, send as-is otherwise
@@ -306,13 +313,14 @@ def build(client=None, tasks_client=None, clock=time.time,
         patch = payload.get("patch")
         if not isinstance(patch, dict) or not patch:
             return payload, ["patch must be a non-empty object "
-                             "{instruments|tracks|patterns|"
-                             "sequence|meta}"], []
+                             "{instruments|instrumentPool|tracks|"
+                             "patterns|sequence|meta}"], []
         unknown = sorted(set(patch) - tv.PATCH_SECTIONS)
         if unknown:
             return payload, ["unknown patch section(s): %s "
-                             "(known: instruments, tracks, "
-                             "patterns, sequence, meta)"
+                             "(known: instruments, "
+                             "instrumentPool, tracks, patterns, "
+                             "sequence, meta)"
                              % ", ".join(unknown)], []
         warnings = []
         meta = patch.get("meta")
@@ -331,8 +339,8 @@ def build(client=None, tasks_client=None, clock=time.time,
             if project_id else None
         if current is not None:
             merged = dict(current)
-            for section in ("instruments", "tracks",
-                            "patterns", "sequence"):
+            for section in ("instruments", "instrumentPool",
+                            "tracks", "patterns", "sequence"):
                 if section in patch:
                     merged[section] = patch[section]
             if isinstance(meta, dict):
@@ -340,8 +348,8 @@ def build(client=None, tasks_client=None, clock=time.time,
             result = tv.validate_song(merged, schema)
             clamped = result["song"]
             new_patch = dict(patch)
-            for section in ("instruments", "tracks",
-                            "patterns", "sequence"):
+            for section in ("instruments", "instrumentPool",
+                            "tracks", "patterns", "sequence"):
                 if section in patch:
                     new_patch[section] = clamped.get(section)
             # template/empty warnings describe the merged
@@ -354,8 +362,8 @@ def build(client=None, tasks_client=None, clock=time.time,
         # no current song readable: validate the sections
         # present, cross-section checks for absent ones skip
         probe = {k: patch[k] for k in
-                 ("instruments", "tracks", "patterns",
-                  "sequence") if k in patch}
+                 ("instruments", "instrumentPool", "tracks",
+                  "patterns", "sequence") if k in patch}
         if isinstance(meta, dict):
             probe.update({k: meta[k] for k in
                           ("title", "bpm", "lpb", "template",
@@ -363,8 +371,8 @@ def build(client=None, tasks_client=None, clock=time.time,
         result = tv.validate_song(probe, schema, partial=True)
         clamped = result["song"]
         new_patch = dict(patch)
-        for section in ("instruments", "tracks", "patterns",
-                        "sequence"):
+        for section in ("instruments", "instrumentPool",
+                        "tracks", "patterns", "sequence"):
             if section in patch:
                 new_patch[section] = clamped.get(section)
         warnings += result["warnings"]
@@ -577,10 +585,14 @@ def build(client=None, tasks_client=None, clock=time.time,
         "(drum/subtractive/additive/fm/basic/sfxr, which are "
         "live), per-engine param descriptors (id, label, min, "
         "max, curve, default, scope, unit), settings enums, "
-        "preset ids with their params/settings, and meta "
-        "instrument params + mapping types (kit/layer/split). "
-        "Served from the published instrument-schema.json on "
-        "the trackist host, cached. Read this instead of "
+        "preset ids with their params/settings, meta "
+        "instrument params + mapping types (kit/layer/split), "
+        "and the sub-instrument pool form (instrumentPool[] "
+        "entries with stable string ids, meta child: "
+        "'<pool-id>' references). Served from the published "
+        "instrument-schema.json on the trackist host, cached; "
+        "the pool section is documented here until the "
+        "published schema carries it. Read this instead of "
         "guessing param names. Read-only."))
     async def trackist_instrument_schema() -> dict:
         schema = await _instrument_schema()
@@ -591,7 +603,14 @@ def build(client=None, tasks_client=None, clock=time.time,
                              "fetch failed); engine/param "
                              "vocabulary cannot be served"
                              % client.base}
-        return {"ok": True, **schema}
+        out = {"ok": True, **schema}
+        if "instrumentPool" not in out and "pool" not in out:
+            # published schema has no pool section yet
+            # (frontend slice adds it): document the pool form
+            # here so agents can compose it from this tool
+            # alone. A published section passes through as-is.
+            out["instrumentPool"] = tv.POOL_DOCUMENTATION
+        return out
 
     @mcp.tool(description=(
         "List template songs: preformed instruments, tracks, "
@@ -672,8 +691,9 @@ def build(client=None, tasks_client=None, clock=time.time,
         "NEW version for oz review — never overwrites the "
         "accepted song, no mcp accept tool. Payload shapes: a "
         "full song json; {pattern_index, pattern} replacing "
-        "one pattern; or {patch: {instruments|tracks|patterns|"
-        "sequence|meta}} replacing those sections wholesale "
+        "one pattern; or {patch: {instruments|instrumentPool|"
+        "tracks|patterns|sequence|meta}} replacing those "
+        "sections wholesale "
         "(meta patch = {title,bpm,lpb,template,templateNotes}). "
         "base_version records the project version the proposal "
         "was written against (defaults to current); accepting "
@@ -757,13 +777,19 @@ def build(client=None, tasks_client=None, clock=time.time,
         "defaultInstrument}], instruments[{name, "
         "kind:'synth', engine, params, settings, preset} | "
         "{name, kind:'meta', children, mapping} | {name, "
-        "kind:'sample', asset:'sha256:...'}], patterns, "
+        "kind:'sample', asset:'sha256:...'}], "
+        "instrumentPool[{id, name, kind, ...}] (sub-instruments "
+        "meta mappings reference as child:'<pool-id>'; shared "
+        "subs allowed, legacy integer child references still "
+        "accepted, dangling pool references and pattern "
+        "references to a pool id reject named), patterns, "
         "sequence, template?} — read "
         "trackist_instrument_schema for engine params/presets "
         "first — or from_template=<p-id> to instantiate a "
         "template song (title optional, defaults to the "
         "template's). Instruments with bake:true render "
-        "server-side before storing. Validated: structural "
+        "server-side before storing (pool entries too, id "
+        "kept). Validated: structural "
         "problems reject named, params clamp with warnings "
         "(clamped song is stored), unknown fields warn and "
         "round-trip. Response warnings merge backend + "
@@ -810,10 +836,15 @@ def build(client=None, tasks_client=None, clock=time.time,
         "instrument (timbre frozen, portable, zero synth cpu; "
         "baked_from provenance rides in the entry). Give one "
         "of instrument_index (bake an instrument already in "
-        "the project at its params), preset (a preset id from "
-        "trackist_instrument_schema), or engine+params+"
-        "settings; replace_index replaces that entry instead "
-        "of appending; note/duration optional (duration "
+        "the project at its params), pool_id (bake a "
+        "sub-instrument in place in instrumentPool, id kept), "
+        "instrument_index+pad_note (bake a meta kit pad's "
+        "child in place — pool sub or legacy child), preset "
+        "(a preset id from trackist_instrument_schema), or "
+        "engine+params+settings; replace_index replaces that "
+        "entry instead of appending (preset/engine/"
+        "instrument_index only); note/duration optional "
+        "(duration "
         "<= 10s). Agent bakes land as a proposal pending oz "
         "accept, never a direct overwrite. Response carries "
         "the asset hash, proposal, resulting instrument entry, "
@@ -821,6 +852,8 @@ def build(client=None, tasks_client=None, clock=time.time,
     async def trackist_project_bake_instrument(
             project_id: str,
             instrument_index: Optional[int] = None,
+            pool_id: Optional[str] = None,
+            pad_note: Optional[str] = None,
             preset: Optional[str] = None,
             engine: Optional[str] = None,
             params: Optional[dict] = None,
@@ -834,12 +867,24 @@ def build(client=None, tasks_client=None, clock=time.time,
                     "error": "project_id must be p-<id>"}
         chosen = [k for k, v in
                   (("instrument_index", instrument_index),
+                   ("pool_id", pool_id),
                    ("preset", preset), ("engine", engine))
                   if v is not None]
         if len(chosen) != 1:
             return {"ok": False, "status": 400,
                     "error": "give exactly one of "
-                             "instrument_index, preset, engine"}
+                             "instrument_index, pool_id, "
+                             "preset, engine"}
+        if pad_note is not None and instrument_index is None:
+            return {"ok": False, "status": 400,
+                    "error": "pad_note requires instrument_index "
+                             "(the meta kit instrument)"}
+        if replace_index is not None and (
+                pool_id is not None or pad_note is not None):
+            return {"ok": False, "status": 400,
+                    "error": "replace_index does not apply to a "
+                             "pool_id/pad_note bake (baked in "
+                             "place)"}
         if duration is not None and not (0 < duration <= 10):
             return {"ok": False, "status": 400,
                     "error": "duration must be > 0 and <= 10 "
@@ -883,8 +928,12 @@ def build(client=None, tasks_client=None, clock=time.time,
             body["preset"] = preset
             if name:
                 body["name"] = name
+        elif pool_id is not None:
+            body["pool_id"] = pool_id
         else:
             body["instrument_index"] = instrument_index
+            if pad_note is not None:
+                body["pad_note"] = pad_note
         if replace_index is not None:
             body["replace_index"] = replace_index
         if note is not None:

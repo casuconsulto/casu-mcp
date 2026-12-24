@@ -1,6 +1,7 @@
 """Song payload validation for trackist project instruments.
 
-Spec: trackist-project-instruments (phase 1-1d), contracts in
+Spec: trackist-project-instruments (phase 1-1d + sub-instrument
+pool), contracts in
 trackist-instruments-build/CONTRACTS.md. Pure functions, no I/O:
 the caller fetches instrument-schema.json (published by the
 frontend, single source of truth for engine param descriptors)
@@ -19,6 +20,17 @@ unmapped-pad, unknown-preset). Unknown fields are kept in the
 returned song — forward compatibility, never silently dropped.
 Param values out of range are clamped in the returned song,
 which is what the caller sends onward.
+
+Sub-instruments: instrumentPool[] holds full instrument
+definitions (synth/sample/meta) each with a stable string id;
+meta mapping pads/layers/zones and children reference pool ids
+(child: "<pool-id>"), and two metas may share one sub. Legacy
+integer child references into instruments[] stay accepted.
+Dangling pool references reject named, and a pattern note (or
+track defaultInstrument) referencing a pool id rejects named —
+pool instruments have no instrument number. The published
+instrument-schema.json may carry an instrumentPool section
+(frontend slice); validation does not depend on it existing.
 """
 import copy
 import re
@@ -26,15 +38,17 @@ import re
 SONG_SCHEMA = "trackist-project-song/1"
 
 _TOP_KEYS = {"schema", "title", "artist", "bpm", "lpb", "octave",
-             "tracks", "instruments", "patterns", "sequence",
-             "template", "templateNotes", "derived_from"}
+             "tracks", "instruments", "instrumentPool",
+             "patterns", "sequence", "template",
+             "templateNotes", "derived_from"}
 _TRACK_KEYS = {"name", "volume", "panning", "mute", "solo",
                "color", "defaultInstrument"}
 _PATTERN_KEYS = {"name", "length", "numberOfLines",
                  "lines_count", "lines", "tracks", "notes",
                  "rows"}
 _SEQUENCE_KEYS = {"pattern", "name", "section"}
-_INSTRUMENT_COMMON = {"name", "kind", "volume", "panning"}
+_INSTRUMENT_COMMON = {"name", "kind", "volume",
+                      "panning", "id"}
 _INSTRUMENT_KEYS = {
     "synth": _INSTRUMENT_COMMON | {"engine", "params",
                                    "settings", "preset", "bake"},
@@ -46,13 +60,14 @@ _INSTRUMENT_KEYS = {
 }
 _LOOP_KEYS = {"mode", "start", "end"}
 _LOOP_MODES = {"Off", "Forward", "Backward", "PingPong"}
-_BAKED_FROM_KEYS = {"engine", "params", "settings", "preset"}
+_BAKED_FROM_KEYS = {"engine", "params", "settings",
+                    "preset", "note", "duration"}
 _MAPPING_KEYS = {"type", "pads", "layers", "zones"}
 _PAD_KEYS = {"note", "child", "transpose", "velocity", "choke"}
 _LAYER_KEYS = {"child", "transpose", "detuneCents", "velocity"}
 _ZONE_KEYS = {"from", "to", "child", "transpose", "velocity"}
-PATCH_SECTIONS = {"instruments", "tracks", "patterns",
-                  "sequence", "meta"}
+PATCH_SECTIONS = {"instruments", "instrumentPool", "tracks",
+                  "patterns", "sequence", "meta"}
 META_PATCH_KEYS = {"title", "bpm", "lpb", "template",
                    "templateNotes"}
 
@@ -64,6 +79,39 @@ _REF_KEYS = ("instrument", "instrumentIndex", "inst")
 _SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9,
               "B": 11}
 MAX_META_DEPTH = 4
+
+# Pool-form documentation served by trackist_instrument_schema
+# when the published instrument-schema.json has no pool section
+# yet (the frontend slice adds one; until then the tool injects
+# this so agents can compose pool-form songs from the schema
+# tool alone). Shape mirrors the song json, not engine params.
+POOL_DOCUMENTATION = {
+    "description": (
+        "sub-instruments live in instrumentPool[]: full "
+        "instrument definitions (same shapes as instruments[]: "
+        "synth/sample/meta) each with a stable string id. meta "
+        "mapping pads/layers/zones reference them as "
+        "child: \"<pool-id>\"; two metas can share one "
+        "sub-instrument. pool instruments have no instrument "
+        "number, do not appear in the main instrument list, and "
+        "cannot be referenced from pattern columns or track "
+        "defaultInstrument (rejected named) — reference the "
+        "meta instrument. legacy integer child references into "
+        "instruments[] are still accepted. dangling pool "
+        "references reject named. nested meta in the pool is "
+        "allowed to depth 4."),
+    "entry": {"id": "<stable string id, unique in the pool>",
+              "name": "<display name>",
+              "kind": "synth | sample | meta",
+              "...": "same fields as an instruments[] entry "
+                     "of that kind; bake: true renders "
+                     "server-side before storing, id kept"},
+    "meta_child_reference": {"child": "<pool-id>"},
+    "patch_section": "instrumentPool",
+    "bake": ("trackist_project_bake_instrument pool_id bakes a "
+             "pool sub-instrument in place; instrument_index + "
+             "pad_note bakes a meta kit pad's child in place"),
+}
 
 
 def _warn(warnings, code, message):
@@ -220,86 +268,182 @@ def _validate_meta_params(entry, schema, where, warnings):
 
 
 def _mapping_children(mapping):
-    """Child indices referenced by a meta mapping object."""
+    """Child references of a meta mapping object: legacy
+    instrument indices (int) and pool ids (str)."""
     out = []
     if not isinstance(mapping, dict):
         return out
     for group in ("pads", "layers", "zones"):
         for item in mapping.get(group) or []:
-            if isinstance(item, dict) and _is_int(item.get("child")):
+            if isinstance(item, dict) and "child" in item:
                 out.append(item["child"])
     return out
 
 
-def _validate_instruments(instruments, schema, errors, warnings):
-    engines = schema_engines(schema)
-    for i, entry in enumerate(instruments):
-        where = "instrument %d" % i
-        if isinstance(entry, str):
-            entry = {"name": entry}
-            instruments[i] = entry
+def _pool_ids(pool, errors):
+    """Validate pool entry ids; return the set of pool ids.
+    Each pool entry is a full instrument definition carrying a
+    stable string id, unique in the pool."""
+    ids = set()
+    for i, entry in enumerate(pool):
         if not isinstance(entry, dict):
-            errors.append("%s: must be an object" % where)
+            errors.append("pool instrument %d: must be an "
+                          "object with a stable string id" % i)
             continue
-        if entry.get("name"):
-            where = "instrument %d (%s)" % (i, entry["name"])
-        kind = entry.get("kind")
-        if kind is None:
-            # v0 name-only entry: converter falls back to the
-            # generated saw; named, not rejected.
-            _warn(warnings, "fallback-saw",
-                  "%s: no kind specified; renders as generated "
-                  "saw" % where)
-            _unknown_fields(
-                warnings, entry,
-                _INSTRUMENT_COMMON | {"engine", "params",
-                                      "settings", "preset",
-                                      "bake", "asset", "baseNote",
-                                      "transpose", "finetune",
-                                      "loop", "baked_from",
-                                      "children", "mapping"},
-                where)
-            continue
-        if kind not in _INSTRUMENT_KEYS:
-            _warn(warnings, "fallback-saw",
-                  "%s: unknown kind %r; converter falls back "
-                  "to generated saw" % (where, kind))
-            continue
-        _unknown_fields(warnings, entry, _INSTRUMENT_KEYS[kind],
-                        where)
-        _clamp(warnings, entry, "volume", 0, 1, where)
-        _clamp(warnings, entry, "panning", 0, 1, where)
-        if kind == "synth":
-            _validate_synth(entry, schema, engines, where,
-                            errors, warnings)
-        elif kind == "sample":
-            asset = entry.get("asset")
-            if not isinstance(asset, str) \
-                    or not _ASSET_RE.match(asset):
-                errors.append(
-                    "%s: sample asset must be "
-                    "'sha256:<64 hex>', got %r" % (where, asset))
-            loop = entry.get("loop")
-            if isinstance(loop, dict):
-                _unknown_fields(warnings, loop, _LOOP_KEYS,
-                                where + " loop")
-                if loop.get("mode") is not None \
-                        and loop["mode"] not in _LOOP_MODES:
-                    _warn(warnings, "unknown-field",
-                          "%s loop: unknown mode %r kept as-is"
-                          % (where, loop["mode"]))
-            elif loop is not None:
-                errors.append("%s: loop must be an object"
-                              % where)
-            baked = entry.get("baked_from")
-            if isinstance(baked, dict):
-                _unknown_fields(warnings, baked,
-                                _BAKED_FROM_KEYS,
-                                where + " baked_from")
-        elif kind == "meta":
-            _validate_meta(entry, i, len(instruments), schema,
-                           where, errors, warnings)
-    _validate_meta_graph(instruments, errors)
+        pid = entry.get("id")
+        if not isinstance(pid, str) or not pid:
+            errors.append(
+                "pool instrument %d (%s): missing stable "
+                "string id" % (i, entry.get("name")
+                               or "unnamed"))
+        elif pid in ids:
+            errors.append("duplicate pool instrument id: %r"
+                          % pid)
+        else:
+            ids.add(pid)
+    return ids
+
+
+def _check_child_ref(child, where, self_ref, ctx, errors,
+                     explicit=None):
+    """One meta child reference: legacy instrument index (int)
+    or pool id (str). ctx carries instrument_count / pool_ids,
+    either None when that section is unknown (partial payload)
+    — the corresponding range/dangling check then skips."""
+    if _is_int(child):
+        if self_ref == ("instrument", child):
+            errors.append("%s: meta instrument maps to itself"
+                          % where)
+        elif ctx["instrument_count"] is not None and not (
+                0 <= child < ctx["instrument_count"]):
+            errors.append("%s: child instrument %d does not "
+                          "exist (%d instruments)"
+                          % (where, child,
+                             ctx["instrument_count"]))
+        elif explicit is not None and child not in explicit:
+            errors.append("%s: child instrument %d is not in "
+                          "the meta children list"
+                          % (where, child))
+    elif isinstance(child, str):
+        if self_ref == ("pool", child):
+            errors.append("%s: meta instrument maps to itself"
+                          % where)
+        elif ctx["pool_ids"] is not None \
+                and child not in ctx["pool_ids"]:
+            errors.append("%s: dangling pool reference: child "
+                          "pool instrument %r does not exist"
+                          % (where, child))
+        elif explicit is not None and child not in explicit:
+            errors.append("%s: child pool instrument %r is "
+                          "not in the meta children list"
+                          % (where, child))
+    else:
+        errors.append("%s: child %r is neither an instrument "
+                      "index nor a pool instrument id"
+                      % (where, child))
+
+
+def _validate_instrument_entry(entry, where, self_ref, schema,
+                               engines, ctx, errors, warnings):
+    """Validate one instrument definition, top-level or pool.
+    Returns the (possibly normalized) entry."""
+    if isinstance(entry, str) and self_ref[0] == "instrument":
+        entry = {"name": entry}
+    if not isinstance(entry, dict):
+        errors.append("%s: must be an object" % where)
+        return entry
+    if entry.get("name"):
+        where = "%s (%s)" % (where, entry["name"])
+    kind = entry.get("kind")
+    if kind is None:
+        # v0 name-only entry: converter falls back to the
+        # generated saw; named, not rejected.
+        _warn(warnings, "fallback-saw",
+              "%s: no kind specified; renders as generated "
+              "saw" % where)
+        _unknown_fields(
+            warnings, entry,
+            _INSTRUMENT_COMMON | {"engine", "params",
+                                  "settings", "preset",
+                                  "bake", "asset", "baseNote",
+                                  "transpose", "finetune",
+                                  "loop", "baked_from",
+                                  "children", "mapping"},
+            where)
+        return entry
+    if kind not in _INSTRUMENT_KEYS:
+        _warn(warnings, "fallback-saw",
+              "%s: unknown kind %r; converter falls back "
+              "to generated saw" % (where, kind))
+        return entry
+    _unknown_fields(warnings, entry, _INSTRUMENT_KEYS[kind],
+                    where)
+    _clamp(warnings, entry, "volume", 0, 1, where)
+    _clamp(warnings, entry, "panning", 0, 1, where)
+    if kind == "synth":
+        _validate_synth(entry, schema, engines, where,
+                        errors, warnings)
+    elif kind == "sample":
+        asset = entry.get("asset")
+        if not isinstance(asset, str) \
+                or not _ASSET_RE.match(asset):
+            errors.append(
+                "%s: sample asset must be "
+                "'sha256:<64 hex>', got %r" % (where, asset))
+        loop = entry.get("loop")
+        if isinstance(loop, dict):
+            _unknown_fields(warnings, loop, _LOOP_KEYS,
+                            where + " loop")
+            if loop.get("mode") is not None \
+                    and loop["mode"] not in _LOOP_MODES:
+                _warn(warnings, "unknown-field",
+                      "%s loop: unknown mode %r kept as-is"
+                      % (where, loop["mode"]))
+        elif loop is not None:
+            errors.append("%s: loop must be an object"
+                          % where)
+        baked = entry.get("baked_from")
+        if isinstance(baked, dict):
+            _unknown_fields(warnings, baked,
+                            _BAKED_FROM_KEYS,
+                            where + " baked_from")
+    elif kind == "meta":
+        _validate_meta(entry, self_ref, ctx, schema,
+                       where, errors, warnings)
+    return entry
+
+
+def _validate_instruments(instruments, pool, schema, errors,
+                          warnings, partial=False):
+    """instruments/pool are lists, or None when the section is
+    absent from a partial payload (unknown context)."""
+    engines = schema_engines(schema)
+    ctx = {
+        "instrument_count": (len(instruments)
+                             if instruments is not None
+                             else None),
+        "pool_ids": (_pool_ids(pool, errors)
+                     if pool is not None else None),
+    }
+    if instruments is not None:
+        for i, entry in enumerate(instruments):
+            instruments[i] = _validate_instrument_entry(
+                entry, "instrument %d" % i, ("instrument", i),
+                schema, engines, ctx, errors, warnings)
+    if pool is not None:
+        for i, entry in enumerate(pool):
+            if isinstance(entry, dict) \
+                    and isinstance(entry.get("id"), str) \
+                    and entry["id"]:
+                where = "pool instrument %r" % entry["id"]
+                self_ref = ("pool", entry["id"])
+            else:
+                where = "pool instrument %d" % i
+                self_ref = ("pool", None)
+            pool[i] = _validate_instrument_entry(
+                entry, where, self_ref,
+                schema, engines, ctx, errors, warnings)
+    _validate_meta_graph(instruments or [], pool or [], errors)
 
 
 def _validate_synth(entry, schema, engines, where, errors,
@@ -349,30 +493,23 @@ def _validate_synth(entry, schema, engines, where, errors,
         entry["settings"] = settings
 
 
-def _validate_meta(entry, index, count, schema, where, errors,
+def _validate_meta(entry, self_ref, ctx, schema, where, errors,
                    warnings):
     children = entry.get("children")
     mapping = entry.get("mapping")
     if children is not None and not isinstance(children, list):
         errors.append("%s: children must be a list of "
-                      "instrument indices" % where)
+                      "instrument indices and/or pool "
+                      "instrument ids" % where)
         children = None
     explicit = None
     if isinstance(children, list):
-        explicit = []
+        explicit = set()
         for child in children:
-            if not _is_int(child):
-                errors.append("%s: child %r is not an "
-                              "instrument index" % (where, child))
-                continue
-            explicit.append(child)
-            if child == index:
-                errors.append("%s: meta instrument maps to "
-                              "itself" % where)
-            elif not 0 <= child < count:
-                errors.append("%s: child instrument %d does "
-                              "not exist (%d instruments)"
-                              % (where, child, count))
+            if _is_int(child) or isinstance(child, str):
+                explicit.add(child)
+            _check_child_ref(child, where, self_ref, ctx,
+                             errors)
     if mapping is not None and not isinstance(mapping, dict):
         errors.append("%s: mapping must be an object "
                       "{type: kit|layer|split, ...}" % where)
@@ -407,23 +544,14 @@ def _validate_meta(entry, index, count, schema, where, errors,
                                   % iwhere)
                     continue
                 _unknown_fields(warnings, item, keys, iwhere)
-                child = item.get("child")
-                if not _is_int(child):
+                if "child" not in item:
                     errors.append("%s: child must be an "
-                                  "instrument index" % iwhere)
-                elif child == index:
-                    errors.append("%s: meta instrument maps to "
-                                  "itself" % iwhere)
-                elif not 0 <= child < count:
-                    errors.append("%s: child instrument %d "
-                                  "does not exist (%d "
-                                  "instruments)"
-                                  % (iwhere, child, count))
-                elif explicit is not None \
-                        and child not in explicit:
-                    errors.append("%s: child instrument %d is "
-                                  "not in the meta children list"
-                                  % (iwhere, child))
+                                  "instrument index or a pool "
+                                  "instrument id" % iwhere)
+                else:
+                    _check_child_ref(item["child"], iwhere,
+                                     self_ref, ctx, errors,
+                                     explicit=explicit)
                 _clamp(warnings, item, "velocity", 0, 1, iwhere)
                 if mtype == "kit" \
                         and note_to_midi(item.get("note")) is None:
@@ -448,48 +576,78 @@ def _validate_meta(entry, index, count, schema, where, errors,
     _validate_meta_params(entry, schema, where, warnings)
 
 
-def _meta_edges(instruments):
-    edges = {}
+def _ref_label(ref):
+    return str(ref[1]) if ref[0] == "instrument" \
+        else "pool %r" % (ref[1],)
+
+
+def _validate_meta_graph(instruments, pool, errors):
+    """Cycle + depth-cap check across top-level and pool meta
+    instruments. Nodes are ("instrument", index) and
+    ("pool", id); a shared sub-instrument is one node with
+    several parents, which is membership, not a cycle."""
+    nodes = {}
     for i, entry in enumerate(instruments):
-        if isinstance(entry, dict) and entry.get("kind") == "meta":
-            kids = [c for c in (entry.get("children") or [])
-                    if _is_int(c)]
-            kids += _mapping_children(entry.get("mapping"))
-            edges[i] = sorted(set(kids))
-    return edges
-
-
-def _validate_meta_graph(instruments, errors):
-    edges = _meta_edges(instruments)
-    if not edges:
+        if isinstance(entry, dict) \
+                and entry.get("kind") == "meta":
+            nodes[("instrument", i)] = entry
+    for entry in pool:
+        if isinstance(entry, dict) \
+                and entry.get("kind") == "meta" \
+                and isinstance(entry.get("id"), str):
+            nodes[("pool", entry["id"])] = entry
+    if not nodes:
         return
-    state = {}  # index -> 1 visiting, 2 done
-    depth = {}
+    edges = {}
+    for ref, entry in nodes.items():
+        kids = []
+        for child in list(entry.get("children") or []) \
+                + _mapping_children(entry.get("mapping")):
+            if _is_int(child):
+                kid = ("instrument", child)
+            elif isinstance(child, str):
+                kid = ("pool", child)
+            else:
+                continue
+            if kid in nodes and kid not in kids:
+                kids.append(kid)
+        edges[ref] = kids
+    state = {}  # ref -> 1 visiting, 2 done
+    depth = {}  # ref -> (depth, subtree hit a cycle)
+    reported_cycles = set()
 
     def visit(node, path):
         if state.get(node) == 2:
-            return depth.get(node, 1)
+            return depth.get(node, (1, False))
         if state.get(node) == 1:
             cycle = path[path.index(node):] + [node] \
                 if node in path else path + [node]
-            errors.append("meta instrument cycle: %s"
-                          % " -> ".join(str(n) for n in cycle))
-            return MAX_META_DEPTH + 1
+            key = tuple(cycle)
+            if key not in reported_cycles:
+                reported_cycles.add(key)
+                errors.append(
+                    "meta instrument cycle: %s"
+                    % " -> ".join(_ref_label(n) for n in cycle))
+            return (MAX_META_DEPTH + 1, True)
         state[node] = 1
-        best = 1
+        best, hit_cycle = 1, False
         for child in edges.get(node, []):
-            if child in edges:
-                best = max(best, 1 + visit(child, path + [node]))
+            d, cyc = visit(child, path + [node])
+            best = max(best, 1 + d)
+            hit_cycle = hit_cycle or cyc
         state[node] = 2
-        depth[node] = best
-        return best
+        depth[node] = (best, hit_cycle)
+        return depth[node]
 
-    for node in sorted(edges):
-        d = visit(node, [])
-        if d > MAX_META_DEPTH:
+    for node in sorted(nodes, key=_ref_label):
+        d, hit_cycle = visit(node, [])
+        # a cycle already named itself; depth errors are for
+        # acyclic nesting past the cap
+        if d > MAX_META_DEPTH and not hit_cycle:
             errors.append(
-                "meta instrument %d: nesting depth %d exceeds "
-                "cap %d" % (node, d, MAX_META_DEPTH))
+                "meta instrument %s: nesting depth %d "
+                "exceeds cap %d"
+                % (_ref_label(node), d, MAX_META_DEPTH))
 
 
 def _collect_notes(node, track_hint, out):
@@ -505,7 +663,9 @@ def _collect_notes(node, track_hint, out):
                 break
             if key in node and node[key] is not None \
                     and not _is_int(node[key]):
-                ref = ("malformed", node[key])
+                ref = ("pool", node[key]) \
+                    if isinstance(node[key], str) \
+                    else ("malformed", node[key])
                 break
         if isinstance(note, str) or ref is not None:
             out.append((note if isinstance(note, str) else None,
@@ -542,7 +702,7 @@ def _is_pitch(note):
 
 
 def _validate_patterns(patterns, instruments, tracks, errors,
-                       warnings):
+                       warnings, pool_ids=None):
     """instruments/tracks may be None (unknown context in a
     partial payload): ref range and unmapped checks skip."""
     total_notes = 0
@@ -556,9 +716,27 @@ def _validate_patterns(patterns, instruments, tracks, errors,
             if _is_pitch(note):
                 total_notes += 1
             if isinstance(ref, tuple):
-                errors.append(
-                    "pattern %d: note instrument %r is not an "
-                    "instrument index" % (pi, ref[1]))
+                if ref[0] == "pool":
+                    if pool_ids is not None \
+                            and ref[1] not in pool_ids:
+                        errors.append(
+                            "pattern %d: note instrument %r is "
+                            "not an instrument index and no "
+                            "pool instrument has that id"
+                            % (pi, ref[1]))
+                    else:
+                        errors.append(
+                            "pattern %d: note instrument %r is "
+                            "a pool instrument id; pool "
+                            "instruments have no instrument "
+                            "number and cannot be referenced "
+                            "from pattern columns — reference "
+                            "the meta instrument instead"
+                            % (pi, ref[1]))
+                else:
+                    errors.append(
+                        "pattern %d: note instrument %r is not "
+                        "an instrument index" % (pi, ref[1]))
                 continue
             resolved = ref
             if resolved is None and track_hint is not None \
@@ -613,7 +791,8 @@ def _validate_patterns(patterns, instruments, tracks, errors,
     return total_notes
 
 
-def _validate_tracks(tracks, instruments, errors, warnings):
+def _validate_tracks(tracks, instruments, errors, warnings,
+                     pool_ids=None):
     for i, track in enumerate(tracks):
         if isinstance(track, str):
             track = {"name": track}
@@ -629,7 +808,22 @@ def _validate_tracks(tracks, instruments, errors, warnings):
         _clamp(warnings, track, "panning", 0, 1, where)
         default = track.get("defaultInstrument")
         if default is not None:
-            if not _is_int(default):
+            if isinstance(default, str):
+                if pool_ids is not None \
+                        and default not in pool_ids:
+                    errors.append(
+                        "%s: defaultInstrument %r is not an "
+                        "instrument index and no pool "
+                        "instrument has that id"
+                        % (where, default))
+                else:
+                    errors.append(
+                        "%s: defaultInstrument %r is a pool "
+                        "instrument id; pool instruments have "
+                        "no instrument number — point the "
+                        "track at the meta instrument instead"
+                        % (where, default))
+            elif not _is_int(default):
                 errors.append("%s: defaultInstrument %r is not "
                               "an instrument index"
                               % (where, default))
@@ -675,10 +869,11 @@ def needs_schema(song):
     preset checks need the fetched schema."""
     if not isinstance(song, dict):
         return False
-    for entry in song.get("instruments") or []:
-        if isinstance(entry, dict) and entry.get("kind") in (
-                "synth", "meta"):
-            return True
+    for section in ("instruments", "instrumentPool"):
+        for entry in song.get(section) or []:
+            if isinstance(entry, dict) \
+                    and entry.get("kind") in ("synth", "meta"):
+                return True
     return False
 
 
@@ -717,21 +912,33 @@ def validate_song(song, schema, partial=False):
         return value
 
     instruments = section("instruments")
+    pool = section("instrumentPool")
     tracks = section("tracks")
     patterns = section("patterns")
     sequence = section("sequence")
 
-    if instruments is not None:
-        _validate_instruments(instruments, schema, errors,
-                              warnings)
-        song["instruments"] = instruments
+    if instruments is not None or pool is not None:
+        _validate_instruments(instruments, pool, schema,
+                              errors, warnings,
+                              partial=partial)
+        if instruments is not None:
+            song["instruments"] = instruments
+        if pool is not None:
+            song["instrumentPool"] = pool
+    pool_ids = None
+    if pool is not None:
+        pool_ids = {e["id"] for e in pool
+                    if isinstance(e, dict)
+                    and isinstance(e.get("id"), str)}
     if tracks is not None:
-        _validate_tracks(tracks, instruments, errors, warnings)
+        _validate_tracks(tracks, instruments, errors, warnings,
+                         pool_ids=pool_ids)
         song["tracks"] = tracks
     total_notes = 0
     if patterns is not None:
         total_notes = _validate_patterns(
-            patterns, instruments, tracks, errors, warnings)
+            patterns, instruments, tracks, errors, warnings,
+            pool_ids=pool_ids)
         song["patterns"] = patterns
     if sequence is not None:
         _validate_sequence(sequence, patterns, errors, warnings)
