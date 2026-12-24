@@ -22,17 +22,29 @@ def expected_token():
     return os.environ.get("MCP_BEARER_TOKEN", "")
 
 
-def authorized(headers):
-    """True when the Authorization header carries a valid credential:
-    the static bearer, or a live OAuth2 access token."""
+def authorization_status(headers, path=""):
+    """'ok', 'unauthorized' (no/invalid credential), or 'forbidden'
+    (live OAuth token whose granted scope does not open this path —
+    downscoped foreign-agent grants, dec 23). The static bearer is
+    the full surface."""
     header = headers.get("authorization", "")
     if not header.startswith("Bearer "):
-        return False
+        return "unauthorized"
     presented = header[len("Bearer "):]
     token = expected_token()
     if token and hmac.compare_digest(presented, token):
-        return True
-    return oauth.valid_access_token(presented)
+        return "ok"
+    scope = oauth.access_token_scope(presented)
+    if scope is None:
+        return "unauthorized"
+    return "ok" if oauth.scope_allows_path(scope, path) else "forbidden"
+
+
+def authorized(headers, path=""):
+    """True when the Authorization header carries a valid credential
+    for this path: the static bearer, or a live OAuth2 access token
+    whose scope opens it."""
+    return authorization_status(headers, path) == "ok"
 
 
 class BearerAuthMiddleware:
@@ -79,16 +91,23 @@ class BearerAuthMiddleware:
             return
         headers = {k.decode("latin-1").lower(): v.decode("latin-1")
                    for k, v in scope.get("headers", [])}
-        if authorized(headers):
+        status = authorization_status(headers, scope.get("path", ""))
+        if status == "ok":
             await self.app(scope, receive, send)
             return
-        body = json.dumps({"ok": False, "error": "unauthorized"}).encode()
+        forbidden = status == "forbidden"
+        body = json.dumps({
+            "ok": False,
+            "error": "insufficient_scope" if forbidden
+                     else "unauthorized"}).encode()
         challenge = ('Bearer resource_metadata="%s'
                      '/.well-known/oauth-protected-resource"'
                      % oauth.ISSUER)
+        if forbidden:
+            challenge += ', error="insufficient_scope"'
         await send({
             "type": "http.response.start",
-            "status": 401,
+            "status": 403 if forbidden else 401,
             "headers": [(b"content-type", b"application/json"),
                         (b"www-authenticate", challenge.encode()),
                         (b"content-length", str(len(body)).encode())],

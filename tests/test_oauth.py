@@ -37,7 +37,9 @@ def fake_property(name):
 def client(tmp_path):
     oauth.reset_store_for_tests(str(tmp_path / "oauth.db"))
     oauth._failures.clear()
-    with TestClient(build_app({"alpha": fake_property("alpha")}),
+    with TestClient(build_app({"alpha": fake_property("alpha"),
+                               "casu": fake_property("casu"),
+                               "wiki": fake_property("wiki")}),
                     follow_redirects=False) as c:
         yield c
 
@@ -239,3 +241,50 @@ def test_static_bearer_still_works_and_401_shape(client):
     r = client.post("/alpha", json=INIT, headers=ACCEPT)
     assert r.status_code == 401
     assert "oauth-protected-resource" in r.headers["www-authenticate"]
+
+
+def test_downscoped_grant_opens_only_named_endpoints(client):
+    reg = register(client)
+    verifier, challenge = pkce()
+    params = authorize_params(
+        reg["client_id"], challenge,
+        resource="https://mcp.casuconsulto.click/casu")
+    # consent page pre-picks the narrow grant for a /casu resource
+    r = client.get("/authorize", params=params)
+    assert r.status_code == 200
+    assert 'value="mcp:casu mcp:wiki" checked' in r.text
+    assert 'value="mcp" checked' not in r.text
+
+    r = client.post("/authorize", data=dict(
+        params, passcode="4242", grant_scope="mcp:casu mcp:wiki"))
+    assert r.status_code == 302, r.text
+    code = r.headers["location"].split("code=")[1].split("&")[0]
+    tokens = exchange(client, reg["client_id"], code, verifier).json()
+    assert tokens["scope"] == "mcp:casu mcp:wiki"
+    auth = dict(ACCEPT,
+                authorization="Bearer " + tokens["access_token"])
+    assert client.post("/casu", json=INIT, headers=auth).status_code == 200
+    assert client.post("/wiki", json=INIT, headers=auth).status_code == 200
+    r = client.post("/alpha", json=INIT, headers=auth)
+    assert r.status_code == 403
+    assert r.json()["error"] == "insufficient_scope"
+
+    # refresh keeps the narrow scope and dies in a day, not a month
+    row = oauth.store().get_token(tokens["refresh_token"], "refresh")
+    assert row["expires"] - oauth._now() <= oauth.FOREIGN_REFRESH_TTL
+    r = client.post("/token", data={
+        "grant_type": "refresh_token",
+        "refresh_token": tokens["refresh_token"],
+        "client_id": reg["client_id"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["scope"] == "mcp:casu mcp:wiki"
+
+
+def test_grant_scope_must_be_a_known_choice(client):
+    reg = register(client)
+    _, challenge = pkce()
+    r = client.post("/authorize", data=dict(
+        authorize_params(reg["client_id"], challenge),
+        passcode="4242", grant_scope="mcp:cads"))
+    assert r.status_code == 302
+    assert "error=invalid_scope" in r.headers["location"]

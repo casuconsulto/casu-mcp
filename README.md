@@ -35,7 +35,11 @@ relay and card-bus contracts, deployment history — is preserved in
 - **authentication**: the server is its own oauth2 authorization
   server (dynamic client registration, pkce, rotating refresh
   tokens), so an mcp client registers itself and the author only
-  consents in a browser. a static bearer token also works for
+  consents in a browser. consent can downscope the grant —
+  casu + wiki only, casu only, or everything — and a downscoped
+  token opens only its named endpoints (403 elsewhere) with a
+  24-hour refresh lifetime instead of 30 days; that is the
+  foreign-agent door. a static bearer token also works for
   loopback tooling. passcode-gated pages (consent, token minter)
   also accept webauthn passkeys. unauthenticated requests fail
   closed with 401.

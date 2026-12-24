@@ -41,6 +41,7 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -53,9 +54,19 @@ from . import passcodes, webauthn
 ISSUER = os.environ.get("MCP_ISSUER", "https://mcp.casuconsulto.click")
 RESOURCE = ISSUER
 SCOPE = "mcp"
+# Downscoped grants (dec 23, gemini foreign-agent test): the consent
+# page lets oz grant less than the full surface. "mcp" alone is every
+# property endpoint; "mcp:<property>" parts name the only endpoints
+# the token opens (enforced in auth.py). Metadata still advertises
+# only "mcp" so clients do not request the full set by enumeration —
+# narrowing is oz's consent-time choice, never the client's.
+GRANT_SCOPES = ("mcp:casu mcp:wiki", "mcp:casu", SCOPE)
 CODE_TTL = 300            # authorization codes: 5 minutes, single-use
 ACCESS_TTL = 3600         # access tokens: 1 hour
 REFRESH_TTL = 30 * 86400  # refresh tokens: 30 days, rotating
+# Downscoped (foreign-agent) grants refresh for a day, not a month:
+# the test ends, the credential ends with it.
+FOREIGN_REFRESH_TTL = 86400
 AUTH_METHODS = ("none", "client_secret_basic", "client_secret_post")
 
 PUBLIC_PATHS = (
@@ -212,10 +223,30 @@ def reset_store_for_tests(path):
 
 def valid_access_token(token):
     """True when ``token`` is a live OAuth access token."""
+    return access_token_scope(token) is not None
+
+
+def access_token_scope(token):
+    """Granted scope of a live access token, else None."""
     if not token:
-        return False
+        return None
     row = store().get_token(token, "access")
-    return row is not None and row["expires"] > _now()
+    if row is None or row["expires"] <= _now():
+        return None
+    return row["scope"]
+
+
+def scope_allows_path(scope, path):
+    """True when a granted scope opens this property endpoint path.
+
+    Bare "mcp" is the full surface (muse's grant). Otherwise every
+    part must be "mcp:<property>" and the path must name one of them.
+    """
+    parts = (scope or "").split()
+    if SCOPE in parts:
+        return True
+    prop = (path or "").strip("/")
+    return bool(prop) and ("mcp:" + prop) in parts
 
 
 # ---------------------------------------------------------------- helpers
@@ -265,7 +296,15 @@ def _valid_redirect_uri(uri):
 
 
 def _scope_ok(scope):
-    return all(part == SCOPE for part in scope.split())
+    return all(part == SCOPE
+               or re.fullmatch(r"mcp:[a-z0-9][a-z0-9-]*", part)
+               for part in scope.split())
+
+
+def _granted_scope(params):
+    """Scope oz actually grants: his consent-page choice when made,
+    else what the client requested, else the full surface."""
+    return params.get("grant_scope") or params.get("scope") or SCOPE
 
 
 def _authenticate_client(request, form):
@@ -299,7 +338,9 @@ def _issue_tokens(client_id, scope):
     access = secrets.token_urlsafe(32)
     refresh = secrets.token_urlsafe(32)
     store().add_token(access, "access", client_id, scope, ACCESS_TTL)
-    store().add_token(refresh, "refresh", client_id, scope, REFRESH_TTL)
+    store().add_token(refresh, "refresh", client_id, scope,
+                      REFRESH_TTL if scope == SCOPE
+                      else FOREIGN_REFRESH_TTL)
     return JSONResponse(
         {"access_token": access, "token_type": "Bearer",
          "expires_in": ACCESS_TTL, "refresh_token": refresh,
@@ -405,11 +446,12 @@ background:#123d16;color:#7dff8a;border:2px solid #2a4a2a;border-radius:6px}}
 </style></head><body><main>
 <h1>casu mcp</h1>
 <div class="card">
-<p><strong>{client_name}</strong> wants access to your mcp tool surface
-(tasks, cads, player, up, kinesys, gigglebitch, pond).</p>
+<p><strong>{client_name}</strong> wants access to your mcp tool surface.
+pick how much of it this grant opens:</p>
 {error}
 <form method="post" action="/authorize">
 {hidden}
+{grant_options}
 <input type="hidden" name="username" value="oz" autocomplete="username">
 <label>passcode<br>
 <input type="password" name="passcode" autocomplete="current-password"
@@ -440,6 +482,9 @@ an access token; no secret changes hands.</p>
   function params(){{var out={{}};
     document.querySelectorAll("form input[type=hidden]").forEach(
       function(el){{if(el.name!=="username")out[el.name]=el.value;}});
+    var grant=document.querySelector(
+      "input[name=grant_scope]:checked");
+    if(grant)out.grant_scope=grant.value;
     return out;}}
   function fail(text){{msg.textContent=text+
     " the passcode form above still works.";}}
@@ -491,15 +536,41 @@ an access token; no secret changes hands.</p>
 """
 
 
+_GRANT_LABELS = (
+    ("mcp:casu mcp:wiki",
+     "casu + wiki only — operator reads, wiki propose; "
+     "foreign-agent test scope, refresh dies in 24h"),
+    ("mcp:casu", "casu only — operator reads, elicit create"),
+    (SCOPE, "everything — all property endpoints, incl. cads, "
+            "discord admin, local proposals, bouncer send"),
+)
+
+
 def _consent_page(params, client_name, error="", status=200):
     hidden = "\n".join(
         '<input type="hidden" name="%s" value="%s">'
         % (html.escape(k, quote=True), html.escape(v, quote=True))
-        for k, v in params.items())
+        for k, v in params.items() if k != "grant_scope")
+    # Default follows the resource the client asked for: a client
+    # pointed at /casu or /wiki gets the narrow grant pre-picked, a
+    # root-resource client (muse) keeps the full surface. Oz can
+    # always move the radio; the choice shown is the choice granted.
+    resource = (params.get("resource") or "").rstrip("/")
+    default = params.get("grant_scope") or (
+        "mcp:casu mcp:wiki"
+        if resource.endswith(("/casu", "/wiki")) else SCOPE)
+    grant_options = "\n".join(
+        '<label><input type="radio" name="grant_scope" value="%s"%s> '
+        "%s</label><br>"
+        % (html.escape(value, quote=True),
+           " checked" if value == default else "",
+           html.escape(label))
+        for value, label in _GRANT_LABELS)
     body = _CONSENT.format(
         client_name=html.escape(client_name or "a client"),
         error='<p class="err">%s</p>' % html.escape(error) if error else "",
-        hidden=hidden, passkey_js=webauthn.PASSKEY_JS)
+        hidden=hidden, grant_options=grant_options,
+        passkey_js=webauthn.PASSKEY_JS)
     return HTMLResponse(body, status_code=status,
                         headers={"cache-control": "no-store"})
 
@@ -538,6 +609,9 @@ def _check_authorize_params(params):
         return "invalid_request: PKCE S256 required"
     if not _scope_ok(params.get("scope", "")):
         return "invalid_scope"
+    if params.get("grant_scope") \
+            and params["grant_scope"] not in GRANT_SCOPES:
+        return "invalid_scope"
     resource = params.get("resource", "")
     if resource and resource.rstrip("/") != RESOURCE \
             and not resource.startswith(RESOURCE + "/"):
@@ -560,7 +634,8 @@ async def authorize(request):
     form = dict(await request.form())
     params = {k: form.get(k, "") for k in (
         "client_id", "redirect_uri", "response_type", "state", "scope",
-        "code_challenge", "code_challenge_method", "resource")}
+        "code_challenge", "code_challenge_method", "resource",
+        "grant_scope")}
     client, error = _validate_authorize(params)
     if error is not None:
         return error
@@ -579,7 +654,7 @@ async def authorize(request):
     code = secrets.token_urlsafe(32)
     store().add_code(code, client["client_id"], params["redirect_uri"],
                      params["code_challenge"],
-                     params["scope"] or SCOPE)
+                     _granted_scope(params))
     query = {"code": code}
     if params["state"]:
         query["state"] = params["state"]
@@ -620,7 +695,7 @@ async def passkey_login_options(request):
               else "" for k in (
                   "client_id", "redirect_uri", "response_type", "state",
                   "scope", "code_challenge", "code_challenge_method",
-                  "resource")}
+                  "resource", "grant_scope")}
     client, error = _validate_authorize(params)
     if error is not None:
         return _passkey_error(400, "unknown client or redirect_uri")
@@ -666,7 +741,7 @@ async def passkey_login_finish(request):
     code = secrets.token_urlsafe(32)
     store().add_code(code, client["client_id"], params["redirect_uri"],
                      params["code_challenge"],
-                     params["scope"] or SCOPE)
+                     _granted_scope(params))
     query = {"code": code}
     if params.get("state"):
         query["state"] = params["state"]
