@@ -215,9 +215,12 @@ def test_trackist_surface_and_xrns():
                          projects_client=projects)
     assert tools_of(mcp) == [
         "trackist_projects", "trackist_project_get",
-        "trackist_pattern_read", "trackist_validate",
-        "trackist_import_xrns", "trackist_pattern_propose",
-        "trackist_project_create"]
+        "trackist_project_list", "trackist_instrument_schema",
+        "trackist_template_list", "trackist_pattern_read",
+        "trackist_validate", "trackist_import_xrns",
+        "trackist_project_propose", "trackist_pattern_propose",
+        "trackist_project_create",
+        "trackist_project_bake_instrument"]
     b64 = base64.b64encode(_xrns_bytes()).decode()
     out = call(mcp, "trackist_validate", {"xrns_base64": b64})
     assert out["valid"] is True
