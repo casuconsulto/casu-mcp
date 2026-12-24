@@ -129,6 +129,9 @@ STRUCTURE_DOCUMENTATION = {
         "legacy notes without column fill lanes in arrival "
         "order). a note column beyond the track's "
         "noteColumns warns and widens the stored track. "
+        "two notes addressed to the same track+column+line "
+        "reject named (the second would overwrite the "
+        "first at load). "
         "a group track is {name, group: true, volume, "
         "panning, mute, solo, collapsed?}: it holds no "
         "notes, only effects; child tracks follow it and "
@@ -739,6 +742,109 @@ def _pattern_notes(pattern):
     return out
 
 
+def _line_entries(lines):
+    """lines object|array -> [(line_index, line)] mirroring the
+    frontend converter's lineEntries."""
+    if isinstance(lines, list):
+        return [(i, line) for i, line in enumerate(lines) if line]
+    if isinstance(lines, dict):
+        out = []
+        for key, line in lines.items():
+            try:
+                idx = int(key)
+            except (TypeError, ValueError):
+                continue
+            if idx >= 0 and line:
+                out.append((idx, line))
+        return out
+    return []
+
+
+def _notes_of(line):
+    if isinstance(line, list):
+        return line
+    if isinstance(line, dict):
+        if isinstance(line.get("notes"), list):
+            return line["notes"]
+        if "note" in line:
+            return [line]
+    if isinstance(line, str):
+        return [{"note": line}]
+    return []
+
+
+def _duplicate_note_errors(pattern, pi, tracks):
+    """Reject two notes addressed to the same track+column+line.
+
+    Mirrors converter placement (js/project-song.js): explicit
+    track wins, else per-track shape index, else arrival index;
+    explicit column lands exactly there, a note without one
+    takes the smallest free column. The converter warns
+    column-collision and last-one-wins at load; at authoring
+    time that is a silent note loss, so it rejects named here
+    (oz, dec 24 2026: hat 8th + roll start both line 60).
+    """
+    errors = []
+    occupied = {}  # (track, line) -> set of columns
+
+    def collect(lines, fixed_track):
+        for line_idx, line in _line_entries(lines):
+            for j, entry in enumerate(_notes_of(line)):
+                if isinstance(entry, str):
+                    entry = {"note": entry}
+                if not isinstance(entry, dict) \
+                        or "note" not in entry:
+                    continue
+                authored = entry.get("track")
+                if _is_int(authored):
+                    track = authored
+                    if isinstance(tracks, list) and tracks:
+                        track = max(0, min(len(tracks) - 1,
+                                           track))
+                elif fixed_track is not None:
+                    track = fixed_track
+                elif isinstance(tracks, list) and tracks:
+                    track = min(j, len(tracks) - 1)
+                else:
+                    track = j
+                cols = occupied.setdefault((track, line_idx),
+                                           set())
+                column = entry.get("column")
+                if _is_int(column) and 0 <= column <= 11:
+                    if column in cols:
+                        name = None
+                        if isinstance(tracks, list) \
+                                and 0 <= track < len(tracks) \
+                                and isinstance(
+                                    tracks[track], dict):
+                            name = tracks[track].get("name")
+                        errors.append(
+                            "pattern %d: two notes addressed "
+                            "to track %r column %d line %d; "
+                            "the second would overwrite the "
+                            "first at load — move one to "
+                            "another column or line"
+                            % (pi, name or track, column,
+                               line_idx))
+                    cols.add(column)
+                else:
+                    col = 0
+                    while col in cols:
+                        col += 1
+                    cols.add(col)
+
+    if not isinstance(pattern, dict):
+        return errors
+    per_track = pattern.get("tracks")
+    if isinstance(per_track, list) and per_track:
+        for i, track_def in enumerate(per_track):
+            if isinstance(track_def, dict):
+                collect(track_def.get("lines"), i)
+    else:
+        collect(pattern.get("lines"), None)
+    return errors
+
+
 def _is_pitch(note):
     return isinstance(note, str) and note.strip() not in _NOTE_OFF \
         and note_to_midi(note) is not None
@@ -755,6 +861,8 @@ def _validate_patterns(patterns, instruments, tracks, errors,
             continue
         _unknown_fields(warnings, pattern, _PATTERN_KEYS,
                         "pattern %d" % pi)
+        errors.extend(
+            _duplicate_note_errors(pattern, pi, tracks))
         for note, ref, track_hint, column in \
                 _pattern_notes(pattern):
             if _is_pitch(note):

@@ -1034,6 +1034,47 @@ def test_columns_groups_partial_patch_no_false_reject():
     assert result["errors"] == [], result["errors"]
 
 
+def test_duplicate_note_cell_rejects_named():
+    # oz dec 24 2026: hat 8th + roll start both addressed
+    # drums column 1 line 60; converter last-one-wins at load,
+    # so authoring rejects named instead of losing a note.
+    song = grouped_song()
+    song["patterns"] = [{"lines": {"60": {"notes": [
+        {"note": "F#4", "track": 1, "column": 1,
+         "volume": 0.65},
+        {"note": "F#4", "track": 1, "column": 1,
+         "volume": 0.58}]}}}]
+    result = tv.validate_song(song, SCHEMA)
+    assert any("two notes addressed to track 'drums' "
+               "column 1 line 60" in e
+               for e in result["errors"]), result["errors"]
+    # per-track shape, implicit first note fills column 0,
+    # explicit column 0 second note collides with it
+    song = grouped_song()
+    song["patterns"] = [{"tracks": [{}, {"lines": {
+        "0": {"notes": [{"note": "C-3"},
+                        {"note": "D-3", "column": 0}]}}}, {}]}]
+    result = tv.validate_song(song, SCHEMA)
+    assert any("two notes addressed" in e
+               for e in result["errors"]), result["errors"]
+    # distinct columns / implicit arrival fill stay valid
+    song = grouped_song()
+    song["patterns"] = [{"lines": {"60": {"notes": [
+        {"note": "F#4", "track": 1, "column": 1},
+        {"note": "G-4", "track": 1, "column": 2},
+        {"note": "C-3", "track": 1}]}}}]
+    result = tv.validate_song(song, SCHEMA)
+    assert result["errors"] == [], result["errors"]
+    # patterns-only partial patch still catches it
+    result = tv.validate_song(
+        {"patterns": [{"lines": {"0": {"notes": [
+            {"note": "C-4", "track": 0, "column": 0},
+            {"note": "D-4", "track": 0, "column": 0}]}}}]},
+        SCHEMA, partial=True)
+    assert any("two notes addressed" in e
+               for e in result["errors"]), result["errors"]
+
+
 def test_schema_tool_documents_track_structure():
     mcp, _, _ = build_mcp()
     out = call(mcp, "trackist_instrument_schema", {})
