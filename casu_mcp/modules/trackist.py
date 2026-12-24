@@ -546,7 +546,16 @@ def build(client=None, tasks_client=None, clock=time.time,
         "user-project list; trackist_projects is the chiptune "
         "library search. Read-only."))
     async def trackist_project_list() -> dict:
-        return await projects_client.get("/api/projects")
+        out = await projects_client.get("/api/projects")
+        if not isinstance(out, dict) or "projects" not in out:
+            return {"ok": False, "status": 502,
+                    "error": "project list unavailable from "
+                             "backend /api/projects: %s"
+                             % ((out.get("error")
+                                 or "unexpected response shape")
+                                if isinstance(out, dict)
+                                else type(out).__name__)}
+        return out
 
     @mcp.tool(description=(
         "The instrument schema agents compose against: engines "
@@ -577,7 +586,17 @@ def build(client=None, tasks_client=None, clock=time.time,
         "templateNotes, instrument/track/section summaries, "
         "editor/player urls. Read-only."))
     async def trackist_template_list() -> dict:
-        return await projects_client.get("/api/templates")
+        out = await projects_client.get("/api/templates")
+        if not isinstance(out, dict) or "templates" not in out:
+            return {"ok": False, "status": 502,
+                    "error": "template list unavailable from "
+                             "backend /api/templates (route not "
+                             "live yet or fetch failed): %s"
+                             % ((out.get("error")
+                                 or "unexpected response shape")
+                                if isinstance(out, dict)
+                                else type(out).__name__)}
+        return out
 
     @mcp.tool(description=(
         "Read one pattern's grid from an xrns (notes + effects "

@@ -440,6 +440,13 @@ def test_project_and_template_list_passthrough():
     assert out["templates"][0]["title"] == "acid"
     assert ("GET", "/api/projects", None) in projects.calls
     assert ("GET", "/api/templates", None) in projects.calls
+    # backend route not live yet (spa html fallback): named
+    # failure, not raw html passed through as truth
+    mcp, _, _ = build_mcp(project_replies={
+        "/api/templates": {"raw": "<!DOCTYPE html>..."}})
+    out = call(mcp, "trackist_template_list", {})
+    assert out["ok"] is False and out["status"] == 502
+    assert "/api/templates" in out["error"]
 
 
 def test_create_validates_clamps_and_merges_warnings():
