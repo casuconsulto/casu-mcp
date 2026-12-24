@@ -27,11 +27,11 @@ from casu_mcp.app import build_app
 
 PASSCODE = "4242"
 APPROVE_ORIGIN = "https://approve.casuconsulto.click"
-APPROVE_RP = "casuconsulto.click"  # apex, dec 20 cross-device
-APPROVE_LEGACY_RP = "approve.casuconsulto.click"
+APPROVE_RP = "approve.casuconsulto.click"  # per-host, dec 22/24
+APPROVE_LEGACY_RP = "casuconsulto.click"  # apex-era legacy
 MCP_ORIGIN = "https://mcp.casuconsulto.click"
-MCP_RP = "casuconsulto.click"
-MCP_LEGACY_RP = "mcp.casuconsulto.click"
+MCP_RP = "mcp.casuconsulto.click"
+MCP_LEGACY_RP = "casuconsulto.click"
 DECK = "/deck-cards/v1/passkey"
 REDIRECT = "https://agent.example/callback"
 
@@ -608,21 +608,22 @@ def test_options_rate_limit(registry):
     assert not webauthn.options_rate_limited("203.0.113.10")
 
 
-# --- dec 20 cross-device: dual-rp legacy + scope partition -------------------
+# --- dual-rp legacy (apex-era) + scope partition -----------------------------
 
 def _move_to_legacy(client, legacy_rp):
     path = client.tmp / "passkeys.json"
     registry = json.loads(path.read_text())
     records = registry["credentials"].pop(APPROVE_RP)
     for record in records:
-        record.pop("scopes", None)
+        # apex-era records carry scopes; scope check binds there
+        pass
         record["transports"] = []
     registry["credentials"][legacy_rp] = records
     path.write_text(json.dumps(registry))
 
 
 def test_legacy_approve_credential_still_logs_in(client):
-    # pre-migration credential: legacy rp partition, no scopes,
+    # apex-era credential: legacy rp partition, approve scope,
     # no stored transports. options must offer the legacy
     # ceremony (transports unioned) and login must mint.
     auth = Authenticator()
@@ -662,11 +663,10 @@ def test_legacy_approve_credential_still_logs_in(client):
     assert r.json()["enrolled"] is False
 
 
-def test_apex_enroll_after_legacy_and_scope_add(client):
-    # re-enrolling at the apex after migration: options exclude
-    # only same-scope apex credentials, resident required; the
-    # same credential presented at the mcp gate gains mcp scope
-    # only through that gate, then both surfaces accept it.
+def test_per_host_enroll_separate_partitions(client):
+    # per-host rp: approve and mcp enrollments are separate
+    # partitions/records even for one authenticator; neither
+    # surface accepts the other's credential by scope merge.
     auth = Authenticator()
     options = deck_enroll(client, auth)
     assert options["excludeCredentials"] == []
@@ -687,7 +687,10 @@ def test_apex_enroll_after_legacy_and_scope_add(client):
     assert r.status_code == 200, r.text
     registry = json.loads(
         (client.tmp / "passkeys.json").read_text())
-    records = registry["credentials"][APPROVE_RP]
-    assert len(records) == 1
-    assert sorted(records[0]["scopes"]) == ["approve", "mcp"]
+    approve_records = registry["credentials"][APPROVE_RP]
+    mcp_records = registry["credentials"][MCP_RP]
+    assert len(approve_records) == 1
+    assert approve_records[0]["scopes"] == ["approve"]
+    assert len(mcp_records) == 1
+    assert mcp_records[0]["scopes"] == ["mcp"]
     assert deck_login(client, auth).status_code == 200

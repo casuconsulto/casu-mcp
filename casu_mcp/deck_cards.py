@@ -38,10 +38,10 @@ Auth split:
   (~12h) HMAC session bearer keyed by ``DECK_CARD_SESSION_SECRET``
   (deploy-generated once, preserved). CORS pinned to the approve
   origin, like relay.py. passkey login (dec 17, webauthn.py) is an
-  alternative to the passcode on the same routes: apex rp_id
-  casuconsulto.click for new enrollments (dec 20 cross-device
-  shape; legacy approve.casuconsulto.click credentials keep
-  logging in dual-rp), scope "approve" so the credential cannot
+  alternative to the passcode on the same routes: per-host rp_id
+  approve.casuconsulto.click for new enrollments (dec 22 ruling;
+  apex-era casuconsulto.click credentials keep logging in
+  dual-rp legacy), scope "approve" so the credential cannot
   mint oauth/minter authority, enrollment gated by the passcode
   (canonical options/finish) or by an existing session (the
   deployed PWA's legacy register shape, translated onto the
@@ -84,8 +84,11 @@ log = logging.getLogger(__name__)
 
 PREFIX = "/deck-cards/v1"
 APPROVE_ORIGIN = relay.APPROVE_ORIGIN
-PASSKEY_RP_ID = webauthn.APEX_RP_ID
-PASSKEY_LEGACY_RP_ID = "approve.casuconsulto.click"
+# per-host rp (oz dec 22 ruling, reaffirmed dec 24: approve login
+# enrollment must associate approve.casuconsulto.click, not apex).
+# apex-era records keep logging in via dual-rp legacy ceremony.
+PASSKEY_RP_ID = "approve.casuconsulto.click"
+PASSKEY_LEGACY_RP_ID = webauthn.APEX_RP_ID
 PASSKEY_SURFACE = "deck-cards"
 SUBSCRIBE_SURFACE = "push-subscribe"
 # registry separation (dec 18 2026 conflation incident): this
@@ -99,7 +102,7 @@ PASSKEY_REGISTRY = {
     "registry": "approve-login",
     "registry_label": "approve login passkey",
     "signs_local_agent_proposals": False,
-    "apex_rp_id": PASSKEY_RP_ID,
+    "rp_id": PASSKEY_RP_ID,
     "legacy_rp_id": PASSKEY_LEGACY_RP_ID,
     "scope": "approve",
     "passkey_note": (
@@ -645,7 +648,7 @@ async def passkey_challenge_legacy(request):
             "purpose must be register, login, or subscribe", 400)
     try:
         if purpose == "register":
-            # new enrollments are apex-rp, resident-required (the
+            # new enrollments are per-host rp, resident-required (the
             # PWA builds create options from rp_id + exclude ids;
             # descriptors ride along for transports end to end)
             options = webauthn.creation_options(
@@ -667,9 +670,9 @@ async def passkey_challenge_legacy(request):
                 PASSKEY_RP_ID, surface,
                 legacy_rp_id=PASSKEY_LEGACY_RP_ID)
             # the PWA runs one ceremony from rp_id + challenge +
-            # allow ids: hand it the apex ceremony when an apex
-            # credential exists, else the legacy ceremony, so the
-            # pre-migration credential keeps working untouched.
+            # allow ids: hand it the per-host ceremony when a
+            # per-host credential exists, else the apex legacy
+            # ceremony, so apex-era credentials keep working.
             ceremony = options
             if not options["allowCredentials"] \
                     and options.get("legacy"):
@@ -685,6 +688,7 @@ async def passkey_challenge_legacy(request):
     descriptors = ceremony["allowCredentials"]
     ids = [c["id"] for c in descriptors]
     return _json({
+        **PASSKEY_REGISTRY,
         "ok": True,
         "challenge": ceremony["challenge"],
         "rp_id": ceremony["rpId"],
@@ -697,7 +701,6 @@ async def passkey_challenge_legacy(request):
         "publicKey": options,
         "registered": registered,
         "expires_in": webauthn.CHALLENGE_TTL,
-        **PASSKEY_REGISTRY,
     })
 
 

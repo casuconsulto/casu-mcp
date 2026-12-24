@@ -38,7 +38,7 @@ P = "/deck-cards/v1"
 RELAY = "/local-agent/relay/v1"
 PASSCODE = "4242"
 PAGE = {"origin": "https://approve.casuconsulto.click"}
-RP_ID = "casuconsulto.click"  # apex rp, dec 20; origin stays approve
+RP_ID = "approve.casuconsulto.click"  # per-host rp, dec 22/24
 ORIGIN = "https://approve.casuconsulto.click"
 
 

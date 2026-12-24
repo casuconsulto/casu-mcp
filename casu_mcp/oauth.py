@@ -102,18 +102,16 @@ PUBLIC_PATHS = (
 )
 
 # passkey alternative to the consent passcode (dec 17): origin is
-# the issuer itself; rp_id is the apex casuconsulto.click for new
-# enrollments (dec 20 cross-device shape, scope "mcp" in
-# webauthn.py so an approve-login credential cannot consent),
-# with the old issuer-host rp kept as dual-rp legacy login.
+# the issuer itself; rp_id is the issuer host for new enrollments
+# (per-host ruling dec 22/24, scope "mcp" in webauthn.py so an
+# approve-login credential cannot consent), with apex-era
+# casuconsulto.click records kept as dual-rp legacy login.
 # enrollment gated by the passcode; a login assertion mints the
 # same single-use code the passcode mints.
 _ISSUER_HOST = urlparse(ISSUER).hostname or "mcp.casuconsulto.click"
-PASSKEY_LEGACY_RP_ID = _ISSUER_HOST
-PASSKEY_RP_ID = webauthn.APEX_RP_ID \
-    if _ISSUER_HOST == webauthn.APEX_RP_ID \
-    or _ISSUER_HOST.endswith("." + webauthn.APEX_RP_ID) \
-    else _ISSUER_HOST
+PASSKEY_RP_ID = _ISSUER_HOST
+PASSKEY_LEGACY_RP_ID = webauthn.APEX_RP_ID \
+    if _ISSUER_HOST.endswith("." + webauthn.APEX_RP_ID) else None
 PASSKEY_ORIGIN = ISSUER.rstrip("/")
 PASSKEY_SURFACE = "oauth-consent"
 

@@ -17,9 +17,11 @@ to prove the same thing. surfaces:
   ``token-minter``; one credential enrolled on either surface
   logs in on both, challenges stay surface-bound)
 
-cross-device shape (oz dec 20 2026): new enrollments use the apex
-rp_id ``casuconsulto.click`` (a subdomain origin may assert for
-its registrable parent), ``residentKey: "required"`` (discoverable,
+cross-device shape (oz dec 20 2026, rp corrected dec 22/24):
+new enrollments use the per-host rp_id (approve./mcp. host —
+never the apex; oz reaffirmed dec 24 after approve login
+enrollment associated casuconsulto.click), ``residentKey:
+"required"`` (discoverable,
 so a synced authenticator carries it across devices and desktop
 can offer the hybrid cross-device qr path), and every credential
 descriptor carries transports ``[internal, hybrid]`` unioned with
@@ -42,13 +44,13 @@ signs no local-agent proposals (that approver is a different
 credential in approvers.json on the laptop, untouched here).
 
 rp migration is dual-rp, not a flag day: credentials enrolled
-under the old per-host rp_ids (approve./mcp.casuconsulto.click)
-stay in their partitions and keep logging in. request options
-carry the apex ceremony plus, when legacy credentials exist, a
+under the apex rp_id (dec 20-24 era) stay in their partition,
+scope-checked, and keep logging in. request options carry the
+per-host ceremony plus, when apex legacy credentials exist, a
 ``legacy`` ceremony (own challenge, bound to the legacy rp +
-surface + context); clients use the legacy ceremony only when no
-apex credential is enrolled, so migration is one re-enrollment
-at leisure, never a lockout.
+surface + context); clients use the legacy ceremony only when
+no per-host credential is enrolled, so migration is one
+re-enrollment at leisure, never a lockout.
 
 reconciled dec 18 2026: the sibling passkey_auth.py slice (own
 registry ``state/passkey-registry.json``, own verifier) is gone;
@@ -481,7 +483,10 @@ def enrolled_count(rp_id, surface=None, legacy_rp_id=None):
     scope = scope_for_surface(surface)
     count = len(credentials_for(rp_id, scope))
     if legacy_rp_id and legacy_rp_id != rp_id:
-        count += len(credentials_for(legacy_rp_id))
+        # apex legacy partition is scope-partitioned; per-host
+        # legacy partitions predate scopes and count whole.
+        legacy_scope = scope if legacy_rp_id == APEX_RP_ID else None
+        count += len(credentials_for(legacy_rp_id, legacy_scope))
     return count
 
 
@@ -528,8 +533,8 @@ def creation_options(rp_id, rp_name, surface, context=None,
     """PublicKeyCredentialCreationOptions (json shape, b64url fields)
     for navigator.credentials.create. Caller has already gated on
     the passcode; the challenge binds rp/purpose/surface/context.
-    New enrollments are always the rp_id passed in (apex at the
-    surfaces); legacy_rp_id is accepted for signature symmetry
+    New enrollments are always the rp_id passed in (per-host at
+    the surfaces); legacy_rp_id is accepted for signature symmetry
     with request_options and never enrolled under."""
     scope = scope_for_surface(surface)
     existing = credentials_for(rp_id, scope)
@@ -563,9 +568,9 @@ def creation_options(rp_id, rp_name, surface, context=None,
 
 def request_options(rp_id, surface, context=None, legacy_rp_id=None):
     """PublicKeyCredentialRequestOptions for credentials.get.
-    Apex ceremony first; when legacy-rp credentials exist, a
+    Per-host ceremony first; when legacy-rp credentials exist, a
     ``legacy`` ceremony rides along (own challenge, same surface +
-    context binding) for clients with no apex credential yet.
+    context binding) for clients with no per-host credential yet.
     Clients must strip ``legacy`` before credentials.get."""
     scope = scope_for_surface(surface)
     existing = credentials_for(rp_id, scope)
@@ -578,7 +583,8 @@ def request_options(rp_id, surface, context=None, legacy_rp_id=None):
         "allowCredentials": [_descriptor(r) for r in existing],
     }
     if legacy_rp_id and legacy_rp_id != rp_id:
-        legacy = credentials_for(legacy_rp_id)
+        legacy_scope = scope if legacy_rp_id == APEX_RP_ID else None
+        legacy = credentials_for(legacy_rp_id, legacy_scope)
         if legacy:
             options["legacy"] = {
                 "challenge": _issue_challenge(
@@ -768,8 +774,11 @@ def finish_login(rp_id, origin, surface, credential,
     signature = b64url_decode(response.get("signature"), "signature")
     parsed = _parse_auth_data(auth_data, ceremony_rp,
                               require_attested=False)
+    # scope binds on the primary rp and on the apex legacy
+    # partition (shared across surfaces); old per-host legacy
+    # partitions predate scopes and are single-surface by rp.
     scope = scope_for_surface(surface) \
-        if ceremony_rp == rp_id else None
+        if ceremony_rp in (rp_id, APEX_RP_ID) else None
     with _lock:
         registry = _load_registry()
         records = _scoped(
