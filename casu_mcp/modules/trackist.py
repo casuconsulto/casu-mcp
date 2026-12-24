@@ -218,6 +218,21 @@ def build(client=None, tasks_client=None, clock=time.time,
                 and now - schema_cache["at"] < _INDEX_TTL:
             return schema_cache["schema"]
         out = await client.get("/instrument-schema.json")
+        if tv.schema_engines(out) is None:
+            # preview fallback while the schema bundle is
+            # preview-only pre-flip; canonical success wins
+            # once published there.
+            try:
+                import httpx as _httpx
+                async with _httpx.AsyncClient(timeout=15.0) as http:
+                    resp = await http.get(
+                        "https://trackist.preview"
+                        ".casuconsulto.click"
+                        "/instrument-schema.json")
+                if resp.status_code == 200:
+                    out = resp.json()
+            except Exception:
+                out = None
         if tv.schema_engines(out) is not None:
             schema_cache.update(at=now, schema=out)
             return out
