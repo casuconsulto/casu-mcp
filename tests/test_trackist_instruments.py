@@ -939,3 +939,107 @@ def test_bake_pool_id_and_pad_note_shapes():
         out = call(mcp, "trackist_project_bake_instrument",
                    args)
         assert out["ok"] is False, args
+
+
+def grouped_song():
+    return {
+        "title": "grouped drums",
+        "tracks": [
+            {"name": "drums bus", "group": True,
+             "collapsed": True},
+            {"name": "drums", "parentIndex": 0,
+             "noteColumns": 3, "defaultInstrument": 0},
+            {"name": "bass", "parent": "drums bus"},
+        ],
+        "instruments": [{"name": "kit", "kind": "synth",
+                         "engine": "drum", "params": {}}],
+        "patterns": [{"tracks": [
+            {},
+            {"lines": {"0": {"notes": [
+                {"note": "C-3", "column": 0},
+                {"note": "F#3", "column": 2}]}}},
+            {"lines": {"0": {"notes": [{"note": "C-2"}]}}},
+        ]}],
+        "sequence": [{"pattern": 0}],
+    }
+
+
+def test_columns_groups_valid_song_passes():
+    result = tv.validate_song(grouped_song(), SCHEMA)
+    assert result["errors"] == [], result["errors"]
+    assert not any(w["code"] == "unknown-field"
+                   for w in result["warnings"]), \
+        result["warnings"]
+
+
+def test_columns_groups_rejects_named():
+    cases = [
+        ({"tracks": [{"name": "a", "noteColumns": 13}]},
+         "noteColumns"),
+        ({"tracks": [{"name": "a", "noteColumns": 0}]},
+         "noteColumns"),
+        ({"tracks": [{"name": "a", "parentIndex": 0}]},
+         "not a group track"),
+        ({"tracks": [{"name": "a", "parentIndex": 9}]},
+         "does not name a track"),
+        ({"tracks": [{"name": "a", "parent": "nope"}]},
+         "does not exist"),
+        ({"tracks": [{"name": "g", "group": True,
+                      "parentIndex": 0}]},
+         "do not nest"),
+        ({"tracks": [{"name": "a"}],
+          "patterns": [{"tracks": [{"lines": {"0": {
+              "notes": [{"note": "C-4", "column": 12}]}}}]}]},
+         "note column"),
+        ({"tracks": [{"name": "a"}],
+          "patterns": [{"tracks": [{"lines": {"0": {
+              "notes": [{"note": "C-4",
+                         "column": "hat"}]}}}]}]},
+         "note column"),
+    ]
+    for song, needle in cases:
+        result = tv.validate_song(song, SCHEMA, partial=True)
+        assert any(needle in e for e in result["errors"]), \
+            (song, result["errors"])
+
+
+def test_group_note_rejected_and_column_widens():
+    song = grouped_song()
+    song["patterns"][0]["tracks"][0] = {"lines": {"0": {
+        "notes": [{"note": "C-4"}]}}}
+    result = tv.validate_song(song, SCHEMA)
+    assert any("group track" in e for e in result["errors"]), \
+        result["errors"]
+    # column beyond authored noteColumns: warn + widen copy
+    song = grouped_song()
+    song["tracks"][1]["noteColumns"] = 1
+    result = tv.validate_song(song, SCHEMA)
+    assert result["errors"] == []
+    assert any(w["code"] == "column-widened"
+               for w in result["warnings"])
+    assert result["song"]["tracks"][1]["noteColumns"] == 3
+
+
+def test_columns_groups_partial_patch_no_false_reject():
+    # patterns-only patch: tracks unknown, column bounds still
+    # checked, group/widen checks skip without track context
+    result = tv.validate_song(
+        {"patterns": grouped_song()["patterns"]},
+        SCHEMA, partial=True)
+    assert result["errors"] == [], result["errors"]
+    # tracks-only patch validates its own structure
+    result = tv.validate_song(
+        {"tracks": grouped_song()["tracks"]},
+        SCHEMA, partial=True)
+    assert result["errors"] == [], result["errors"]
+
+
+def test_schema_tool_documents_track_structure():
+    mcp, _, _ = build_mcp()
+    out = call(mcp, "trackist_instrument_schema", {})
+    assert out["ok"] is True
+    assert "trackStructure" in out
+    desc = out["trackStructure"]["description"]
+    assert "noteColumns" in desc and "group" in desc
+    assert out["trackStructure"]["patch_sections"] == \
+        ["tracks", "patterns"]

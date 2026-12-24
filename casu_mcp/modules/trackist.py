@@ -604,6 +604,11 @@ def build(client=None, tasks_client=None, clock=time.time,
                              "vocabulary cannot be served"
                              % client.base}
         out = {"ok": True, **schema}
+        if "trackStructure" not in out:
+            # note columns + track groups song-json shape
+            # (jobs 2+3), documented here so agents compose
+            # multi-lane/grouped songs from this tool alone.
+            out["trackStructure"] = tv.STRUCTURE_DOCUMENTATION
         if "instrumentPool" not in out and "pool" not in out:
             # published schema has no pool section yet
             # (frontend slice adds it): document the pool form
@@ -774,7 +779,11 @@ def build(client=None, tasks_client=None, clock=time.time,
         "instruments included. Either song json "
         "{schema:'trackist-project-song/1', title, bpm, lpb, "
         "tracks[{name,volume,panning,mute,solo,"
-        "defaultInstrument}], instruments[{name, "
+        "defaultInstrument,noteColumns?,group?,parentIndex?/"
+        "parent?,collapsed?}] (noteColumns 1..12 lanes per "
+        "track, notes address lanes with column; group:true "
+        "tracks sum their children — see trackStructure in "
+        "trackist_instrument_schema), instruments[{name, "
         "kind:'synth', engine, params, settings, preset} | "
         "{name, kind:'meta', children, mapping} | {name, "
         "kind:'sample', asset:'sha256:...'}], "

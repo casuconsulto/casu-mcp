@@ -42,7 +42,8 @@ _TOP_KEYS = {"schema", "title", "artist", "bpm", "lpb", "octave",
              "patterns", "sequence", "template",
              "templateNotes", "derived_from"}
 _TRACK_KEYS = {"name", "volume", "panning", "mute", "solo",
-               "color", "defaultInstrument"}
+               "color", "defaultInstrument", "noteColumns",
+               "group", "parent", "parentIndex", "collapsed"}
 _PATTERN_KEYS = {"name", "length", "numberOfLines",
                  "lines_count", "lines", "tracks", "notes",
                  "rows"}
@@ -111,6 +112,48 @@ POOL_DOCUMENTATION = {
     "bake": ("trackist_project_bake_instrument pool_id bakes a "
              "pool sub-instrument in place; instrument_index + "
              "pad_note bakes a meta kit pad's child in place"),
+}
+
+
+# Note-column / track-group documentation served by
+# trackist_instrument_schema (jobs 2+3): the song-json shape
+# for multi-lane tracks and group tracks, so agents can
+# compose them from the schema tool alone.
+STRUCTURE_DOCUMENTATION = {
+    "description": (
+        "tracks are a flat list. a track may carry "
+        "noteColumns (1..12, default 1): independent "
+        "monophonic note lanes on one track, so kick/hat/"
+        "cowbell can share one drums track. pattern notes "
+        "address a lane with column (0-based, default 0; "
+        "legacy notes without column fill lanes in arrival "
+        "order). a note column beyond the track's "
+        "noteColumns warns and widens the stored track. "
+        "a group track is {name, group: true, volume, "
+        "panning, mute, solo, collapsed?}: it holds no "
+        "notes, only effects; child tracks follow it and "
+        "point back with parentIndex (index into tracks) "
+        "or parent (the group's name). children sum into "
+        "the group mixer channel (group volume/panning/"
+        "mute/solo apply to the sum; child solo keeps the "
+        "group path audible, group solo silences outside "
+        "tracks). one nesting level only: a group cannot "
+        "have a parent, and a parent must be a group — "
+        "both reject named. notes addressed to a group "
+        "track reject named. proposal patches carry "
+        "columns/groups in the tracks/patterns sections "
+        "unchanged."),
+    "track": {"name": "<display name>",
+              "noteColumns": "1..12 (default 1)",
+              "group": "true for a group track",
+              "parentIndex": "<index of the group track>",
+              "parent": "<group name, alternative to "
+                        "parentIndex>",
+              "collapsed": "group children hidden in grid/"
+                           "mixer (still audible)"},
+    "note": {"note": "C-4", "column": "0-based lane, "
+             "default 0", "instrument": "<index>"},
+    "patch_sections": ["tracks", "patterns"],
 }
 
 
@@ -651,8 +694,8 @@ def _validate_meta_graph(instruments, pool, errors):
 
 
 def _collect_notes(node, track_hint, out):
-    """Collect (note_name, instrument_ref, track_hint) from a
-    pattern subtree. Loose shapes: cells are dicts with
+    """Collect (note_name, instrument_ref, track_hint, column)
+    from a pattern subtree. Loose shapes: cells are dicts with
     note/instrument keys, or bare note-name strings."""
     if isinstance(node, dict):
         note = node.get("note")
@@ -669,9 +712,9 @@ def _collect_notes(node, track_hint, out):
                 break
         if isinstance(note, str) or ref is not None:
             out.append((note if isinstance(note, str) else None,
-                        ref, track_hint))
+                        ref, track_hint, node.get("column")))
         for key, value in node.items():
-            if key in ("note",) + _REF_KEYS:
+            if key in ("note", "column") + _REF_KEYS:
                 continue
             _collect_notes(value, track_hint, out)
     elif isinstance(node, list):
@@ -679,7 +722,7 @@ def _collect_notes(node, track_hint, out):
             _collect_notes(item, track_hint, out)
     elif isinstance(node, str):
         if _NOTE_RE.match(node.strip()):
-            out.append((node.strip(), None, track_hint))
+            out.append((node.strip(), None, track_hint, None))
 
 
 def _pattern_notes(pattern):
@@ -712,9 +755,46 @@ def _validate_patterns(patterns, instruments, tracks, errors,
             continue
         _unknown_fields(warnings, pattern, _PATTERN_KEYS,
                         "pattern %d" % pi)
-        for note, ref, track_hint in _pattern_notes(pattern):
+        for note, ref, track_hint, column in \
+                _pattern_notes(pattern):
             if _is_pitch(note):
                 total_notes += 1
+            hinted = tracks[track_hint] \
+                if isinstance(tracks, list) \
+                and track_hint is not None \
+                and track_hint < len(tracks) \
+                and isinstance(tracks[track_hint], dict) \
+                else None
+            if hinted is not None \
+                    and hinted.get("group") is True \
+                    and _is_pitch(note):
+                errors.append(
+                    "pattern %d: note %s addressed to "
+                    "group track %r; group lanes hold "
+                    "effects, not notes — put it on a "
+                    "child track"
+                    % (pi, note,
+                       hinted.get("name") or track_hint))
+            if column is not None:
+                if not _is_int(column) or not 0 <= column <= 11:
+                    errors.append(
+                        "pattern %d: note column %r must be "
+                        "an integer 0..11" % (pi, column))
+                elif hinted is not None \
+                        and hinted.get("group") is not True:
+                    track = hinted
+                    authored = track.get("noteColumns")
+                    visible = authored if _is_int(authored) \
+                        else 1
+                    if column >= visible:
+                        _warn(warnings, "column-widened",
+                              "pattern %d: note column %d "
+                              "beyond track %r "
+                              "noteColumns %d; widened"
+                              % (pi, column,
+                                 track.get("name")
+                                 or track_hint, visible))
+                        track["noteColumns"] = column + 1
             if isinstance(ref, tuple):
                 if ref[0] == "pool":
                     if pool_ids is not None \
@@ -806,6 +886,47 @@ def _validate_tracks(tracks, instruments, errors, warnings,
         _unknown_fields(warnings, track, _TRACK_KEYS, where)
         _clamp(warnings, track, "volume", 0, 1, where)
         _clamp(warnings, track, "panning", 0, 1, where)
+        cols = track.get("noteColumns")
+        if cols is not None and (not _is_int(cols)
+                                 or not 1 <= cols <= 12):
+            errors.append(
+                "%s: noteColumns %r must be an integer 1..12"
+                % (where, cols))
+        if track.get("group") is True:
+            if track.get("parent") is not None \
+                    or track.get("parentIndex") is not None:
+                errors.append(
+                    "%s: group track cannot have a parent — "
+                    "groups do not nest" % where)
+            if track.get("defaultInstrument") is not None:
+                _warn(warnings, "group-default-instrument",
+                      "%s: defaultInstrument on a group track "
+                      "has no effect; children carry defaults"
+                      % where)
+        parent_index = track.get("parentIndex")
+        parent_name = track.get("parent")
+        if parent_index is not None \
+                and track.get("group") is not True:
+            if not _is_int(parent_index) \
+                    or not 0 <= parent_index < len(tracks):
+                errors.append(
+                    "%s: parentIndex %r does not name a track"
+                    % (where, parent_index))
+            elif not (isinstance(tracks[parent_index], dict)
+                      and tracks[parent_index].get("group")
+                      is True):
+                errors.append(
+                    "%s: parentIndex %d is not a group track"
+                    % (where, parent_index))
+        elif parent_name is not None \
+                and track.get("group") is not True:
+            names = {t.get("name") for t in tracks
+                     if isinstance(t, dict)
+                     and t.get("group") is True}
+            if parent_name not in names:
+                errors.append(
+                    "%s: parent group %r does not exist"
+                    % (where, parent_name))
         default = track.get("defaultInstrument")
         if default is not None:
             if isinstance(default, str):
