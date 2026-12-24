@@ -67,6 +67,14 @@ REFRESH_TTL = 30 * 86400  # refresh tokens: 30 days, rotating
 # Downscoped (foreign-agent) grants refresh for a day, not a month:
 # the test ends, the credential ends with it.
 FOREIGN_REFRESH_TTL = 86400
+# Consent-time duration choice (dec 23, oz: customizable grant
+# duration): oz picks how long the refresh credential lives.
+# No choice submitted keeps the scope defaults above (narrow
+# 24h, full 30d). Rotation preserves the chosen ttl.
+GRANT_DURATIONS = {"1h": 3600, "24h": 86400,
+                   "7d": 7 * 86400, "30d": REFRESH_TTL}
+_DURATION_LABELS = (("1h", "1 hour"), ("24h", "24 hours"),
+                    ("7d", "7 days"), ("30d", "30 days"))
 AUTH_METHODS = ("none", "client_secret_basic", "client_secret_post")
 
 PUBLIC_PATHS = (
@@ -134,16 +142,26 @@ class OAuthStore:
                 redirect_uri TEXT NOT NULL,
                 challenge TEXT NOT NULL,
                 scope TEXT NOT NULL,
-                expires INTEGER NOT NULL
+                expires INTEGER NOT NULL,
+                refresh_ttl INTEGER
             );
             CREATE TABLE IF NOT EXISTS tokens (
                 token_hash TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
                 client_id TEXT NOT NULL,
                 scope TEXT NOT NULL,
-                expires INTEGER NOT NULL
+                expires INTEGER NOT NULL,
+                refresh_ttl INTEGER
             );
             """)
+        # pre-duration databases: add the column in place
+        for table in ("codes", "tokens"):
+            cols = [r[1] for r in self.db.execute(
+                "PRAGMA table_info(%s)" % table)]
+            if "refresh_ttl" not in cols:
+                self.db.execute(
+                    "ALTER TABLE %s ADD COLUMN refresh_ttl INTEGER"
+                    % table)
         self.db.commit()
 
     # clients ------------------------------------------------------
@@ -166,11 +184,12 @@ class OAuthStore:
         return client
 
     # codes --------------------------------------------------------
-    def add_code(self, code, client_id, redirect_uri, challenge, scope):
+    def add_code(self, code, client_id, redirect_uri, challenge,
+                 scope, refresh_ttl=None):
         self.db.execute(
-            "INSERT INTO codes VALUES (?,?,?,?,?,?)",
+            "INSERT INTO codes VALUES (?,?,?,?,?,?,?)",
             (_hash(code), client_id, redirect_uri, challenge, scope,
-             _now() + CODE_TTL))
+             _now() + CODE_TTL, refresh_ttl))
         self.db.commit()
 
     def consume_code(self, code):
@@ -185,10 +204,12 @@ class OAuthStore:
         return dict(row) if row is not None else None
 
     # tokens -------------------------------------------------------
-    def add_token(self, token, kind, client_id, scope, ttl):
+    def add_token(self, token, kind, client_id, scope, ttl,
+                  refresh_ttl=None):
         self.db.execute(
-            "INSERT INTO tokens VALUES (?,?,?,?,?)",
-            (_hash(token), kind, client_id, scope, _now() + ttl))
+            "INSERT INTO tokens VALUES (?,?,?,?,?,?)",
+            (_hash(token), kind, client_id, scope, _now() + ttl,
+             refresh_ttl))
         self.db.commit()
 
     def get_token(self, token, kind):
@@ -307,6 +328,16 @@ def _granted_scope(params):
     return params.get("grant_scope") or params.get("scope") or SCOPE
 
 
+def _refresh_ttl(params, scope):
+    """Refresh ttl oz chose at consent, else the scope default
+    (narrow 24h, full 30d). Invalid choices are rejected in
+    _check_authorize_params; anything unexpected here defaults."""
+    chosen = GRANT_DURATIONS.get(params.get("grant_duration", ""))
+    if chosen:
+        return chosen
+    return REFRESH_TTL if scope == SCOPE else FOREIGN_REFRESH_TTL
+
+
 def _authenticate_client(request, form):
     """Resolve (client, error_response) for a token request.
 
@@ -334,13 +365,15 @@ def _authenticate_client(request, form):
     return client, None
 
 
-def _issue_tokens(client_id, scope):
+def _issue_tokens(client_id, scope, refresh_ttl=None):
+    if refresh_ttl not in GRANT_DURATIONS.values():
+        refresh_ttl = (REFRESH_TTL if scope == SCOPE
+                       else FOREIGN_REFRESH_TTL)
     access = secrets.token_urlsafe(32)
     refresh = secrets.token_urlsafe(32)
     store().add_token(access, "access", client_id, scope, ACCESS_TTL)
     store().add_token(refresh, "refresh", client_id, scope,
-                      REFRESH_TTL if scope == SCOPE
-                      else FOREIGN_REFRESH_TTL)
+                      refresh_ttl, refresh_ttl=refresh_ttl)
     return JSONResponse(
         {"access_token": access, "token_type": "Bearer",
          "expires_in": ACCESS_TTL, "refresh_token": refresh,
@@ -463,6 +496,9 @@ pick how much of it this grant opens:</p>
 <form method="post" action="/authorize">
 {hidden}
 {grant_options}
+<p class="mut">how long the grant lives (refresh credential;
+access tokens always last 1 hour):</p>
+{duration_options}
 <input type="hidden" name="username" value="oz" autocomplete="username">
 <label>passcode<br>
 <input type="password" name="passcode" autocomplete="current-password"
@@ -487,6 +523,21 @@ an access token; no secret changes hands.</p>
 <script>{passkey_js}</script>
 <script>
 (function(){{
+  var touched=false;
+  document.querySelectorAll("input[name=grant_duration]").forEach(
+    function(el){{el.addEventListener("change",
+      function(){{touched=true;}});}});
+  document.querySelectorAll("input[name=grant_scope]").forEach(
+    function(el){{el.addEventListener("change",function(){{
+      if(touched)return;
+      var want=el.value==="mcp"?"30d":"24h";
+      document.querySelectorAll("input[name=grant_duration]")
+        .forEach(function(d){{d.checked=d.value===want;}});
+    }});}});
+}})();
+</script>
+<script>
+(function(){{
   if(!pkSupported())return;
   document.getElementById("passkey-ui").hidden=false;
   var msg=document.getElementById("passkey-msg");
@@ -496,6 +547,9 @@ an access token; no secret changes hands.</p>
     var grant=document.querySelector(
       "input[name=grant_scope]:checked");
     if(grant)out.grant_scope=grant.value;
+    var dur=document.querySelector(
+      "input[name=grant_duration]:checked");
+    if(dur)out.grant_duration=dur.value;
     return out;}}
   function fail(text){{msg.textContent=text+
     " the passcode form above still works.";}}
@@ -550,7 +604,7 @@ an access token; no secret changes hands.</p>
 _GRANT_LABELS = (
     ("mcp:casu mcp:wiki",
      "casu + wiki only — operator reads, wiki propose; "
-     "foreign-agent test scope, refresh dies in 24h"),
+     "foreign-agent test scope"),
     ("mcp:casu", "casu only — operator reads, elicit create"),
     (SCOPE, "everything — all property endpoints, incl. cads, "
             "discord admin, local proposals, bouncer send"),
@@ -561,7 +615,8 @@ def _consent_page(params, client_name, error="", status=200):
     hidden = "\n".join(
         '<input type="hidden" name="%s" value="%s">'
         % (html.escape(k, quote=True), html.escape(v, quote=True))
-        for k, v in params.items() if k != "grant_scope")
+        for k, v in params.items()
+        if k not in ("grant_scope", "grant_duration"))
     # Narrow grant pre-picked, always: gemini sends resource=root
     # even for a /casu app (observed dec 23), so resource-based
     # defaulting silently pre-picked everything. Full surface is
@@ -574,10 +629,19 @@ def _consent_page(params, client_name, error="", status=200):
            " checked" if value == default else "",
            html.escape(label))
         for value, label in _GRANT_LABELS)
+    duration_default = params.get("grant_duration") or (
+        "30d" if default == SCOPE else "24h")
+    duration_options = "\n".join(
+        '<label><input type="radio" name="grant_duration" '
+        'value="%s"%s> %s</label><br>'
+        % (value, " checked" if value == duration_default else "",
+           label)
+        for value, label in _DURATION_LABELS)
     body = _CONSENT.format(
         client_name=html.escape(client_name or "a client"),
         error='<p class="err">%s</p>' % html.escape(error) if error else "",
         hidden=hidden, grant_options=grant_options,
+        duration_options=duration_options,
         passkey_js=webauthn.PASSKEY_JS)
     return HTMLResponse(body, status_code=status,
                         headers={"cache-control": "no-store"})
@@ -620,6 +684,9 @@ def _check_authorize_params(params):
     if params.get("grant_scope") \
             and params["grant_scope"] not in GRANT_SCOPES:
         return "invalid_scope"
+    if params.get("grant_duration") \
+            and params["grant_duration"] not in GRANT_DURATIONS:
+        return "invalid_request: unknown grant_duration"
     resource = params.get("resource", "")
     if resource and resource.rstrip("/") != RESOURCE \
             and not resource.startswith(RESOURCE + "/"):
@@ -643,7 +710,7 @@ async def authorize(request):
     params = {k: form.get(k, "") for k in (
         "client_id", "redirect_uri", "response_type", "state", "scope",
         "code_challenge", "code_challenge_method", "resource",
-        "grant_scope")}
+        "grant_scope", "grant_duration")}
     client, error = _validate_authorize(params)
     if error is not None:
         return error
@@ -660,9 +727,10 @@ async def authorize(request):
         return _consent_page(params, client["client_name"],
                              "wrong passcode", status=401)
     code = secrets.token_urlsafe(32)
+    scope = _granted_scope(params)
     store().add_code(code, client["client_id"], params["redirect_uri"],
-                     params["code_challenge"],
-                     _granted_scope(params))
+                     params["code_challenge"], scope,
+                     refresh_ttl=_refresh_ttl(params, scope))
     query = {"code": code}
     if params["state"]:
         query["state"] = params["state"]
@@ -703,7 +771,7 @@ async def passkey_login_options(request):
               else "" for k in (
                   "client_id", "redirect_uri", "response_type", "state",
                   "scope", "code_challenge", "code_challenge_method",
-                  "resource", "grant_scope")}
+                  "resource", "grant_scope", "grant_duration")}
     client, error = _validate_authorize(params)
     if error is not None:
         return _passkey_error(400, "unknown client or redirect_uri")
@@ -747,9 +815,10 @@ async def passkey_login_finish(request):
     if error is not None or _check_authorize_params(params):
         return _passkey_error(400, "authorize params no longer valid")
     code = secrets.token_urlsafe(32)
+    scope = _granted_scope(params)
     store().add_code(code, client["client_id"], params["redirect_uri"],
-                     params["code_challenge"],
-                     _granted_scope(params))
+                     params["code_challenge"], scope,
+                     refresh_ttl=_refresh_ttl(params, scope))
     query = {"code": code}
     if params.get("state"):
         query["state"] = params["state"]
@@ -827,7 +896,8 @@ async def token(request):
         if not verifier or not hmac.compare_digest(challenge,
                                                   row["challenge"]):
             return _error(400, "invalid_grant", "PKCE verification failed")
-        return _issue_tokens(client["client_id"], row["scope"])
+        return _issue_tokens(client["client_id"], row["scope"],
+                             row.get("refresh_ttl"))
 
     if grant == "refresh_token":
         presented = form.get("refresh_token", "")
@@ -838,6 +908,7 @@ async def token(request):
             return _error(400, "invalid_grant",
                           "refresh token issued to another client")
         store().delete_token(presented, "refresh")  # rotate
-        return _issue_tokens(client["client_id"], row["scope"])
+        return _issue_tokens(client["client_id"], row["scope"],
+                             row.get("refresh_ttl"))
 
     return _error(400, "unsupported_grant_type", grant or "grant_type required")

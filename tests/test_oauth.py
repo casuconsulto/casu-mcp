@@ -305,3 +305,77 @@ def test_per_property_resource_metadata(client):
     assert r.status_code == 401
     assert ("/.well-known/oauth-protected-resource/wiki"
             in r.headers["www-authenticate"])
+
+
+def _grant(client, grant_scope=None, grant_duration=None):
+    reg = register(client)
+    verifier, challenge = pkce()
+    data = dict(authorize_params(reg["client_id"], challenge),
+                passcode="4242")
+    if grant_scope:
+        data["grant_scope"] = grant_scope
+    if grant_duration:
+        data["grant_duration"] = grant_duration
+    r = client.post("/authorize", data=data)
+    assert r.status_code == 302, r.text
+    code = r.headers["location"].split("code=")[1].split("&")[0]
+    tokens = exchange(client, reg["client_id"], code, verifier).json()
+    return reg, tokens
+
+
+def _refresh_ttl_left(tokens):
+    row = oauth.store().get_token(tokens["refresh_token"], "refresh")
+    return row["expires"] - oauth._now()
+
+
+def test_grant_duration_honored_and_preserved_on_rotation(client):
+    # narrow grant, 7 days chosen: refresh lives ~7d, rotation keeps it
+    reg, tokens = _grant(client, "mcp:casu mcp:wiki", "7d")
+    left = _refresh_ttl_left(tokens)
+    assert oauth.GRANT_DURATIONS["24h"] < left <= \
+        oauth.GRANT_DURATIONS["7d"]
+    r = client.post("/token", data={
+        "grant_type": "refresh_token",
+        "refresh_token": tokens["refresh_token"],
+        "client_id": reg["client_id"]})
+    assert r.status_code == 200, r.text
+    left = _refresh_ttl_left(r.json())
+    assert oauth.GRANT_DURATIONS["24h"] < left <= \
+        oauth.GRANT_DURATIONS["7d"]
+    # 1 hour chosen: dies within the hour
+    _, tokens = _grant(client, "mcp:casu", "1h")
+    assert _refresh_ttl_left(tokens) <= oauth.GRANT_DURATIONS["1h"]
+
+
+def test_grant_duration_defaults_unchanged(client):
+    # no choice: narrow 24h, full 30d (pre-duration behavior)
+    _, tokens = _grant(client, "mcp:casu mcp:wiki")
+    left = _refresh_ttl_left(tokens)
+    assert oauth.GRANT_DURATIONS["1h"] < left <= \
+        oauth.FOREIGN_REFRESH_TTL
+    _, tokens = _grant(client, "mcp")
+    left = _refresh_ttl_left(tokens)
+    assert oauth.GRANT_DURATIONS["7d"] < left <= oauth.REFRESH_TTL
+    # consent page renders radios, narrow default 24h checked
+    reg = register(client)
+    _, challenge = pkce()
+    r = client.get("/authorize", params=authorize_params(
+        reg["client_id"], challenge))
+    assert r.status_code == 200
+    for value in ("1h", "24h", "7d", "30d"):
+        assert 'name="grant_duration" value="%s"' % value in r.text
+    assert 'value="24h" checked' in r.text
+    assert 'value="30d" checked' not in r.text
+    # passkey js collects the checked duration radio
+    assert "grant_duration" in r.text.split("passkey-login")[1]
+
+
+def test_grant_duration_must_be_a_known_choice(client):
+    reg = register(client)
+    _, challenge = pkce()
+    r = client.post("/authorize", data=dict(
+        authorize_params(reg["client_id"], challenge),
+        passcode="4242", grant_scope="mcp:casu",
+        grant_duration="forever"))
+    assert r.status_code == 302
+    assert "error=invalid_request" in r.headers["location"]
