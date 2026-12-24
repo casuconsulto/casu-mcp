@@ -103,6 +103,8 @@ def test_wiki_search_page_propose():
     out = call(mcp, "wiki_search", {"query": "about-creative"})
     assert out["total"] == 1
     assert out["results"][0]["id"] == "abc123def456"
+    assert out["index_stale"] is True
+    assert "casu_rag_search" in out["note"]
     out = call(mcp, "wiki_page", {"entry_id": "abc123def456"})
     assert out["entry"]["body"] == "hi"
     out = call(mcp, "wiki_page", {"entry_id": "../etc"})

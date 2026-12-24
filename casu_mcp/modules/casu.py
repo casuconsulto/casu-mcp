@@ -119,7 +119,11 @@ def build(client=None, fetch=None):
                 "age_seconds": d.get("age_seconds"),
                 "stale": d.get("stale"), "source": d.get("source"),
                 "status": d.get("status"),
-                "debt": (d.get("doctor") or {}).get("debt")}
+                "debt": (d.get("doctor") or {}).get("debt"),
+                "debt_units": "projects affected per kind, not "
+                              "occurrences (spec-* = 1 project, "
+                              "many specs; casu_doctor spec_flags "
+                              "counts occurrences)"}
 
     @mcp.tool(description=(
         "casu doctor: debt ledger by kind with deadlines, plus "
@@ -134,7 +138,9 @@ def build(client=None, fetch=None):
                 "age_seconds": d.get("age_seconds"),
                 "stale": d.get("stale"), "projects": doc.get("projects"),
                 "ledger": doc.get("ledger"), "dns": d.get("dns"),
+                "ledger_units": "projects affected per kind",
                 "spec_flags": (doc.get("spec") or {}).get("flags"),
+                "spec_flags_units": "occurrences across specs",
                 "elicit_flags": (doc.get("elicit") or {}).get("flags")}
 
     @mcp.tool(description=(

@@ -11,6 +11,7 @@ wiki_propose therefore lands a candidate as a task (tasks api,
 token already held server-side) for oz/tacitus review — never a
 direct wiki write.
 """
+import datetime
 import re
 import time
 from typing import Optional
@@ -75,10 +76,28 @@ def build(client=None, tasks_client=None, clock=time.time):
                     }))
         hits.sort(key=lambda h: -h[0])
         limit = max(1, min(100, limit))
-        return {"query": query, "search": "index (title/path/branch)",
-                "total": len(hits),
-                "results": [h[1] for h in hits[:limit]],
-                "index_generated": index.get("generated")}
+        # Name the index age plainly (gemini test, dec 23): the
+        # dataset is a dated copy, and a 0-hit answer against a
+        # stale index must not read as absence.
+        generated = index.get("generated")
+        age_days = None
+        try:
+            gen = datetime.date.fromisoformat(str(generated)[:10])
+            age_days = (datetime.date.today() - gen).days
+        except ValueError:
+            pass
+        stale = age_days is not None and age_days > 14
+        out = {"query": query, "search": "index (title/path/branch)",
+               "total": len(hits),
+               "results": [h[1] for h in hits[:limit]],
+               "index_generated": generated,
+               "index_age_days": age_days, "index_stale": stale}
+        if stale or not hits:
+            out["note"] = (
+                "index is a dated dataset copy; a miss here does "
+                "not prove absence — try casu_rag_search (kb+specs) "
+                "or casu_spec_search for current material")
+        return out
 
     @mcp.tool(description=(
         "One living wiki entry in full (body markdown, excerpt, "
