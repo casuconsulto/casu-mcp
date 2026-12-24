@@ -551,14 +551,11 @@ def _consent_page(params, client_name, error="", status=200):
         '<input type="hidden" name="%s" value="%s">'
         % (html.escape(k, quote=True), html.escape(v, quote=True))
         for k, v in params.items() if k != "grant_scope")
-    # Default follows the resource the client asked for: a client
-    # pointed at /casu or /wiki gets the narrow grant pre-picked, a
-    # root-resource client (muse) keeps the full surface. Oz can
-    # always move the radio; the choice shown is the choice granted.
-    resource = (params.get("resource") or "").rstrip("/")
-    default = params.get("grant_scope") or (
-        "mcp:casu mcp:wiki"
-        if resource.endswith(("/casu", "/wiki")) else SCOPE)
+    # Narrow grant pre-picked, always: gemini sends resource=root
+    # even for a /casu app (observed dec 23), so resource-based
+    # defaulting silently pre-picked everything. Full surface is
+    # one deliberate radio move away (muse re-consent included).
+    default = params.get("grant_scope") or "mcp:casu mcp:wiki"
     grant_options = "\n".join(
         '<label><input type="radio" name="grant_scope" value="%s"%s> '
         "%s</label><br>"
