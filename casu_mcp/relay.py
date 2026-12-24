@@ -2394,7 +2394,7 @@ async def page_post_push_subscribe(request):
 
 
 # --- persistent agent settings (oz dec 24, infra panel) ---
-SETTINGS_DEFAULTS = {"max_live_ssh": 2,
+SETTINGS_DEFAULTS = {"max_live_ssh": 3,
     "ssh_ttl_default_seconds": 3600, "ssh_ttl_max_seconds": 14400,
     "proposal_expiry_seconds": 900, "queue_max_queued": 8,
     "queued_ttl_seconds": 14400}
