@@ -62,7 +62,10 @@ Proposal queue + cap override (oz dec 23 2026): the agent may
 claim an intent into its own fifo proposal queue instead of only
 claiming when nothing is pending. The claim body may carry
 queue_state queued|blocked-on-cap|admitted ("signable" alias),
-queue_position (1 = head), blocked_reason, admitted_via
+queue_position (1 = head), blocked_reason, blocked_by
+{request_id,kind,purpose,expires_at} naming the actual blocker
+(oz dec 24: signable proposal ahead, or live grant / cooldown
+holding the cap), admitted_via
 promotion|override, queue_expires_at, node_id, and queue /
 live_grants / cap snapshots (forwarded to the relay's latest
 queue view for deck + approve page). Status vocabulary:
@@ -324,7 +327,8 @@ def _find(intents, intent_id):
 
 _QUEUE_FIELD_DEFAULTS = {
     "queue_state": None, "queue_position": None, "blocked": False,
-    "blocked_reason": None, "admitted_via": None,
+    "blocked_reason": None, "blocked_by": None,
+    "admitted_via": None,
     "queue_expires_at": None, "node_id": None,
 }
 
@@ -658,6 +662,7 @@ def _queue(fields, kind):
         "queue_position": None,
         "blocked": False,
         "blocked_reason": None,
+        "blocked_by": None,
         "admitted_via": None,
         "queue_expires_at": None,
         "node_id": None,
@@ -679,10 +684,42 @@ def _queue(fields, kind):
     return _transact(mutate)
 
 
+def _refresh_queue_fields(intent):
+    """Overlay the latest queue snapshot's entry for this intent's
+    request_id onto a public copy (oz dec 24): claim-time
+    queue_position/blocked_reason/blocked_by go stale as the agent
+    queue moves (status said position 2 queued-ahead while the
+    agent head was blocked-on-cap), so status reads re-derive them
+    from the snapshot the agent keeps posting. Only agent-queued /
+    blocked intents refresh; admitted/terminal never move here --
+    promotion still arrives via claim with its linkage."""
+    if intent is None \
+            or intent.get("status") not in ("queued",
+                                            "blocked-on-cap") \
+            or intent.get("claimed_at") is None:
+        return intent
+    entry = relay._queue_entry_for(intent.get("request_id"))
+    if entry is None:
+        return intent
+    if entry.get("position"):
+        intent["queue_position"] = entry["position"]
+    if "blocked_reason" in entry:
+        intent["blocked_reason"] = entry["blocked_reason"]
+    if "blocked_by" in entry:
+        intent["blocked_by"] = entry["blocked_by"]
+    state = entry.get("queue_state")
+    if state in ("queued", "blocked-on-cap"):
+        intent["queue_state"] = state
+        intent["status"] = state
+        intent["blocked"] = state == "blocked-on-cap"
+    return intent
+
+
 def status(intent_id=None):
     """One intent by id, or the latest when omitted. Returns
     (intent|None, queued_count). Raises IntentError for an
-    unknown explicit id."""
+    unknown explicit id. Queue fields refresh from the latest
+    agent queue snapshot (see _refresh_queue_fields)."""
     def mutate(intents):
         # pickup queue only: agent-queued intents are claimed,
         # their position/blocked state rides the intent itself.
@@ -693,9 +730,10 @@ def status(intent_id=None):
             intent = _find(intents, intent_id)
             if intent is None:
                 raise IntentError("unknown intent_id %r" % intent_id)
-            return (_public(intent), queued), False
+            return (_refresh_queue_fields(_public(intent)),
+                    queued), False
         latest = _public(intents[-1]) if intents else None
-        return (latest, queued), False
+        return (_refresh_queue_fields(latest), queued), False
     return _transact(mutate)
 
 
@@ -821,6 +859,18 @@ def _check_queue_fields(body):
                 "blocked_reason must be a clean string of at "
                 "most 200 chars")
         fields["blocked_reason"] = reason.strip() or None
+    if "blocked_by" in body:
+        # named blocker (oz dec 24); explicit null clears it.
+        if body["blocked_by"] is None:
+            fields["blocked_by"] = None
+        else:
+            blocked_by = relay._sanitize_blocked_by(
+                body["blocked_by"])
+            if blocked_by is None:
+                raise IntentError(
+                    "blocked_by must name a blocker "
+                    "{request_id,kind,purpose,expires_at} or null")
+            fields["blocked_by"] = blocked_by
     if body.get("admitted_via") is not None:
         if body["admitted_via"] not in ("promotion", "override"):
             raise IntentError(
@@ -936,6 +986,7 @@ def claim(intent_id, body):
             if state == "admitted":
                 intent["queue_position"] = None
                 intent["blocked_reason"] = None
+                intent["blocked_by"] = None
                 intent["queue_expires_at"] = None
                 if "admitted_via" in queue_fields:
                     intent["admitted_via"] = \
@@ -953,6 +1004,9 @@ def claim(intent_id, body):
                         queue_fields["blocked_reason"]
                 elif state == "queued":
                     intent["blocked_reason"] = None
+                if "blocked_by" in queue_fields:
+                    intent["blocked_by"] = \
+                        queue_fields["blocked_by"]
                 if "queue_expires_at" in queue_fields:
                     intent["queue_expires_at"] = \
                         queue_fields["queue_expires_at"]
@@ -966,7 +1020,9 @@ def claim(intent_id, body):
     # not fail the claim (relay sanitizers never raise on shape).
     relay._set_queue_snapshot(
         queue_fields.get("node_id") or intent.get("node_id"), body)
-    return intent
+    # a snapshot riding this claim may already name a fresher
+    # position/blocker than the claim fields themselves.
+    return _refresh_queue_fields(intent)
 
 
 def complete(intent_id, body):

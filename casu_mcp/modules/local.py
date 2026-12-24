@@ -25,7 +25,8 @@ def _summary(intent):
         "detail", "jobs", "cwd", "reason", "max_job_seconds",
         "max_concurrent", "ttl_seconds", "intent_ttl_seconds",
         "public_key", "queue_state", "queue_position", "blocked",
-        "blocked_reason", "admitted_via", "queue_expires_at")}
+        "blocked_reason", "blocked_by", "admitted_via",
+        "queue_expires_at")}
 
 
 def build(store=None):
@@ -156,7 +157,10 @@ def build(store=None):
         "claimed_at null; or claimed into the laptop's fifo "
         "proposal queue, claimed_at set, queue_position 1=head), "
         "blocked-on-cap (queue head held because the ssh "
-        "live-grant cap is full; blocked_reason says why, oz "
+        "live-grant cap is full; blocked_reason says why and "
+        "blocked_by names the blocker {request_id,kind,purpose,"
+        "expires_at} -- refreshed from the latest agent queue "
+        "snapshot on every read, oz "
         "may sign a cap override on the approve page or cancel "
         "it), admitted / claimed (signable proposal posted; "
         "request_id/approval_url/proposal_expires_at name it, "

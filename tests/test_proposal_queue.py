@@ -473,3 +473,102 @@ def test_agent_v06_wire_status_blocked(clean):
                        "blocked_reason": "blocked-on-cap"})
         assert r.status_code == 200, r.text
         assert r.json()["intent"]["status"] == "blocked-on-cap"
+
+
+# --- blocked_by naming + stale intent status (oz dec 24) -------------------
+
+BLOCKER = {"request_id": "req-live-1", "kind": "ssh",
+           "purpose": "pentest session", "expires_at": None}
+
+
+def test_blocked_by_survives_snapshot_and_page(clean):
+    blocker = dict(BLOCKER, expires_at=in_minutes(50),
+                   canonical_bytes="must not ride")
+    payload = ssh_payload(
+        minutes=240, queue_state="blocked-on-cap", queue_position=1,
+        blocked_reason="ssh cap full", blocked_by=blocker,
+        queue={"max_live_ssh": 1, "live_ssh_grants": [],
+               "signable": None,
+               "queued": [{"request_id": "req-ssh-q1", "kind": "ssh",
+                           "purpose": "second session",
+                           "position": 1,
+                           "queue_state": "blocked-on-cap",
+                           "blocked_reason": "ssh cap full",
+                           "blocked_by": blocker,
+                           "expires_at": in_minutes(240)}],
+               "cap_override": None})
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        entry = queue["queued"][0]
+        assert entry["queue_state"] == "blocked-on-cap"
+        assert entry["blocked_by"] == {
+            "request_id": "req-live-1", "kind": "ssh",
+            "purpose": "pentest session",
+            "expires_at": blocker["expires_at"]}
+        body = c.get(P + "/page/proposals/req-ssh-q1",
+                     headers=PAGE).json()
+        assert body["blocked_by"]["request_id"] == "req-live-1"
+        assert body["blocked_reason"] == "ssh cap full"
+        assert body["queue_position"] == 1
+
+
+def test_blocked_by_synthesized_without_snapshot(clean):
+    blocker = dict(BLOCKER, expires_at=in_minutes(50))
+    payload = ssh_payload(minutes=240, queue_state="queued",
+                          queue_position=2,
+                          blocked_reason="queued-ahead",
+                          blocked_by=blocker)
+    with client() as c:
+        assert c.post(P + "/proposals", json=payload,
+                      headers=AGENT).status_code == 200
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        entry = queue["queued"][0]
+        assert entry["position"] == 2
+        assert entry["queue_state"] == "queued"
+        assert entry["blocked_by"]["purpose"] == "pentest session"
+
+
+def test_intent_status_refreshes_from_queue_snapshot(clean):
+    intent = ssh_intent("stale position")
+    blocker = dict(BLOCKER, expires_at=in_minutes(50))
+    claimed = local_intents.claim(intent["intent_id"], {
+        "queue_state": "queued", "queue_position": 2,
+        "blocked_reason": "queued-ahead",
+        "request_id": "req-ssh-q1", "node_id": "flyusa-32",
+        "proposal_expires_at": in_minutes(240)})
+    assert claimed["queue_position"] == 2
+    assert claimed["blocked_by"] is None
+    # agent queue moves: this intent is now the blocked head,
+    # held by the live grant; only a queue-state snapshot says so
+    with client() as c:
+        r = c.post(P + "/queue-state", headers=AGENT, json={
+            "node_id": "flyusa-32",
+            "queue": {"max_live_ssh": 1, "live_ssh_grants": [],
+                      "signable": None,
+                      "queued": [{
+                          "request_id": "req-ssh-q1", "kind": "ssh",
+                          "purpose": "stale position",
+                          "position": 1,
+                          "queue_state": "blocked-on-cap",
+                          "blocked_reason": "ssh cap full",
+                          "blocked_by": blocker,
+                          "expires_at": in_minutes(240)}],
+                      "cap_override": None}})
+        assert r.status_code == 200, r.text
+    got, _ = local_intents.status(intent["intent_id"])
+    assert got["status"] == "blocked-on-cap"
+    assert got["blocked"] is True
+    assert got["queue_position"] == 1
+    assert got["blocked_reason"] == "ssh cap full"
+    assert got["blocked_by"]["request_id"] == "req-live-1"
+    # claim-carried blocked_by stores; admission clears it
+    admitted = local_intents.claim(intent["intent_id"], {
+        "queue_state": "admitted", "admitted_via": "override"})
+    assert admitted["blocked_by"] is None
+    got, _ = local_intents.status(intent["intent_id"])
+    assert got["status"] == "admitted"
+    assert got["blocked_by"] is None

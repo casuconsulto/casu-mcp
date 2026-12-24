@@ -116,8 +116,13 @@ current agent is unaffected; unknown fields pass through.
 Queue state contract (approve slice): {node_id, queue:
 {max_live_ssh, live_ssh_grants:[{id,purpose,fingerprint,
 expires_at,user}], signable:{request_id,kind,purpose,expires_at}
-|null, queued:[{request_id,kind,purpose,position,blocked_reason,
-expires_at,fingerprint}], cap_override|null}} -- embedded in a
+|null, queued:[{request_id,kind,purpose,position,queue_state,
+blocked_reason,blocked_by:{request_id,kind,purpose,expires_at},
+expires_at,fingerprint}], cap_override|null}} -- embedded in a.
+blocked_by names the actual blocker (oz dec 24: a queued proposal
+must say what it waits on -- the signable proposal ahead of it, or
+the live grant / cooldown holding the cap); sanitizers pass it
+through whitelisted, never drop it.
 proposal payload as its queue object, posted standalone to
 agent POST /queue-state {node_id, queue}, and relay-served to
 the approve page at GET /page/queue/<node_id> (unknown node
@@ -450,11 +455,31 @@ def _sanitize_live_ssh_grants(raw):
     return out
 
 
+def _sanitize_blocked_by(raw):
+    """blocked_by -> {request_id, kind, purpose, expires_at}: the
+    named blocker of a queued proposal (oz dec 24) -- the signable
+    proposal ahead of it, or the live grant / cooldown holding the
+    ssh cap. Whitelisted summary only; None when absent/empty."""
+    if not isinstance(raw, dict):
+        return None
+    entry = {
+        "request_id": _clean_str(
+            raw.get("request_id", raw.get("id")), 128),
+        "kind": _clean_str(raw.get("kind"), 32),
+        "purpose": _clean_str(
+            raw.get("purpose", raw.get("reason")), 512),
+        "expires_at": _clean_str(raw.get("expires_at"), 40),
+    }
+    entry = {k: v for k, v in entry.items() if v is not None}
+    return entry or None
+
+
 def _sanitize_queued_entries(raw):
     """queued -> [{request_id, kind, purpose, position,
-    blocked_reason, expires_at, fingerprint}] (approve-slice
-    contract). Legacy queue_state/reason spellings tolerated on
-    input; output is the contract shape only."""
+    queue_state, blocked_reason, blocked_by, expires_at,
+    fingerprint}] (approve-slice contract). Legacy
+    queue_state/reason spellings tolerated on input; output is
+    the contract shape only."""
     if not isinstance(raw, list):
         return None
     out = []
@@ -462,6 +487,11 @@ def _sanitize_queued_entries(raw):
         if not isinstance(item, dict):
             continue
         state = item.get("queue_state", item.get("state"))
+        if state is None:
+            state = {"blocked": "blocked-on-cap",
+                     "queued": "queued"}.get(item.get("status"))
+        if state not in ("queued", "blocked-on-cap"):
+            state = None
         blocked_reason = _clean_str(item.get("blocked_reason"), 200)
         if blocked_reason is None and state == "blocked-on-cap":
             blocked_reason = "blocked-on-cap"
@@ -473,13 +503,20 @@ def _sanitize_queued_entries(raw):
             "position": _clean_int(
                 item.get("position", item.get("queue_position")),
                 1, MAX_QUEUE_SNAPSHOT),
+            "queue_state": state,
             "blocked_reason": blocked_reason,
+            "blocked_by": _sanitize_blocked_by(
+                item.get("blocked_by")),
             "expires_at": _clean_str(
                 item.get("expires_at",
                          item.get("queue_expires_at")), 40),
             "fingerprint": _clean_str(item.get("fingerprint"), 128),
         }
-        out.append({k: v for k, v in entry.items() if v is not None})
+        # blocked_reason/blocked_by stay present (null = none) so
+        # readers refreshing stale copies can clear, not just set.
+        out.append({k: v for k, v in entry.items()
+                    if v is not None
+                    or k in ("blocked_reason", "blocked_by")})
     return out
 
 
@@ -522,7 +559,8 @@ def _sanitize_queue_object(raw):
     {max_live_ssh, live_ssh_grants:[{id,purpose,fingerprint,
     expires_at,user}], signable:{request_id,kind,purpose,
     expires_at}|null, queued:[{request_id,kind,purpose,position,
-    blocked_reason,expires_at,fingerprint}], cap_override|null}.
+    queue_state,blocked_reason,blocked_by,expires_at,fingerprint}],
+    cap_override|null}.
     Whitelisted summary fields only -- no canonical bytes, nonce,
     or key material rides a snapshot."""
     if not isinstance(raw, dict):
@@ -621,14 +659,20 @@ def _synthesized_queue_object(node_id=None):
             "request_id": request_id,
             "kind": _proposal_kind(payload),
             "purpose": _purpose_of(payload),
-            "position": _clean_int(payload.get("queue_position"), 1,
-                                   MAX_QUEUE_SNAPSHOT),
+            "position": _clean_int(
+                payload.get("queue_position",
+                            payload.get("position")), 1,
+                MAX_QUEUE_SNAPSHOT),
+            "queue_state": state,
             "blocked_reason": _clean_str(
                 payload.get("blocked_reason"), 200)
             or ("blocked-on-cap" if state == "blocked-on-cap"
                 else None),
+            "blocked_by": _sanitize_blocked_by(
+                payload.get("blocked_by")),
             "expires_at": _clean_str(payload.get("expires_at"), 40),
-        }.items() if v is not None})
+        }.items() if v is not None
+            or k in ("blocked_reason", "blocked_by")})
     queued.sort(key=lambda e: e.get("position")
                 or MAX_QUEUE_SNAPSHOT + 1)
     queue_obj["queued"] = queued
@@ -695,6 +739,23 @@ def _known_queue_request(request_id):
     return any(isinstance(q, dict)
                and q.get("request_id") == request_id
                for q in queue_obj.get("queued") or [])
+
+
+def _queue_entry_for(request_id):
+    """Latest known queued entry for request_id (agent snapshot,
+    else synthesized from the mailbox), or None. Intent status
+    reads refresh position/blocked fields from this so a claim-time
+    report never goes stale while the agent queue moves (oz dec
+    24: status said position 2 queued-ahead while the agent head
+    was already blocked-on-cap)."""
+    if not request_id:
+        return None
+    queue_obj = _queue_view()["queue"]
+    for entry in queue_obj.get("queued") or []:
+        if isinstance(entry, dict) \
+                and entry.get("request_id") == request_id:
+            return entry
+    return None
 
 
 def _pending_overrides(node_id=None):
@@ -1279,6 +1340,11 @@ def _deck_proposal_args(payload):
         args["blocked"] = state == "blocked-on-cap"
         args["blocked_reason"] = _clean_str(
             payload.get("blocked_reason"), 200)
+        entry = _queue_entry_for(payload.get("request_id")) or {}
+        args["blocked_by"] = _sanitize_blocked_by(
+            payload.get("blocked_by")) or entry.get("blocked_by")
+        if args["blocked_reason"] is None:
+            args["blocked_reason"] = entry.get("blocked_reason")
         args["queue"] = view["queue"]
         args["live_grants"] = view["queue"]["live_ssh_grants"]
         args["cap"] = {"max_live_ssh": view["queue"]["max_live_ssh"],
@@ -1897,6 +1963,22 @@ async def page_get_proposal(request):
         out["queue_state"] = entry.get("queue_state") or "admitted"
         out["signable"] = _is_signable_state(entry.get("queue_state"))
         out["queue"] = view["queue"]
+        if not out["signable"]:
+            # name the blocker on the proposal itself too (oz dec
+            # 24), refreshed from the latest queue entry -- the
+            # stored payload's copy may predate the snapshot.
+            qentry = _queue_entry_for(
+                request.path_params["request_id"]) or {}
+            blocked_by = qentry.get("blocked_by") \
+                or _sanitize_blocked_by(out.get("blocked_by"))
+            if blocked_by:
+                out["blocked_by"] = blocked_by
+            if qentry.get("blocked_reason"):
+                out["blocked_reason"] = qentry["blocked_reason"]
+            if qentry.get("position"):
+                out["queue_position"] = qentry["position"]
+            if qentry.get("queue_state"):
+                out["queue_state"] = qentry["queue_state"]
         out["live_grants"] = view["queue"]["live_ssh_grants"]
         out["cap"] = {"max_live_ssh": view["queue"]["max_live_ssh"],
                       "live_ssh": len(
