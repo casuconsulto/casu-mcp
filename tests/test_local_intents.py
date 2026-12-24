@@ -166,6 +166,34 @@ def test_fifo_claim_complete_approved(clean):
         local_intents.claim(first["intent_id"], {})
 
 
+def test_signable_claim_agent_v062_shape():
+    # exact agent v0.6.2 signable claim body (oz dec 24):
+    # queue_position 0 + zero-time queue_expires_at wedged
+    # every claim at 400; intents read queued, no link.
+    intent = propose()
+    past = rfc3339(datetime.now(timezone.utc)
+                   - timedelta(minutes=20))
+    claimed = local_intents.claim(intent["intent_id"], {
+        "request_id": "req-signable-1",
+        "approval_url":
+            "https://approve.casuconsulto.click/"
+            "?request=req-signable-1",
+        "proposal_expires_at": past,
+        "status": "pending",
+        "queue_state": "admitted",
+        "queue_position": 0,
+        "blocked_reason": "",
+        "blocked_by": None,
+        "queue_expires_at": "0001-01-01T00:00:00Z",
+        "node_id": "FLYUSA-32"})
+    assert claimed["status"] == "admitted"
+    assert claimed["approval_url"].endswith("req-signable-1")
+    assert claimed["queue_position"] is None
+    done = local_intents.complete(intent["intent_id"], {
+        "status": "approved", "detail": "signed"})
+    assert done["status"] == "approved"
+
+
 def test_claim_before_proposal_then_fill_linkage():
     intent = propose()
     claimed = local_intents.claim(intent["intent_id"], {})

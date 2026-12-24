@@ -847,7 +847,11 @@ def _check_queue_fields(body):
                 "queue_state must be queued, blocked-on-cap, "
                 "or admitted")
         fields["queue_state"] = raw_state
-    if body.get("queue_position") is not None:
+    if body.get("queue_position") not in (None, 0):
+        # 0 = agent v0.6.2 signable claim (no queue position);
+        # absent, not malformed (oz dec 24: every signable
+        # claim 400ed on this + zero-time queue_expires_at,
+        # intents sat queued with no approval_url).
         position = body["queue_position"]
         if not _is_int(position) or not 1 <= position <= 9:
             raise IntentError(
@@ -882,12 +886,16 @@ def _check_queue_fields(body):
     if body.get("queue_expires_at") is not None:
         deadline = _parse_iso(body["queue_expires_at"])
         now = now_fn()
-        if deadline is None or deadline <= now or deadline > \
+        if deadline is None or deadline > \
                 now + QUEUE_WAIT_SECONDS + 15 * 60:
             raise IntentError(
-                "queue_expires_at missing, past, or beyond the "
+                "queue_expires_at missing or beyond the "
                 "4h queue wait")
-        fields["queue_expires_at"] = _iso(deadline)
+        # past/zero-time = signable claim carrying no queue
+        # wait (agent v0.6.2) or a late retry; absent, not
+        # a refusal -- refusing wedged every claim (dec 24).
+        if deadline > now:
+            fields["queue_expires_at"] = _iso(deadline)
     if body.get("node_id") is not None:
         node_id = body["node_id"]
         if not isinstance(node_id, str) \
@@ -925,10 +933,11 @@ def _check_claim_fields(body):
                 body.get("queue_state") in ("blocked-on-cap",
                                            "queued"):
             cap = QUEUE_WAIT_SECONDS + 15 * 60
-        if deadline is None or deadline <= now \
-                or deadline > now + cap:
+        # past is a late claim retry recording history; only
+        # far-future refuses (dec 24 claim wedge).
+        if deadline is None or deadline > now + cap:
             raise IntentError(
-                "proposal_expires_at missing, past, or too far out")
+                "proposal_expires_at missing or too far out")
         fields["proposal_expires_at"] = _iso(deadline)
     return fields
 
@@ -1077,7 +1086,18 @@ def complete(intent_id, body):
         if intent["status"] in TERMINAL:
             if intent["status"] == new_status:
                 return _public(intent), False
-            raise IntentError("intent already %s" % intent["status"])
+            # sweep-expired is relay inference, not an agent
+            # outcome: a retained approved/denied completion
+            # landing late (claim wedge, dec 24) supersedes it.
+            sweep_details = (
+                "intent expired before laptop pickup",
+                "proposal queue wait elapsed without admission",
+                "proposal window elapsed without completion")
+            if not (intent["status"] == "expired"
+                    and intent.get("detail") in sweep_details
+                    and new_status != "expired"):
+                raise IntentError(
+                    "intent already %s" % intent["status"])
         _apply_linkage(intent, fields)
         intent["status"] = new_status
         if detail is not None:
