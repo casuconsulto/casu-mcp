@@ -177,6 +177,8 @@ def build_app(properties=None):
         # dynamic client registration, passcode-gated consent, token.
         Route("/.well-known/oauth-protected-resource",
               oauth.protected_resource_metadata),
+        Route("/.well-known/oauth-protected-resource/{property}",
+              oauth.protected_resource_metadata),
         Route("/.well-known/oauth-authorization-server",
               oauth.authorization_server_metadata),
         Route("/register", oauth.register, methods=["POST"]),

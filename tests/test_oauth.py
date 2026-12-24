@@ -288,3 +288,20 @@ def test_grant_scope_must_be_a_known_choice(client):
         passcode="4242", grant_scope="mcp:cads"))
     assert r.status_code == 302
     assert "error=invalid_scope" in r.headers["location"]
+
+
+def test_per_property_resource_metadata(client):
+    r = client.get("/.well-known/oauth-protected-resource/wiki")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["resource"] == "https://mcp.casuconsulto.click/wiki"
+    assert body["scopes_supported"] == ["mcp:wiki"]
+    # root form unchanged
+    body = client.get("/.well-known/oauth-protected-resource").json()
+    assert body["resource"] == "https://mcp.casuconsulto.click"
+    assert body["scopes_supported"] == ["mcp"]
+    # 401 challenge for a property points at its own metadata
+    r = client.post("/wiki", json=INIT, headers=ACCEPT)
+    assert r.status_code == 401
+    assert ("/.well-known/oauth-protected-resource/wiki"
+            in r.headers["www-authenticate"])

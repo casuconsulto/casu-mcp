@@ -72,7 +72,8 @@ class BearerAuthMiddleware:
                  # + token minter alternatives; each gates itself
                  # (passcode-gated enrollment, assertion login,
                  # shared failure buckets).
-                 public_prefixes=("/authorize/passkey/",
+                 public_prefixes=("/.well-known/oauth-protected-resource/",
+                                  "/authorize/passkey/",
                                   "/token-minter/passkey/",
                                   "/local-agent/relay/v1/",
                                   "/deck-cards/v1/",
@@ -100,9 +101,13 @@ class BearerAuthMiddleware:
             "ok": False,
             "error": "insufficient_scope" if forbidden
                      else "unauthorized"}).encode()
+        # Point at the per-property metadata so the resource a
+        # client discovers matches the endpoint it asked for.
+        path = scope.get("path", "")
+        suffix = path if path.count("/") == 1 and len(path) > 1 else ""
         challenge = ('Bearer resource_metadata="%s'
-                     '/.well-known/oauth-protected-resource"'
-                     % oauth.ISSUER)
+                     '/.well-known/oauth-protected-resource%s"'
+                     % (oauth.ISSUER, suffix))
         if forbidden:
             challenge += ', error="insufficient_scope"'
         await send({

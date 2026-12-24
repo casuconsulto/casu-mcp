@@ -351,10 +351,16 @@ def _issue_tokens(client_id, scope):
 # ---------------------------------------------------------------- metadata
 
 async def protected_resource_metadata(request):
+    # Per-property variant (RFC 9728 path insertion, dec 23):
+    # /.well-known/oauth-protected-resource/wiki names resource
+    # .../wiki, so a client adding two property endpoints as two
+    # apps (gemini custom apps) sees two resources, not one root
+    # resource it already has. Root form unchanged for muse.
+    prop = request.path_params.get("property", "")
     return JSONResponse({
-        "resource": RESOURCE,
+        "resource": RESOURCE + ("/" + prop if prop else ""),
         "authorization_servers": [ISSUER],
-        "scopes_supported": [SCOPE],
+        "scopes_supported": ["mcp:" + prop] if prop else [SCOPE],
         "bearer_methods_supported": ["header"],
     })
 
