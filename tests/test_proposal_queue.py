@@ -445,3 +445,31 @@ def test_intent_claim_route_carries_overrides(clean):
             "req-ssh-q1"
         r = c.get(P + "/intents?status=bogus", headers=AGENT)
         assert r.status_code == 400
+
+
+def test_agent_v06_wire_status_blocked(clean):
+    # agent v0.6 sends status blocked + 4h queue expiry, no
+    # queue_state (live defect dec 24: relay 400, queue view empty)
+    intent = ssh_intent()
+    payload = ssh_payload(minutes=240)
+    payload.pop("queue_state", None)
+    payload["status"] = "blocked"
+    payload["position"] = 1
+    with client() as c:
+        r = c.post(P + "/proposals", headers=AGENT, json=payload)
+        assert r.status_code == 200, r.text
+        assert r.json()["queue_state"] == "blocked-on-cap"
+        r = c.get(P + "/page/queue/flyusa-32", headers=PAGE)
+        assert r.status_code == 200, r.text
+        exp = in_minutes(240)
+        r = c.post(P + "/intents/%s/claim" % intent["intent_id"],
+                   headers=AGENT, json={
+                       "request_id": "req-ssh-q1",
+                       "approval_url":
+                           "https://approve.casuconsulto.click"
+                           "/?request=req-ssh-q1",
+                       "proposal_expires_at": exp,
+                       "status": "blocked", "queue_position": 1,
+                       "blocked_reason": "blocked-on-cap"})
+        assert r.status_code == 200, r.text
+        assert r.json()["intent"]["status"] == "blocked-on-cap"

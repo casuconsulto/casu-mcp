@@ -794,6 +794,10 @@ def _check_queue_fields(body):
     a typo never silently reads as signable."""
     fields = {}
     raw_state = body.get("queue_state")
+    if raw_state is None:
+        # agent v0.6 wire: status blocked|queued|pending
+        raw_state = {"blocked": "blocked-on-cap",
+                     "queued": "queued"}.get(body.get("status"))
     if raw_state is not None:
         if raw_state == "signable":
             raw_state = "admitted"
@@ -863,8 +867,13 @@ def _check_claim_fields(body):
         raw = body["proposal_expires_at"]
         deadline = _parse_iso(raw)
         now = now_fn()
+        cap = MAX_PROPOSAL_TTL + 60
+        if body.get("status") in ("blocked", "queued") or \
+                body.get("queue_state") in ("blocked-on-cap",
+                                           "queued"):
+            cap = QUEUE_WAIT_SECONDS + 15 * 60
         if deadline is None or deadline <= now \
-                or deadline > now + MAX_PROPOSAL_TTL + 60:
+                or deadline > now + cap:
             raise IntentError(
                 "proposal_expires_at missing, past, or too far out")
         fields["proposal_expires_at"] = _iso(deadline)

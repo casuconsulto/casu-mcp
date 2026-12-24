@@ -395,6 +395,12 @@ def _queue_state_of(payload):
     than guess signability)."""
     raw = payload.get("queue_state")
     if raw is None:
+        # agent v0.6 wire: status blocked|queued, no queue_state
+        status = payload.get("status")
+        if status == "blocked":
+            return "blocked-on-cap"
+        if status == "queued":
+            return "queued"
         prop = payload.get("proposal")
         if isinstance(prop, dict):
             raw = prop.get("queue_state")
@@ -2241,9 +2247,9 @@ async def page_post_push_subscribe(request):
                     webauthn.credential_from_legacy_assertion(
                         body["assertion"])
             webauthn.finish_login(
-                webauthn.APEX_RP_ID, APPROVE_ORIGIN,
+                "approve.casuconsulto.click", APPROVE_ORIGIN,
                 "push-subscribe", credential,
-                legacy_rp_id="approve.casuconsulto.click")
+                legacy_rp_id=webauthn.APEX_RP_ID)
         except webauthn.RegistryError:
             return _err("passkey registry unavailable", 503,
                         cors=True)
