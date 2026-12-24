@@ -708,6 +708,9 @@ def _refresh_queue_fields(intent):
     if "blocked_by" in entry:
         intent["blocked_by"] = entry["blocked_by"]
     state = entry.get("queue_state")
+    if state is None and entry.get("blocked_reason") == \
+            "blocked-on-cap" and entry.get("position") == 1:
+        state = "blocked-on-cap"
     if state in ("queued", "blocked-on-cap"):
         intent["queue_state"] = state
         intent["status"] = state
@@ -955,6 +958,14 @@ def claim(intent_id, body):
     fields = _check_claim_fields(body)
     queue_fields = _check_queue_fields(body)
     state = queue_fields.get("queue_state")
+    # pre-v0.6.2 agents claim a cap-blocked head as plain queued
+    # with blocked_reason naming the cap (oz dec 24): that pair
+    # at position 1 is blocked-on-cap, whatever queue_state said.
+    if state == "queued" \
+            and queue_fields.get("blocked_reason") == "blocked-on-cap" \
+            and queue_fields.get("queue_position", 1) == 1:
+        state = "blocked-on-cap"
+        queue_fields["queue_state"] = state
 
     def mutate(intents):
         intent = _find(intents, intent_id)
@@ -1012,6 +1023,15 @@ def claim(intent_id, body):
                         queue_fields["queue_expires_at"]
             if "node_id" in queue_fields:
                 intent["node_id"] = queue_fields["node_id"]
+        # blocked/queued in the agent queue: intent expiry is
+        # the queue wait, not the pickup deadline (oz dec 24:
+        # intent_expires_at ran out before the cap freed).
+        if state in ("queued", "blocked-on-cap"):
+            deadline = intent.get("queue_expires_at") or \
+                intent.get("proposal_expires_at")
+            if deadline and deadline > (intent.get(
+                    "intent_expires_at") or ""):
+                intent["intent_expires_at"] = deadline
         intent["updated_at"] = _iso(now_fn())
         return _public(intent), True
 

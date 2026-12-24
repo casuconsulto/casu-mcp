@@ -493,6 +493,15 @@ def _sanitize_queued_entries(raw):
         if state not in ("queued", "blocked-on-cap"):
             state = None
         blocked_reason = _clean_str(item.get("blocked_reason"), 200)
+        # agent snapshots before v0.6.2 omit queue_state on queued
+        # entries (oz dec 24: blocked head read as plain queued,
+        # override unreachable): position-1 + cap reason IS
+        # blocked-on-cap, derive it.
+        if state is None and blocked_reason == "blocked-on-cap" \
+                and _clean_int(item.get("position",
+                                        item.get("queue_position")),
+                               1, MAX_QUEUE_SNAPSHOT) == 1:
+            state = "blocked-on-cap"
         if blocked_reason is None and state == "blocked-on-cap":
             blocked_reason = "blocked-on-cap"
         entry = {
@@ -565,7 +574,12 @@ def _sanitize_queue_object(raw):
     or key material rides a snapshot."""
     if not isinstance(raw, dict):
         return None
+    approver_ids = raw.get("approver_credential_ids")
     return {
+        "approver_credential_ids": [
+            _clean_str(i, 512) for i in approver_ids[:16]
+            if _clean_str(i, 512)] if isinstance(approver_ids, list)
+        else [],
         "max_live_ssh": _clean_int(raw.get("max_live_ssh"), 1, 4)
         or 1,
         "live_ssh_grants": _sanitize_live_ssh_grants(
@@ -2007,7 +2021,10 @@ async def page_get_queue(request):
     if not known:
         return _err("queue not found or expired", 404, cors=True)
     view = _queue_view(node_id)
-    return _json({"node_id": node_id, "queue": view["queue"]},
+    return _json({"node_id": node_id, "queue": view["queue"],
+                  "approver_credential_ids":
+                      view["queue"].get("approver_credential_ids")
+                      or []},
                  cors=True)
 
 
@@ -2376,6 +2393,98 @@ async def page_post_push_subscribe(request):
     return _json({"ok": True}, cors=True)
 
 
+# --- persistent agent settings (oz dec 24, infra panel) ---
+SETTINGS_DEFAULTS = {"max_live_ssh": 2,
+    "ssh_ttl_default_seconds": 3600, "ssh_ttl_max_seconds": 14400,
+    "proposal_expiry_seconds": 900, "queue_max_queued": 8,
+    "queued_ttl_seconds": 14400}
+SETTINGS_BOUNDS = {"max_live_ssh": (1, 4),
+    "ssh_ttl_default_seconds": (60, 14400),
+    "ssh_ttl_max_seconds": (60, 14400),
+    "proposal_expiry_seconds": (60, 3600),
+    "queue_max_queued": (1, 32),
+    "queued_ttl_seconds": (300, 86400)}
+
+def _settings_path():
+    return os.environ.get("LOCAL_AGENT_SETTINGS_STATE",
+        "state/local-agent-settings.json")
+
+def _load_settings():
+    try:
+        with open(_settings_path()) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def _settings_for(node_id):
+    rec = _load_settings().get(node_id) or {}
+    out = dict(SETTINGS_DEFAULTS)
+    out.update({k: rec[k] for k in SETTINGS_DEFAULTS
+                if isinstance(rec.get(k), int)})
+    return {"node_id": node_id, "settings": out,
+            "updated_at": rec.get("updated_at"),
+            "updated_by": rec.get("updated_by")}
+
+async def page_settings(request):
+    gate = _page_gate(request)
+    if gate:
+        return gate
+    node_id = request.path_params["node_id"]
+    if not _ID_RE.match(node_id):
+        return _err("node_id malformed", 400, cors=True)
+    if request.method == "GET":
+        return _json(_settings_for(node_id), cors=True)
+    # security-relevant: passkey/passcode session required
+    from . import deck_cards
+    if not deck_cards.session_valid(request):
+        return _err("session required to change settings", 401,
+                    cors=True)
+    body, err = await _read_json(request, PAGE_BODY_CAP)
+    if err:
+        return err
+    raw = body.get("settings") if isinstance(body, dict) else None
+    if not isinstance(raw, dict):
+        return _err("settings object required", 400, cors=True)
+    cur = _settings_for(node_id)["settings"]
+    for key, (lo, hi) in SETTINGS_BOUNDS.items():
+        if key in raw:
+            v = raw[key]
+            if not isinstance(v, int) or isinstance(v, bool) \
+                    or not lo <= v <= hi:
+                return _err("%s out of range %d..%d" % (key, lo, hi),
+                            400, cors=True)
+            cur[key] = v
+    if cur["ssh_ttl_max_seconds"] < cur["ssh_ttl_default_seconds"]:
+        return _err("ssh ttl max below default", 400, cors=True)
+    all_settings = _load_settings()
+    cur["updated_at"] = datetime.fromtimestamp(
+        now_fn(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cur["updated_by"] = deck_cards.session_auth_method(request) \
+        or "session"
+    all_settings[node_id] = cur
+    path = _settings_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)),
+                mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(all_settings, fh)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    log.warning("agent settings updated node=%s by=%s %s",
+                node_id, cur["updated_by"],
+                {k: cur[k] for k in SETTINGS_DEFAULTS})
+    return _json(_settings_for(node_id), cors=True)
+
+async def agent_get_settings(request):
+    auth = _agent_authorized(request)
+    if auth is None:
+        return _err("relay key not configured", 503)
+    if not auth:
+        return _err("unauthorized", 401)
+    return _json(_settings_for(request.path_params["node_id"]))
+
+
 def routes():
     """Starlette routes for the relay; mounted by app.py. Agent routes
     carry their own bearer check; the chassis auth middleware exempts
@@ -2394,6 +2503,8 @@ def routes():
               agent_cap_override_response, methods=["DELETE"]),
         Route(p + "/queue-state", agent_post_queue_state,
               methods=["POST"]),
+        Route(p + "/settings/{node_id}", agent_get_settings,
+              methods=["GET"]),
         Route(p + "/enrollments", agent_post_enrollment, methods=["POST"]),
         Route(p + "/enrollments/{enrollment_id}/response",
               agent_enrollment_response, methods=["GET", "DELETE"]),
@@ -2414,6 +2525,8 @@ def routes():
               methods=["POST", "OPTIONS"]),
         Route(p + "/page/queue/{node_id}", page_get_queue,
               methods=["GET", "OPTIONS"]),
+        Route(p + "/page/settings/{node_id}", page_settings,
+              methods=["GET", "PUT", "OPTIONS"]),
         Route(p + "/page/enrollments/by-code/{code_hash}",
               page_get_enrollment_by_code, methods=["GET", "OPTIONS"]),
         Route(p + "/page/enrollments/{enrollment_id}",

@@ -191,7 +191,8 @@ def test_blocked_on_cap_override_round_trip(clean):
         r = c.get(P + "/page/queue/flyusa-32", headers=PAGE)
         assert r.status_code == 200
         view = r.json()
-        assert set(view) == {"node_id", "queue"}
+        assert set(view) == {"node_id", "queue",
+                             "approver_credential_ids"}
         assert view["node_id"] == "flyusa-32"
         queue = view["queue"]
         assert queue["max_live_ssh"] == 1
@@ -572,3 +573,35 @@ def test_intent_status_refreshes_from_queue_snapshot(clean):
     got, _ = local_intents.status(intent["intent_id"])
     assert got["status"] == "admitted"
     assert got["blocked_by"] is None
+
+
+def test_blocked_head_queued_wire_derives_blocked_on_cap(clean):
+    # oz dec 24 re-raise: pre-v0.6.2 agent claims cap-blocked
+    # head as queue_state queued + blocked_reason blocked-on-cap,
+    # snapshot entry omits queue_state. relay must derive
+    # blocked-on-cap everywhere and extend intent expiry to the
+    # queue wait, or override reads unreachable + intent dies
+    # before the cap frees.
+    intent = ssh_intent()
+    claimed = local_intents.claim(intent["intent_id"], {
+        "queue_state": "queued", "queue_position": 1,
+        "blocked_reason": "blocked-on-cap",
+        "request_id": "req-ssh-q1",
+        "proposal_expires_at": in_minutes(240),
+        "queue": {"max_live_ssh": 1, "live_ssh_grants": [],
+                  "signable": None,
+                  "approver_credential_ids": ["cred-1"],
+                  "queued": [{"request_id": "req-ssh-q1",
+                              "kind": "ssh", "position": 1,
+                              "blocked_reason": "blocked-on-cap",
+                              "expires_at": in_minutes(240)}],
+                  "cap_override": None},
+        "node_id": "flyusa-32"})
+    assert claimed["status"] == "blocked-on-cap"
+    assert claimed["blocked"] is True
+    assert claimed["intent_expires_at"] >= in_minutes(239)
+    got, _ = local_intents.status(intent["intent_id"])
+    assert got["status"] == "blocked-on-cap"
+    view = relay._queue_view("flyusa-32")["queue"]
+    assert view["queued"][0]["queue_state"] == "blocked-on-cap"
+    assert view["approver_credential_ids"] == ["cred-1"]
