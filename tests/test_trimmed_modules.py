@@ -48,7 +48,8 @@ def test_tool_surfaces():
         "ransom_render", "ransom_coverage", "ransom_artists"]
     assert tools_of(wiki.build(client=FakeClient(),
                                tasks_client=FakeClient())) == [
-        "wiki_search", "wiki_page", "wiki_propose"]
+        "wiki_search", "wiki_page", "wiki_candidate_list",
+        "wiki_candidate_show", "wiki_propose"]
     blog_tools = tools_of(blog.build(client=FakeClient()))
     assert blog_tools == ["blog_posts", "blog_post", "blog_draft"]
     assert not any("publish" in t for t in blog_tools)
@@ -97,7 +98,15 @@ def test_wiki_search_page_propose():
          "visibility": "public", "status": "current",
          "updated": "2026-12-23", "path": "wiki/nodes/topic-onboarding.md",
          "body": "welcome"}]}
-    tasks = FakeClient(replies={"": {"ok": True, "id": "t1"}})
+    tasks = FakeClient(replies={
+        "": {"ok": True, "id": "t1", "tasks": [
+            {"id": "wiki-candidate-handoff", "headline": "h",
+             "status": "waiting", "created_at": "2026-12-23"},
+            {"id": "private-task", "headline": "secret",
+             "status": "waiting"}]},
+        "/wiki-candidate-handoff": {"task": {
+            "id": "wiki-candidate-handoff", "headline": "h",
+            "details": "handoff body", "status": "waiting"}}})
     # operator tier: all nodes
     mcp = wiki.build(tasks_client=tasks, corpus=corpus,
                      scope_fn=lambda: "mcp")
@@ -118,12 +127,21 @@ def test_wiki_search_page_propose():
     assert out["ok"] is False
     out = call(mcp, "wiki_page", {"entry_id": "../etc"})
     assert out["status"] == 400
+    out = call(mcp, "wiki_candidate_list", {})
+    assert [c["id"] for c in out["candidates"]] == [
+        "wiki-candidate-handoff"]
+    out = call(mcp, "wiki_candidate_show",
+               {"candidate_id": "wiki-candidate-handoff"})
+    assert out["candidate"]["details"] == "handoff body"
+    out = call(mcp, "wiki_candidate_show",
+               {"candidate_id": "private-task"})
+    assert out["ok"] is False
     out = call(mcp, "wiki_propose",
                {"title": "New Node", "body": "body text",
                 "rationale": "because"})
     assert out["ok"] is True
-    assert tasks.calls[0][2]["id"] == "wiki-candidate-new-node"
-    assert "because" in tasks.calls[0][2]["details"]
+    assert tasks.calls[-1][2]["id"] == "wiki-candidate-new-node"
+    assert "because" in tasks.calls[-1][2]["details"]
 
 def test_blog_draft_forces_draft():
     fake = FakeClient(replies={"/posts": {"slug": "x",
@@ -218,7 +236,7 @@ def test_trackist_surface_and_xrns():
                {"title": "new hats", "pattern": {"lines": {}},
                 "target": "demo-xrns"})
     assert out["ok"] is True
-    assert tasks.calls[0][2]["id"] == "trackist-pattern-new-hats"
+    assert tasks.calls[-1][2]["id"] == "trackist-pattern-new-hats"
     out = call(mcp, "trackist_project_create",
                {"title": "phonk", "song": {"bpm": 140, "patterns": []}})
     assert out["project"]["id"].startswith("p-")

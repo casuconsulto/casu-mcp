@@ -128,6 +128,44 @@ def build(client=None, tasks_client=None, clock=time.time,
                 "visibility_tier": tier}
 
     @mcp.tool(description=(
+        "List wiki candidates waiting review (id, headline, "
+        "status, created) — the read-back side of wiki_propose, "
+        "so a successor agent can find handoffs a previous agent "
+        "left (round-trip test, dec 23). Candidates only, never "
+        "the task store at large. Read-only."))
+    async def wiki_candidate_list(limit: int = 20) -> dict:
+        out = await tasks_client.get(
+            "", params={"state": "active", "status": "waiting"})
+        if not isinstance(out, dict) or "tasks" not in out:
+            return out
+        cands = [{"id": t.get("id"), "headline": t.get("headline"),
+                  "status": t.get("status"),
+                  "created_at": t.get("created_at")}
+                 for t in out["tasks"]
+                 if str(t.get("id", "")).startswith(
+                     "wiki-candidate-")]
+        limit = max(1, min(100, limit))
+        return {"candidates": cands[:limit], "total": len(cands)}
+
+    @mcp.tool(description=(
+        "One wiki candidate in full by id (wiki-candidate-<slug> "
+        "from wiki_candidate_list), body included. Non-candidate "
+        "ids answer not-found. Read-only."))
+    async def wiki_candidate_show(candidate_id: str) -> dict:
+        if not re.fullmatch(r"wiki-candidate-[a-z0-9-]+",
+                            candidate_id or ""):
+            return {"ok": False, "error": "no such candidate"}
+        out = await tasks_client.get("/" + candidate_id)
+        task = (out or {}).get("task") if isinstance(out, dict) \
+            else None
+        if not task:
+            return {"ok": False, "error": "no such candidate"}
+        return {"candidate": {k: task.get(k) for k in
+                              ("id", "headline", "summary",
+                               "details", "status", "created_at",
+                               "updated_at")}}
+
+    @mcp.tool(description=(
         "Propose a living wiki candidate node. There is no wiki "
         "write api and this never writes the wiki directly: the "
         "candidate lands as a review task (headline 'wiki "
