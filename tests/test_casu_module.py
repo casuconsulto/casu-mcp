@@ -31,7 +31,7 @@ TREES = {
     "casu": {"tree": [{"path": "kb/mcp.md"},
                       {"path": "kb/dns.md"}]},
     "specs": {"tree": [{"path": "vault.md"},
-                       {"path": "agent-onboarding/SPEC.md"},
+                       {"path": "specs/agent-onboarding/SPEC.md"},
                        {"path": "provenance/vault.provenance.md"},
                        {"path": "old.md"}]},
 }
@@ -41,7 +41,7 @@ TEXTS = {
     "vault.md": "# vault\nstatus: proposed\nscope\n",
     "provenance/vault.provenance.md": "oz said\n",
     "old.md": "# old\n> oz 2026-12-22: quoted\n",
-    "agent-onboarding/SPEC.md": "# agent onboarding\n",
+    "specs/agent-onboarding/SPEC.md": "# agent onboarding\n",
     "WELCOME.md": "# welcome\nfront door\n",
 }
 
@@ -184,4 +184,4 @@ def test_welcome_and_nested_spec_show():
     for slug in ("agent-onboarding", "agent-onboarding/SPEC",
                  "specs/agent-onboarding/SPEC.md"):
         out, _ = call("casu_spec_show", {"slug": slug})
-        assert out["path"] == "agent-onboarding/SPEC.md", slug
+        assert out["path"] == "specs/agent-onboarding/SPEC.md", slug

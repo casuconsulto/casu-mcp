@@ -237,7 +237,10 @@ def build(client=None, fetch=None):
             candidates = ["provenance/%s.provenance.md" % name]
         else:
             candidates = [name + ".md", name + "/SPEC.md",
-                          name + "/spec.md"]
+                          name + "/spec.md",
+                          "specs/" + name + ".md",
+                          "specs/" + name + "/SPEC.md",
+                          "specs/" + name + "/spec.md"]
         path = next((c for c in candidates if c in corpus), None)
         if path is None:
             return {"ok": False, "error": "no spec %s" % candidates[0],
