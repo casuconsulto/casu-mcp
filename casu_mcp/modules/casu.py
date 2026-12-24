@@ -7,7 +7,7 @@ verbs only, no shell passthrough: the casu cli runs on the vm,
 so tools read the surfaces casu publishes — registry/doctor
 payload (vm-computed hourly, generated_at labeled), kb + specs
 from their public github repos, elicit api with its server-side
-token. Only write: casu_elicit_create. casu_spec_new is
+token. Writes: casu_elicit_create + mounted wiki_propose. casu_spec_new is
 deliberately excluded: scaffold writes to the specs repo and
 the box has no specs checkout or push credentials. Answers and
 done in elicit are oz's — no respond/done tool.
@@ -292,7 +292,9 @@ def build(client=None, fetch=None):
 
     @mcp.tool(description=(
         "Create an elicit feedback session for oz (the one write "
-        "on this endpoint): title, items [{kind,payload}], "
+        "on this endpoint): title, items [{kind,payload}] with "
+        "kind one of pairwise|verdict|choice|rating|note|"
+        "image-verdict (note payload is {prompt}), "
         "purpose/created_by/decision_rule/id optional. Sealed "
         "mappings never go in items. Give oz the session url; "
         "answers and done are his. Write."))
