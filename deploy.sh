@@ -70,6 +70,21 @@ else
   echo "vault agent token absent locally; preserving box value if any"
 fi
 
+echo "== substack cookie (blind install if present) =="
+# SUBSTACK cookie (Dec 25, oz authorized adapter + mcp): session
+# export oz uploaded, mode 600 on the vm at
+# ~/workspace/user/files/substack.com_cookies.txt. Stream blind to
+# state/substack-cookies.txt mode 600 (state/ survives deploys);
+# values never printed, never in argv/git. If absent, the box copy
+# is preserved; with neither, /substack deploys but calls fail
+# named until the cookie lands.
+if [ -s "$HOME/workspace/user/files/substack.com_cookies.txt" ]; then
+  ssh -i "$KEY" "$BOX" 'mkdir -p /home/ubuntu/casu-mcp/state && umask 077 && cat > /home/ubuntu/casu-mcp/state/substack-cookies.txt && chmod 600 /home/ubuntu/casu-mcp/state/substack-cookies.txt' < "$HOME/workspace/user/files/substack.com_cookies.txt"
+  echo "substack cookie present locally; installing blind"
+else
+  echo "substack cookie absent locally; preserving box copy if any"
+fi
+
 echo "== .env (assembled on the box, nothing printed) =="
 ssh -i "$KEY" "$BOX" bash -s <<'REMOTE_EOF'
 set -euo pipefail

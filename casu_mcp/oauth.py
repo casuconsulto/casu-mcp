@@ -66,7 +66,8 @@ OPERATOR_SCOPE = "mcp:operator"
 ALL_ENDPOINTS = (
     "blog", "bouncer", "cads", "casu", "dashboard", "discord",
     "elicit", "gigglebitch", "kinesys", "local", "player",
-    "pond", "ransom", "tacitus", "tasks", "trackist", "up",
+    "pond", "ransom", "substack", "tacitus", "tasks",
+    "trackist", "up",
     "vault", "wiki")
 # Operator tier (dec 23, oz approved proxy chaining with tier
 # allowlists): everything except the surfaces that send as oz,
@@ -275,7 +276,7 @@ def scope_endpoints(scope):
     """Endpoint names a granted scope reaches (proxy allowlist
     and endpoint enforcement share this one map).
 
-    Bare "mcp" = all 19. "mcp:operator" = OPERATOR_ENDPOINTS.
+    Bare "mcp" = all 20. "mcp:operator" = OPERATOR_ENDPOINTS.
     "mcp:<property>" parts name endpoints directly. Anything
     else (incl. no scope) reaches nothing — fail closed.
     """
@@ -660,7 +661,7 @@ _GRANT_LABELS = (
      "operator — casu chaining to tasks, elicit, dashboard, "
      "player, trackist, tacitus, blog, up, pond, kinesys, "
      "ransom, gigglebitch, wiki; no bouncer/discord/local/"
-     "vault/cads"),
+     "vault/cads/substack"),
     (SCOPE, "everything — all property endpoints, incl. cads, "
             "discord admin, local proposals, bouncer send"),
 )
