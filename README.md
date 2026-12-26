@@ -22,16 +22,47 @@ relay and card-bus contracts, deployment history — is preserved in
 ## what it does
 
 - **per-property mcp endpoints** (all `POST`, streamable http,
-  authenticated): `/tasks` (durable task store), `/cads` (personal
-  check-ins), `/player` (music library/playback), `/up` (file
-  uploads), `/kinesys` (lyric-video jobs), `/gigglebitch` (glitch-art
-  preset tools, read/validate only), `/pond` (video download queue),
-  `/bouncer` and `/tacitus` (irc presence for the author and for his
-  ai assistant respectively), `/discord` (discord server admin), and
-  `/elicit` (oz feedback sessions: create, list, results, close),
-  `/casu` (casu itself for other agents: status/doctor/explain/where/spec/elicit/dns/rag/mcp inventory/triage, read-mostly, only write elicit create), `/ransom` (audio ransom renders/coverage/artists, rate-capped), `/wiki` (living wiki search/page, propose = review task), `/blog` (posts read, draft-only write), `/dashboard` (read-only status/today, no push), `/trackist` (chiptune library search, xrns validate/pattern/import, server projects p-<id> with parametric synth/meta instruments and a sub-instrument pool (`instrumentPool[]`, stable string ids, shared subs, legacy index children accepted): instrument schema incl. pool form and track structure (noteColumns lanes, group tracks), project/template list, create incl. from_template, propose full/patch (incl. instrumentPool)/pattern payloads pending author accept, bake-instrument incl. pool_id/pad_note; create/propose/bake validate against the published instrument-schema.json — structural rejects named, params clamped with warnings), `/substack` (ozmos publication verbs over the internal api: drafts/posts/stats/subscribers-redacted/notes/comments; publish/destructive/public/settings confirm-gated, rider gate, full grant only, cookie server-side mode 600), `/vault` (secret requests the author fills via a one-time link, sealed to the recipient key; metadata only — no pull/fill tool, secrets never enter chat), `/local` (proposing commands for the author's laptop, which the
-  laptop claims and the author approves by passkey — this service
-  issues nothing by itself).
+  authenticated), one per property:
+  - `/tasks` — durable task store
+  - `/cads` — personal check-ins
+  - `/player` — music library/playback
+  - `/up` — file uploads
+  - `/kinesys` — lyric-video jobs
+  - `/gigglebitch` — glitch-art preset tools, read/validate only
+  - `/pond` — video download queue
+  - `/bouncer` and `/tacitus` — irc presence for the author and for
+    his ai assistant respectively
+  - `/discord` — discord server admin
+  - `/elicit` — oz feedback sessions: create, list, results, close
+  - `/casu` — casu itself for other agents:
+    status/doctor/explain/where/spec/elicit/dns/rag/mcp
+    inventory/triage, read-mostly, only write is elicit create
+  - `/ransom` — audio ransom renders/coverage/artists, rate-capped
+  - `/wiki` — living wiki search/page; propose = review task
+  - `/blog` — posts read, draft-only write
+  - `/dashboard` — read-only status/today, no push
+  - `/trackist` — chiptune library search, xrns
+    validate/pattern/import, and server projects `p-<id>` with
+    parametric synth/meta instruments and a sub-instrument pool
+    (`instrumentPool[]`, stable string ids, shared subs, legacy index
+    children accepted). covers the instrument schema including the
+    pool form and track structure (noteColumns lanes, group tracks),
+    project/template list, create including from_template,
+    propose full/patch (including instrumentPool)/pattern payloads
+    pending author accept, and bake-instrument including
+    pool_id/pad_note. create/propose/bake validate against the
+    published instrument-schema.json — structural rejects named,
+    params clamped with warnings.
+  - `/substack` — ozmos publication verbs over the internal api:
+    drafts/posts/stats/subscribers-redacted/notes/comments;
+    publish/destructive/public/settings confirm-gated, rider gate,
+    full grant only, cookie server-side mode 600
+  - `/vault` — secret requests the author fills via a one-time link,
+    sealed to the recipient key; metadata only — no pull/fill tool,
+    secrets never enter chat
+  - `/local` — proposing commands for the author's laptop, which the
+    laptop claims and the author approves by passkey — this service
+    issues nothing by itself
 - **authentication**: the server is its own oauth2 authorization
   server (dynamic client registration, pkce, rotating refresh
   tokens), so an mcp client registers itself and the author only
