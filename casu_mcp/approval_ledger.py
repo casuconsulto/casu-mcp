@@ -22,7 +22,15 @@ override-expired. Admission is not approval: an admitted proposal
 still gets its own pending -> approved/denied/expired arc.
 Never recorded: canonical bytes, nonce, challenge, signatures,
 approve urls. Title/scope summary only -- the same summary the
-phone doorbell and deck toast already carry.
+phone doorbell and deck toast already carry. Identity (approval-
+card-identity spec, dec 26 2026): entries also carry dedupe_key
+(sha256 hex of the normalized question, hash only -- never the
+canonical bytes it was derived from) and ask_count (how many
+times the same question was asked while pending; coalesced
+duplicates raise the count on the one card instead of minting
+their own). Both additive: pre-identity rows read back with
+dedupe_key null / ask_count 1, and callers that pass neither
+(card-bus) record exactly that.
 
 Resolution truthfulness: relay records the answer it received
 (approved/denied) or expiry. Agent-side refusal of a signed
@@ -35,6 +43,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -60,7 +69,9 @@ now_fn = time.time
 
 _FIELDS = ("id", "kind", "class", "title", "scope_summary", "origin",
            "requested_at", "resolved_at", "resolution",
-           "answered_via", "expires_at")
+           "answered_via", "expires_at", "dedupe_key", "ask_count")
+
+_DEDUPE_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _path():
@@ -90,7 +101,19 @@ def _db():
         " origin TEXT NOT NULL, requested_at TEXT NOT NULL,"
         " resolved_at TEXT, resolution TEXT NOT NULL,"
         " answered_via TEXT, expires_at TEXT,"
+        " dedupe_key TEXT, ask_count INTEGER,"
         " prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL)")
+    # additive identity columns on pre-existing stores (dec 26
+    # 2026): old rows keep nulls, read back as key unknown /
+    # asked once; history is never rewritten to backfill them.
+    columns = {row[1] for row in conn.execute(
+        "PRAGMA table_info(approval_events)")}
+    for name, decl in (("dedupe_key", "TEXT"),
+                       ("ask_count", "INTEGER")):
+        if name not in columns:
+            conn.execute(
+                "ALTER TABLE approval_events ADD COLUMN %s %s"
+                % (name, decl))
     conn.execute(
         "CREATE INDEX IF NOT EXISTS approval_events_id"
         " ON approval_events(id)")
@@ -118,12 +141,22 @@ def _clean(value, cap):
 
 def record(id, kind, class_, title, scope_summary, origin,
            requested_at, expires_at=None, resolution="pending",
-           resolved_at=None, answered_via=None):
+           resolved_at=None, answered_via=None,
+           dedupe_key=None, ask_count=None):
     """Append one event. Never raises: ledger failure must not
-    block a proposal, an answer, or a card resolution."""
+    block a proposal, an answer, or a card resolution.
+    dedupe_key is the identity hash only (64 hex chars; anything
+    else records as null, so canonical bytes can never ride in
+    through this field); ask_count defaults to 1."""
     if resolution not in RESOLUTIONS:
         log.warning("approval ledger: bad resolution %r", resolution)
         return None
+    if not (isinstance(dedupe_key, str)
+            and _DEDUPE_KEY_RE.match(dedupe_key)):
+        dedupe_key = None
+    if not (isinstance(ask_count, int)
+            and not isinstance(ask_count, bool) and ask_count >= 1):
+        ask_count = 1
     entry = {
         "id": _clean(id, 128), "kind": _clean(kind, 32),
         "class": _clean(class_, 128), "title": _clean(title, 500),
@@ -134,6 +167,8 @@ def record(id, kind, class_, title, scope_summary, origin,
         "resolution": resolution,
         "answered_via": _clean(answered_via, 64) or None,
         "expires_at": _clean(expires_at, 40) or None,
+        "dedupe_key": dedupe_key,
+        "ask_count": ask_count,
     }
     if not entry["id"] or not entry["requested_at"]:
         return None
@@ -175,8 +210,12 @@ def record_resolved(base, resolution, answered_via=None):
 
 
 def _entry(row):
-    return {"seq": row["seq"],
-            **{f: row[f] for f in _FIELDS}}
+    entry = {"seq": row["seq"],
+             **{f: row[f] for f in _FIELDS}}
+    # pre-identity rows: asked once, key unknown.
+    if entry["ask_count"] is None:
+        entry["ask_count"] = 1
+    return entry
 
 
 def history(after=None, before=None, limit=DEFAULT_LIMIT,

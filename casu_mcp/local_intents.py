@@ -83,6 +83,21 @@ removes a queued/blocked intent (the agent reconciles via
 legacy claimed refuse, the signable proposal may be live.
 Claim/list responses carry pending signed cap_override answers
 when node_id is known, mirroring the relay pickup.
+
+Intent identity + coalescing (approval-card-identity spec,
+dec 26 2026): an identical pending intent -- same kind, same
+normalized payload (exec: entries/cwd/reason/max_job_seconds/
+max_concurrent/ttl_seconds; ssh: public_key/cwd/reason/
+ttl_seconds) -- returns the existing intent with ask_count
+incremented and last_asked_at updated instead of queueing a
+duplicate. Any scope difference (widened ttl, extra entry,
+different key/cwd/reason) is a new intent. intent_ttl_seconds
+(the pickup window) is not scope: a coalesced re-ask refreshes
+the pickup deadline of an unclaimed intent rather than
+minting a second one. Terminal intents never coalesce and
+resolutions are never reused: every local-agent kind is a
+write, so re-asking after approval/denial/expiry queues a
+fresh intent and oz sees a fresh card.
 """
 import base64
 import json
@@ -103,9 +118,11 @@ log = logging.getLogger(__name__)
 PREFIX = relay.PREFIX  # /local-agent/relay/v1
 
 STATUSES = ("queued", "claimed", "blocked-on-cap", "admitted",
-            "approved", "denied", "expired", "refused", "cancelled")
-TERMINAL = ("approved", "denied", "expired", "refused", "cancelled")
-COMPLETE_STATUSES = ("approved", "denied", "expired", "refused")
+            "approved", "denied", "expired", "refused", "cancelled", "coalesced")
+TERMINAL = ("approved", "denied", "expired", "refused", "cancelled",
+            "coalesced")
+COMPLETE_STATUSES = ("approved", "denied", "expired", "refused",
+                     "coalesced")
 # claimed-family: agent has accepted the intent (into its queue,
 # blocked at its head, admitted signable, or legacy claimed).
 CLAIMED_FAMILY = ("claimed", "blocked-on-cap", "admitted")
@@ -330,6 +347,9 @@ _QUEUE_FIELD_DEFAULTS = {
     "blocked_reason": None, "blocked_by": None,
     "admitted_via": None,
     "queue_expires_at": None, "node_id": None,
+    # identity (dec 26 2026): pre-identity records read as
+    # asked once, last ask unknown.
+    "ask_count": 1, "last_asked_at": None,
 }
 
 
@@ -639,6 +659,55 @@ def create_ssh(public_key, cwd, reason, ttl_seconds=None,
     return _queue(fields, "ssh")
 
 
+def _intent_identity(kind, fields):
+    """Normalized payload two asks must match exactly to be the
+    same question. Windows paths fold case/slashes (the relay's
+    canonical path form), env names fold case and order, enum
+    slot values are a set; everything else -- entries order,
+    argv literals, reason, ttl, caps -- is scope and must match
+    as asked. intent_ttl_seconds (pickup window) is not scope
+    and stays out."""
+    if kind == "ssh":
+        return {
+            "public_key": fields.get("public_key"),
+            "cwd": relay._normalize_path_value(fields.get("cwd")),
+            "reason": fields.get("reason"),
+            "ttl_seconds": fields.get("ttl_seconds"),
+        }
+    entries = []
+    for entry in fields.get("entries") or []:
+        if not isinstance(entry, dict):
+            entries.append(entry)
+            continue
+        args = []
+        for arg in entry.get("args") or []:
+            if isinstance(arg, dict):
+                arg = dict(arg)
+                if isinstance(arg.get("under"), str):
+                    arg["under"] = relay._normalize_path_value(
+                        arg["under"])
+                if isinstance(arg.get("values"), list):
+                    arg["values"] = sorted(
+                        {v for v in arg["values"]
+                         if isinstance(v, str)})
+            args.append(arg)
+        entries.append({
+            "program": relay._normalize_path_value(
+                entry.get("program")),
+            "args": args,
+            "env": sorted({str(name).upper()
+                           for name in entry.get("env") or []}),
+        })
+    return {
+        "entries": entries,
+        "cwd": relay._normalize_path_value(fields.get("cwd")),
+        "reason": fields.get("reason"),
+        "max_job_seconds": fields.get("max_job_seconds"),
+        "max_concurrent": fields.get("max_concurrent"),
+        "ttl_seconds": fields.get("ttl_seconds"),
+    }
+
+
 def _queue(fields, kind):
     now = now_fn()
     intent = dict(fields)
@@ -650,6 +719,8 @@ def _queue(fields, kind):
         "status": "queued",
         "created_at": _iso(now),
         "updated_at": _iso(now),
+        "ask_count": 1,
+        "last_asked_at": _iso(now),
         "intent_expires_at": _iso(now + fields["intent_ttl_seconds"]),
         "claimed_at": None,
         "request_id": None,
@@ -668,7 +739,32 @@ def _queue(fields, kind):
         "node_id": None,
     })
 
+    identity = _intent_identity(kind, fields)
+
     def mutate(intents):
+        # coalescing first: an identical pending intent is the
+        # same question asked again, not a new queue slot, so
+        # it neither duplicates nor counts against the cap.
+        for existing in intents:
+            if existing.get("kind") != kind \
+                    or not _is_active(existing):
+                continue
+            if _intent_identity(kind, existing) != identity:
+                continue
+            existing["ask_count"] = existing.get("ask_count", 1) + 1
+            existing["last_asked_at"] = _iso(now)
+            existing["updated_at"] = _iso(now)
+            # pickup window refreshes on re-ask while unclaimed;
+            # a claimed intent's clocks belong to the agent queue
+            # and the signable proposal, not to this re-ask.
+            if existing["status"] == "queued" \
+                    and existing.get("claimed_at") is None:
+                deadline = _iso(
+                    now + fields["intent_ttl_seconds"])
+                if deadline > (existing.get(
+                        "intent_expires_at") or ""):
+                    existing["intent_expires_at"] = deadline
+            return _public(existing), True
         active = sum(1 for i in intents if _is_active(i))
         if active >= MAX_ACTIVE:
             raise IntentError(

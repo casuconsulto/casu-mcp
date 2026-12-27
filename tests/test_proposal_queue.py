@@ -332,7 +332,13 @@ def test_legacy_payload_shape_unchanged(clean):
         body = c.get(P + "/page/proposals/req-ssh-q1",
                      headers=PAGE).json()
         assert body.pop("answered") is False
-        assert body == payload  # no queue keys appear unreported
+        identity = body.pop("identity")
+        assert set(identity["consequence"]) == {
+            "yes", "no", "expiry", "scope", "line"}
+        # no queue keys appear unreported; identity/
+        # consequence is the one relay-owned addition
+        # (dec 26 2026)
+        assert body == payload
         args = posted[0][1]
         assert "queue" not in args and "live_grants" not in args
         assert ledger_resolutions("req-ssh-q1") == ["pending"]

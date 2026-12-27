@@ -143,6 +143,39 @@ pending). Override expiry records ledger override-expired
 reports it via queue-state ledger_events); expiry never touches
 live grants or the admitted proposal.
 
+Approval identity + consequence (approval-card-identity spec,
+dec 26 2026): every proposal gets a dedupe key -- sha256 hex of
+(node_id, kind, normalized scope) -- computed relay-side from
+the payload. Signable payloads carry canonical_bytes (a json
+string; the agent's canonical form embeds volatile id /
+issued_at / expires_at, so identity strips those and keeps the
+grant ttl as expires-minus-issued for grant/exec/ssh, where
+expires_at is the grant expiry; update expires_at is only the
+signing window and drops out entirely). Queued/blocked payloads
+carry no canonical bytes, so identity falls back to the
+provisional proposal object, normalized the same way; promotion
+re-posts recompute from the fresh canonical bytes and re-check.
+A payload whose scope cannot be identified (no canonical, no
+recognizable scope fields) gets no key and never coalesces --
+suppressing a card the relay cannot identify would be the
+consent failure this exists to prevent. A second pending
+proposal with the same key attaches to the first as asked-again:
+ask_count increments, last_asked_at updates, no second push or
+deck fan-out, and the duplicate's response mailbox resolves
+with a coalesced notice naming the primary and its resolution
+when the primary is answered or expires. The notice is not a
+signed answer and issues nothing: all relay kinds are writes,
+so a resolution is never reused as a grant (spec open default);
+a genuine re-ask after resolution is a new card. Agent re-posts
+of the same request_id (poll healing) never increment the
+count. Every deck proposal arg set and approve-page payload
+also carries a template-generated consequence object
+{yes, no, expiry, scope, line} in plain words, from the kind's
+template with purpose/reason interpolated as quoted data --
+never requester free text as the consequence itself. Ledger
+events carry dedupe_key + ask_count (hash only, never canonical
+bytes or nonce).
+
 Subscriptions are the one persisted thing here, deliberately:
 they are config-like (a phone subscribes once and expects the
 doorbell to keep working across relay restarts/deploys), while the
@@ -273,9 +306,15 @@ def _sweep():
         # flag just keeps the audit resolution truthful. Queued /
         # blocked entries never reached the deck (fan-out is
         # signable-only), so they expire ledger-only.
-        if entry.get("signable_ever") and not entry.get("deck_cleared"):
+        # a coalesced duplicate never reached the deck (fan-out
+        # suppressed at attach), so it expires ledger-only; its
+        # primary's resolution notice is its answer, and expiring
+        # on its own clock first just closes its ledger arc.
+        if entry.get("signable_ever") and not entry.get("deck_cleared") \
+                and not entry.get("coalesced_into"):
             _schedule_deck_clear(key, "expired")
-        if not entry.get("deck_cleared"):
+        if not entry.get("deck_cleared") \
+                or entry.get("coalesced_into"):
             _ledger_resolved(entry, "expired")
     # cap overrides: signed expiry passing is a ledger event
     # (override-expired) exactly once; the record then lingers an
@@ -1326,6 +1365,449 @@ def _proposal_kind(payload):
     return "grant"  # absent = grant, back-compat (validated upstream)
 
 
+# --- approval identity: dedupe key + coalescing (dec 26 2026) -------------
+# Identity is computed relay-side from the proposal payload; the
+# agent never supplies the key, so a requester cannot mint a
+# fresh identity for the same question by relabeling it.
+
+_VOLATILE_SCOPE_FIELDS = ("id", "issued_at", "expires_at", "kind")
+# canonical bytes carry every field explicit; the provisional
+# queued object omits empty/false fields (go omitempty). Filling
+# the same defaults on both sides is what lets a queued ask and
+# its signable promotion compute the same scope.
+_SCOPE_DEFAULTS = {
+    "grant": {"backups": False, "hard_delete": False,
+              "headful": False, "issued_by": "", "paths": [],
+              "reason": "", "recursive_paths": [], "tools": [],
+              "urls": [], "verbs": []},
+    "exec": {"action": "exec", "cwd": "", "entries": [],
+             "issued_by": "", "max_concurrent": 0,
+             "max_job_seconds": 0, "node_id": "", "reason": ""},
+    "ssh": {"action": "ssh", "cwd": "", "issued_by": "",
+            "node_id": "", "public_key": "", "reason": "",
+            "ttl_seconds": 0, "user": ""},
+    "update": {"action": "update", "changelog": "",
+               "current_version": "", "exe_sha256": "",
+               "issued_by": "", "node_id": "", "rollback": False,
+               "url": "", "version": "", "zip_sha256": ""},
+}
+_SET_LIKE_FIELDS = ("paths", "recursive_paths", "tools", "urls",
+                    "verbs")
+
+
+def _now_iso():
+    return datetime.fromtimestamp(
+        now_fn(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalize_path_value(value):
+    """Windows-form paths fold to the canonical form (forward
+    slashes, lowercased, dot segments cleaned -- mirroring the
+    agent's normalizeCanonicalPath) so a provisional queued
+    object naming C:\\Users\\Oz and canonical bytes naming
+    c:/users/oz are the same scope. Posix paths pass through:
+    case is meaning there."""
+    if not isinstance(value, str):
+        return value
+    if "\\" not in value and not re.match(r"^[A-Za-z]:/", value):
+        return value
+    text = value.replace("\\", "/").lower()
+    prefix = ""
+    if re.match(r"^[a-z]:", text):
+        prefix, text = text[:2], text[2:]
+    elif text.startswith("//"):
+        parts = text[2:].split("/", 2)
+        if len(parts) >= 2:
+            prefix = "//" + parts[0] + "/" + parts[1]
+            text = "/" + parts[2] if len(parts) == 3 else "/"
+    segments = []
+    for segment in text.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if segments:
+                segments.pop()
+            continue
+        segments.append(segment)
+    return prefix + "/" + "/".join(segments)
+
+
+def _normalize_scope(kind, raw):
+    """Scope dict for identity, or None when the payload does not
+    identify a question. Volatile fields (id / issued_at /
+    expires_at) drop out; for grant/exec/ssh the grant ttl
+    survives as expires-minus-issued, because expires_at there
+    is the grant expiry -- a widened ttl is a different question.
+    Update expires_at is only the signing window, so no ttl is
+    derived for it. Identity requires positive scope evidence
+    per kind; an empty or stub scope is unidentifiable and
+    never coalesces."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        scope = json.loads(json.dumps(raw))
+    except (TypeError, ValueError):
+        return None
+    issued = _parse_iso_epoch(scope.get("issued_at"))
+    expires = _parse_iso_epoch(scope.get("expires_at"))
+    for field in _VOLATILE_SCOPE_FIELDS:
+        scope.pop(field, None)
+    if kind in ("grant", "exec", "ssh") \
+            and issued is not None and expires is not None \
+            and expires > issued:
+        scope["ttl_seconds_derived"] = int(round(expires - issued))
+    for field, default in _SCOPE_DEFAULTS.get(kind, {}).items():
+        scope.setdefault(field, json.loads(json.dumps(default)))
+    for field in _SET_LIKE_FIELDS:
+        values = scope.get(field)
+        if isinstance(values, list):
+            if field in ("paths", "recursive_paths"):
+                values = [_normalize_path_value(v) for v in values]
+            scope[field] = sorted({
+                v for v in values
+                if isinstance(v, (str, int, float, bool))},
+                key=lambda v: json.dumps(v))
+    if isinstance(scope.get("cwd"), str):
+        scope["cwd"] = _normalize_path_value(scope["cwd"])
+    entries = scope.get("entries")
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            entry.setdefault("args", [])
+            env = entry.get("env")
+            entry["env"] = sorted(
+                {str(name).upper() for name in env}
+                if isinstance(env, list) else [])
+            if isinstance(entry.get("program"), str):
+                entry["program"] = _normalize_path_value(
+                    entry["program"])
+            for arg in entry.get("args") or []:
+                if isinstance(arg, dict) \
+                        and isinstance(arg.get("under"), str):
+                    arg["under"] = _normalize_path_value(
+                        arg["under"])
+                if isinstance(arg, dict) \
+                        and isinstance(arg.get("values"), list):
+                    arg["values"] = sorted(
+                        {v for v in arg["values"]
+                         if isinstance(v, str)})
+    identified = False
+    if kind == "grant":
+        identified = any(
+            isinstance(scope.get(field), list) and scope[field]
+            for field in ("verbs", "paths", "recursive_paths",
+                          "tools", "urls"))
+    elif kind == "exec":
+        identified = bool(scope.get("entries"))
+    elif kind == "ssh":
+        identified = bool(scope.get("public_key"))
+    elif kind == "update":
+        identified = bool(scope.get("version")) and bool(
+            scope.get("zip_sha256") or scope.get("exe_sha256")
+            or scope.get("url"))
+    return scope if identified else None
+
+
+def _summary_scope_object(payload, kind):
+    """The provisional scope object a queued/blocked payload
+    carries (no canonical bytes until promotion): the exec/ssh
+    object wherever the agent put it, else the proposal object."""
+    prop = payload.get("proposal")
+    prop = prop if isinstance(prop, dict) else {}
+    if kind == "exec":
+        return _exec_object(payload, prop)
+    if kind == "ssh":
+        return _ssh_object(payload, prop)
+    return prop
+
+
+def _scope_of(payload):
+    """Normalized scope for identity. Canonical bytes, when
+    present, are authoritative: an unidentifiable canonical
+    scope means no key, never a fallback to the summary (the
+    summary could name a different question than the bytes oz
+    would sign). Absent canonical (queued/blocked) falls back
+    to the provisional proposal object."""
+    kind = _proposal_kind(payload)
+    canonical = payload.get("canonical_bytes")
+    if isinstance(canonical, str) and canonical.strip():
+        try:
+            raw = json.loads(canonical)
+        except ValueError:
+            return None
+        return _normalize_scope(kind, raw)
+    return _normalize_scope(
+        kind, _summary_scope_object(payload, kind))
+
+
+def _dedupe_key(payload):
+    """Stable hex identity of the question: hash of (node_id
+    lane, proposal kind, normalized canonical scope). None when
+    the payload does not identify a question. The scope itself
+    is never stored or logged -- hash only."""
+    scope = _scope_of(payload)
+    if scope is None:
+        return None
+    node = payload.get("node_id")
+    material = json.dumps(
+        [node if isinstance(node, str) else "",
+         _proposal_kind(payload), scope],
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def _waiters_of(request_id):
+    return [(rid, entry) for rid, entry in _proposals.items()
+            if entry.get("coalesced_into") == request_id]
+
+
+def _find_coalesce_target(key, signable, exclude_id):
+    """Earliest pending primary with this key, or None. A
+    signable ask never attaches to a queued/blocked card --
+    suppressing the only signable card behind a queue entry
+    that may never promote would strand the question; the
+    queued entry attaches later, at its own promotion, if the
+    signable card is still pending. Signable primaries win
+    over queued ones when both exist."""
+    if not key:
+        return None
+    candidates = []
+    for rid, entry in _proposals.items():
+        if rid == exclude_id or entry.get("coalesced_into"):
+            continue
+        if entry.get("dedupe_key") != key:
+            continue
+        if entry.get("deck_cleared") or entry.get("resolution"):
+            continue
+        if signable and not entry.get("signable_ever"):
+            continue
+        candidates.append((rid, entry))
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda pair: not pair[1].get("signable_ever"))
+    return candidates[0]
+
+
+# --- consequence line: template per kind, plain words ----------------------
+# Generated relay-side from the kind template; purpose/reason and
+# other requester text ride only as quoted, cleaned, truncated
+# data inside the template, never as the consequence itself.
+
+def _quoted(value, cap=120):
+    cleaned = _clean_str(value, cap)
+    return '"%s"' % cleaned.replace('"', "'") if cleaned else None
+
+
+def _ttl_phrase(seconds):
+    if not isinstance(seconds, (int, float)) \
+            or isinstance(seconds, bool) or seconds <= 0:
+        return None
+    seconds = int(round(seconds))
+    if seconds % 3600 == 0:
+        hours = seconds // 3600
+        return "%d hour%s" % (hours, "s" if hours != 1 else "")
+    if seconds % 60 == 0:
+        minutes = seconds // 60
+        return "%d minute%s" % (minutes,
+                                "s" if minutes != 1 else "")
+    return "%d seconds" % seconds
+
+
+def _consequence(payload, ask_count=1):
+    """{yes, no, expiry, scope, line} for one proposal payload.
+    Scope names once/session/standing plus ttl and, for
+    session/standing grants, the revocation path."""
+    kind = _proposal_kind(payload)
+    prop = payload.get("proposal")
+    prop = prop if isinstance(prop, dict) else {}
+    scope_obj = _summary_scope_object(payload, kind)
+    canonical_scope = _scope_of(payload) or {}
+    node = _clean_str(payload.get("node_id"), 40) or "the laptop"
+    purpose = _quoted(_purpose_of(payload))
+    purpose_text = (" purpose: %s." % purpose) if purpose else ""
+    ttl = _ttl_phrase(
+        scope_obj.get("ttl_seconds")
+        or payload.get("ttl_seconds")
+        or canonical_scope.get("ttl_seconds_derived")
+        or canonical_scope.get("ttl_seconds"))
+    state = _queue_state_of(payload)
+    expiry_at = _clean_str(payload.get("expires_at"), 40)
+    if state in ("queued", "blocked-on-cap"):
+        expiry = ("not signable yet; if it never becomes "
+                  "signable%s, nothing is issued and the "
+                  "request dies" % (
+                      " by " + expiry_at if expiry_at else ""))
+    else:
+        expiry = ("if unanswered%s, nothing is issued and the "
+                  "request dies; asking again is a new card" % (
+                      " by " + expiry_at if expiry_at else ""))
+    if kind == "ssh":
+        user = _clean_str(
+            scope_obj.get("user") or payload.get("user"), 40) \
+            or "oz"
+        cwd = _clean_str(
+            scope_obj.get("cwd") or payload.get("cwd"), 120)
+        fingerprint = _clean_str(payload.get("fingerprint"), 128)
+        yes = ("authorizes one ephemeral ssh key for a full "
+               "user shell as %s on %s%s%s.%s" % (
+                   user, node,
+                   " for " + ttl if ttl else "",
+                   " starting in " + cwd if cwd else "",
+                   purpose_text))
+        if fingerprint:
+            yes += " key fingerprint %s." % fingerprint
+        no = "no shell is authorized; the key stays useless"
+        scope = ("session: the shell grant lasts %s from "
+                 "approval, then the key stops working on its "
+                 "own; end it early with ssh_revoke" % (
+                     ttl or "its ttl"))
+    elif kind == "exec":
+        exec_obj = _exec_object(payload, prop)
+        names = []
+        for entry in exec_obj.get("entries", [])[:8]:
+            if isinstance(entry, dict):
+                name = _program_basename(entry.get("program"))
+                if name and name not in names:
+                    names.append(name)
+        cwd = _clean_str(exec_obj.get("cwd"), 120)
+        yes = ("issues an exec grant on %s for exactly the "
+               "listed program%s%s%s; jobs run only from that "
+               "allowlist, in %s.%s" % (
+                   node,
+                   "s" if len(names) != 1 else "",
+                   " (" + ", ".join(names[:4]) + ")"
+                   if names else "",
+                   " for " + ttl if ttl else "",
+                   cwd or "the named cwd",
+                   purpose_text))
+        no = "no exec grant is issued; nothing runs"
+        scope = ("session: new jobs may start for %s from "
+                 "approval; revoke early from the approve page "
+                 "(revoke all) or the local-agent cli, which "
+                 "also kills running jobs" % (ttl or "its ttl"))
+    elif kind == "update":
+        version = _clean_version(
+            prop.get("version") or payload.get("version")) or "?"
+        current = _clean_version(
+            prop.get("current_version")
+            or payload.get("current_version"))
+        rollback = bool(prop.get("rollback")
+                        or payload.get("rollback"))
+        changelog = _quoted(
+            prop.get("changelog") or payload.get("changelog"))
+        yes = ("%s local-agent on %s to v%s%s; the agent "
+               "restarts on the new build.%s%s" % (
+                   "downgrades/reinstalls" if rollback
+                   else "updates",
+                   node, version,
+                   " from v" + current if current else "",
+                   " changelog: %s." % changelog
+                   if changelog else "",
+                   purpose_text))
+        no = ("the current version keeps running; no update "
+              "is installed")
+        scope = ("once: this update only, no standing access; "
+                 "undoing it is a separate rollback proposal")
+    else:  # grant
+        verbs = prop.get("verbs") \
+            or canonical_scope.get("verbs") or []
+        words = {"C": "create", "U": "write/move/copy",
+                 "D": "delete"}
+        actions = [words[v] for v in ("C", "U", "D")
+                   if v in verbs] if isinstance(verbs, list) \
+            else []
+        tools = prop.get("tools") \
+            or canonical_scope.get("tools") or []
+        paths = []
+        for field in ("paths", "recursive_paths"):
+            values = prop.get(field) \
+                or canonical_scope.get(field) or []
+            if isinstance(values, list):
+                paths.extend(str(v) for v in values)
+        shown = ", ".join(_truncate(p, 80) for p in paths[:2])
+        if len(paths) > 2:
+            shown += " (+%d more)" % (len(paths) - 2)
+        flags = []
+        if prop.get("hard_delete") \
+                or canonical_scope.get("hard_delete"):
+            flags.append("hard delete")
+        if prop.get("headful") or canonical_scope.get("headful"):
+            flags.append("headful browser")
+        yes = ("issues a file grant on %s letting the agent "
+               "%s%s%s%s.%s" % (
+                   node,
+                   "/".join(actions) if actions else "use",
+                   " under " + shown if shown else "",
+                   " with tools " + ", ".join(
+                       str(t) for t in tools[:4])
+                   if isinstance(tools, list) and tools else "",
+                   " (" + ", ".join(flags) + ")" if flags else "",
+                   purpose_text))
+        no = "no grant is issued; the agent keeps no new access"
+        scope = ("session: the grant lasts %s from approval, "
+                 "then ends on its own; revoke early from the "
+                 "approve page (revoke all) or the local-agent "
+                 "cli" % (ttl or "its ttl"))
+    line = "yes: %s no: %s. expiry: %s. scope: %s." % (
+        yes, no, expiry, scope)
+    if isinstance(ask_count, int) and ask_count > 1:
+        line = ("asked %d times; this one card answers all "
+                "of them. " % ask_count) + line
+    return {"yes": yes, "no": no, "expiry": expiry,
+            "scope": scope, "line": line}
+
+
+def _enrollment_consequence(payload):
+    """Consequence for an enrollment ceremony (standing approver
+    credential; not a proposal, never coalesced -- the code and
+    fingerprint confirmation are the identity there)."""
+    node = _clean_str(payload.get("node_id"), 40) or "the laptop"
+    key_name = _quoted(payload.get("key_name"), 64)
+    expiry_at = _clean_str(payload.get("expires_at"), 40)
+    yes = ("enrolls this passkey%s as an approver for %s; it "
+           "can then sign approvals for that node." % (
+               " (" + key_name + ")" if key_name else "", node))
+    no = "nothing is enrolled; the passkey gains no authority"
+    expiry = ("if unanswered%s, the ceremony dies and nothing "
+              "is enrolled" % (
+                  " by " + expiry_at if expiry_at else ""))
+    scope = ("standing: the passkey stays an approver until "
+             "revoked locally (local-agent approve revoke "
+             "<key-name>); enrolling issues no grant by itself")
+    return {"yes": yes, "no": no, "expiry": expiry,
+            "scope": scope,
+            "line": "yes: %s no: %s. expiry: %s. scope: %s."
+                    % (yes, no, expiry, scope)}
+
+
+def _identity_block(entry, payload):
+    """Identity + consequence as surfaces carry them. For a
+    coalesced duplicate the count is the primary's (the card
+    oz sees), and coalesced_into names that card."""
+    primary = None
+    if entry is not None and entry.get("coalesced_into"):
+        primary = _proposals.get(entry["coalesced_into"])
+    ask_count = 1
+    last_asked_at = None
+    if primary is not None:
+        ask_count = primary.get("ask_count", 1)
+        last_asked_at = primary.get("last_asked_at")
+    elif entry is not None:
+        ask_count = entry.get("ask_count", 1)
+        last_asked_at = entry.get("last_asked_at")
+    return {
+        "dedupe_key": entry.get("dedupe_key")
+        if entry is not None else _dedupe_key(payload),
+        "ask_count": ask_count,
+        "last_asked_at": last_asked_at,
+        "coalesced_into": entry.get("coalesced_into")
+        if entry is not None else None,
+        "consequence": _consequence(payload, ask_count),
+    }
+
+
 def _deck_proposal_args(payload):
     """__local_proposal args from the same summary the phone
     doorbell carries: title + scope summary + approve deep link.
@@ -1335,8 +1817,15 @@ def _deck_proposal_args(payload):
     live grants + cap snapshot (latest known, refreshed on every
     delivery-loop re-publish) so the deck approvals queue can show
     queued/blocked state beside the signable entry. Legacy
-    payloads with no queue reporting keep the exact old shape."""
+    payloads with no queue reporting keep the old shape plus
+    identity/consequence, which every card carries."""
     note = _push_payload(payload)
+    # identity + consequence ride every publish (dec 26 2026):
+    # the delivery loop re-publishes while pending, so a
+    # coalesced re-ask updates ask_count/last_asked_at on the
+    # one deck card instead of minting another.
+    identity = _identity_block(
+        _proposals.get(payload.get("request_id")), payload)
     args = {
         "id": payload.get("request_id"),
         "proposal_kind": _proposal_kind(payload),
@@ -1344,6 +1833,11 @@ def _deck_proposal_args(payload):
         "scope_summary": note["body"] or note["title"],
         "approve_url": note["url"],
         "expires_at": payload.get("expires_at"),
+        "dedupe_key": identity["dedupe_key"],
+        "ask_count": identity["ask_count"],
+        "last_asked_at": identity["last_asked_at"],
+        "coalesced_into": identity["coalesced_into"],
+        "consequence": identity["consequence"],
     }
     state = _queue_state_of(payload)
     if state is not None or _queue_snapshot is not None:
@@ -1427,7 +1921,8 @@ async def _deck_delivery_loop(request_id):
     try:
         while True:
             entry = _proposals.get(request_id)
-            if entry is None or entry.get("deck_cleared"):
+            if entry is None or entry.get("deck_cleared") \
+                    or entry.get("coalesced_into"):
                 return
             remaining = entry["expires"] - GRACE_SECONDS - now_fn()
             if remaining <= 0:
@@ -1507,7 +2002,23 @@ def _ledger_base(payload, requested_at):
         "origin": "local-agent",
         "requested_at": requested_at,
         "expires_at": args["expires_at"],
+        # identity: hash only, never the canonical bytes or
+        # nonce the hash was derived from (dec 26 2026).
+        "dedupe_key": args["dedupe_key"],
+        "ask_count": args["ask_count"],
     }
+
+
+def _refresh_ledger_identity(entry):
+    """ask_count grows while a card is pending (coalesced
+    re-asks) and the key is recomputed at promotion; the base
+    the resolved/queue events record from must carry the
+    current values, not the first-seen ones."""
+    base = entry.get("ledger_base")
+    if base:
+        base["dedupe_key"] = entry.get("dedupe_key")
+        base["ask_count"] = entry.get("ask_count", 1)
+    return base
 
 
 def _ledger_proposed(payload):
@@ -1521,7 +2032,7 @@ def _ledger_proposed(payload):
 def _ledger_queue_event(entry, resolution, summary_suffix=""):
     """queued / admitted-by-override event on the proposal's own
     ledger arc (same id/base as proposed/resolved)."""
-    base = entry.get("ledger_base")
+    base = _refresh_ledger_identity(entry)
     if not base:
         return
     from . import approval_ledger
@@ -1552,9 +2063,13 @@ def _ledger_override_event(record, resolution):
         summary += ", max_live_ssh %d" % max_live
     if record.get("expires_at"):
         summary += ", expires " + str(record["expires_at"])
+    admitted = _proposals.get(admit) \
+        if isinstance(admit, str) else None
     approval_ledger.record(
         id=record.get("override_id") or ("override-" + str(admit)),
         kind="ssh", class_="local-agent.cap-override",
+        dedupe_key=admitted.get("dedupe_key") if admitted else None,
+        ask_count=admitted.get("ask_count", 1) if admitted else 1,
         title="local-agent ssh cap override",
         scope_summary=summary, origin="local-agent",
         requested_at=record.get("requested_at")
@@ -1566,14 +2081,64 @@ def _ledger_override_event(record, resolution):
         if resolution == "override-signed" else None)
 
 
-def _ledger_resolved(entry, resolution, answered_via=None):
-    base = entry.get("ledger_base")
-    if not base or entry.get("ledger_resolved"):
+def _coalesced_notice(waiter_id, primary_id, resolution, entry):
+    """The duplicate's answer: informational, unsigned, issues
+    nothing. A signed approval is bound to the primary's
+    canonical bytes + nonce and cannot transfer to another
+    request_id -- and must not: every relay kind is a write,
+    so resolutions are never reused as grants. What the waiter
+    learns is that its question was already asked, as which
+    card, and how that card resolved."""
+    return {
+        "kind": "coalesced",
+        "request_id": waiter_id,
+        "primary_request_id": primary_id,
+        "resolution": resolution,
+        "dedupe_key": entry.get("dedupe_key"),
+        "ask_count": entry.get("ask_count", 1),
+        "detail": "identical pending proposal already asked "
+                  "as %s; no separate card was shown and this "
+                  "request_id issues nothing -- the primary's "
+                  "resolution is the answer to the question"
+                  % primary_id,
+    }
+
+
+def _ledger_resolved(entry, resolution, answered_via=None,
+                     summary_suffix=""):
+    """Record the resolution once, then answer every coalesced
+    duplicate waiting on this card with the same resolution
+    (notice in its response mailbox; its own ledger arc, when
+    it has one from queueing independently first, closes with
+    the same resolution and a coalesced suffix). A duplicate
+    born coalesced has no arc: the primary's entry, with its
+    ask_count, is the record of the question."""
+    if entry.get("ledger_resolved"):
         return
     entry["ledger_resolved"] = True
-    from . import approval_ledger
-    approval_ledger.record_resolved(
-        base, resolution, answered_via=answered_via)
+    entry["resolution"] = resolution
+    base = _refresh_ledger_identity(entry)
+    if base and (entry.get("ledger_queued")
+                 or entry.get("ledger_proposed")):
+        from . import approval_ledger
+        if summary_suffix:
+            base = dict(base)
+            base["scope_summary"] = _truncate(
+                (base["scope_summary"] + " · "
+                 + summary_suffix).strip(" ·"), 1000)
+        approval_ledger.record_resolved(
+            base, resolution, answered_via=answered_via)
+    request_id = entry.get("payload", {}).get("request_id")
+    for waiter_id, waiter in _waiters_of(request_id):
+        if waiter.get("response") is None:
+            waiter["response"] = _coalesced_notice(
+                waiter_id, request_id, resolution, entry)
+        waiter["deck_cleared"] = True
+        _ledger_resolved(
+            waiter, resolution,
+            summary_suffix="coalesced into %s; shared "
+                           "resolution, no separate grant"
+                           % request_id)
 
 
 # --- agent routes (bearer relay key) -------------------------------------
@@ -1636,16 +2201,41 @@ async def agent_post_proposal(request):
     # latest-known view for deck + approve page.
     _set_queue_snapshot(payload.get("node_id"), payload)
     was_signable = bool(existing and existing.get("signable_ever"))
+    # identity (dec 26 2026): key from this payload; a re-post
+    # whose payload identifies nothing (stub canonical) keeps
+    # the key the entry was born with.
+    key = _dedupe_key(payload)
+    if key is None and existing:
+        key = existing.get("dedupe_key")
+    # a coalesced duplicate whose primary resolved and whose
+    # notice the agent collected, re-posted signable, is a
+    # genuine re-ask: writes never reuse a resolution, so it
+    # detaches and becomes its own card. Without the collected
+    # notice a signable re-post is indistinguishable from poll
+    # healing and stays a duplicate -- no second card.
+    detaching = False
+    if existing and existing.get("coalesced_into") and signable:
+        primary = _proposals.get(existing["coalesced_into"])
+        primary_pending = primary is not None \
+            and not primary.get("deck_cleared") \
+            and not primary.get("resolution")
+        if not primary_pending \
+                and existing.get("waiter_notice_collected"):
+            detaching = True
+            was_signable = False  # fan-out moment again
     entry = {
         "payload": payload, "expires": deadline,
         # re-posting the same proposal must not wipe an answer that
         # already landed (agent re-posts only until first 2xx, but a
         # lost response makes this reachable).
-        "response": existing["response"] if existing else None,
-        "deck_cleared": existing.get("deck_cleared", False)
+        "response": None if detaching
+        else existing["response"] if existing else None,
+        "deck_cleared": False if detaching
+        else existing.get("deck_cleared", False)
         if existing else False,
         "ledger_base": existing.get("ledger_base") if existing else None,
-        "ledger_resolved": existing.get("ledger_resolved", False)
+        "ledger_resolved": False if detaching
+        else existing.get("ledger_resolved", False)
         if existing else False,
         "deck_attempts": existing.get("deck_attempts", 0)
         if existing else 0,
@@ -1655,7 +2245,20 @@ async def agent_post_proposal(request):
         "signable_ever": was_signable or signable,
         "ledger_queued": existing.get("ledger_queued", False)
         if existing else False,
-        "ledger_proposed": existing.get("ledger_proposed", False)
+        "ledger_proposed": False if detaching
+        else existing.get("ledger_proposed", False)
+        if existing else False,
+        "dedupe_key": key,
+        "ask_count": 1 if detaching or not existing
+        else existing.get("ask_count", 1),
+        "last_asked_at": _now_iso() if detaching or not existing
+        else existing.get("last_asked_at"),
+        "coalesced_into": None if detaching
+        else existing.get("coalesced_into") if existing else None,
+        "resolution": None if detaching
+        else existing.get("resolution") if existing else None,
+        "waiter_notice_collected": False if detaching
+        else existing.get("waiter_notice_collected", False)
         if existing else False,
     }
     _proposals[request_id] = entry
@@ -1663,7 +2266,37 @@ async def agent_post_proposal(request):
         from . import approval_ledger
         entry["ledger_base"] = _ledger_base(
             payload, approval_ledger._iso(now_fn()))
-    if not signable:
+    # coalescing: at birth, on a queued re-post, or at promotion
+    # of an independent queued entry, an identical pending
+    # question attaches to the existing card as asked-again.
+    # An already-signable independent card never retro-attaches
+    # (oz may be looking at it), and a resolved card is never a
+    # target (writes never reuse a resolution).
+    if not detaching and not entry["coalesced_into"] \
+            and not entry["resolution"] and not was_signable:
+        target = _find_coalesce_target(key, signable, request_id)
+        if target is not None:
+            target_id, primary = target
+            for waiter_id, waiter in _waiters_of(request_id):
+                waiter["coalesced_into"] = target_id
+            entry["coalesced_into"] = target_id
+            entry["last_asked_at"] = _now_iso()
+            primary["ask_count"] = primary.get("ask_count", 1) \
+                + entry["ask_count"]
+            primary["last_asked_at"] = _now_iso()
+            _refresh_ledger_identity(primary)
+            if entry["ledger_queued"] \
+                    or entry["ledger_proposed"]:
+                _ledger_queue_event(
+                    entry, "queued",
+                    "coalesced into " + target_id)
+    if entry["coalesced_into"]:
+        # duplicate of a pending card: stored for linkage and
+        # resolution-notice delivery only. No push, no deck,
+        # no ledger arc of its own, and re-posts of this same
+        # request_id never re-count the ask.
+        pass
+    elif not signable:
         # queued/blocked: ledger "queued" on entry and on state
         # change (queued <-> blocked-on-cap); position-only
         # re-posts stay silent. No fan-out of any kind.
@@ -1691,6 +2324,11 @@ async def agent_post_proposal(request):
         # requested_at stays the first-seen time.
         entry["ledger_base"] = _ledger_base(
             payload, entry["ledger_base"]["requested_at"])
+        # promotion recomputed the key from canonical bytes;
+        # duplicates that attached under the provisional queued
+        # key follow the card's identity.
+        for waiter_id, waiter in _waiters_of(request_id):
+            waiter["dedupe_key"] = entry["dedupe_key"]
         if admitted_via == "override":
             _ledger_queue_event(entry, "admitted-by-override",
                                 "admitted by cap override")
@@ -1698,14 +2336,20 @@ async def agent_post_proposal(request):
         approval_ledger.record_proposed(**entry["ledger_base"])
         entry["ledger_proposed"] = True
         _schedule_push(payload)
-    if signable:
+    if signable and not entry["coalesced_into"]:
         # every signable post (re-)arms deck delivery: a re-post
         # must not re-buzz the phone, but it heals a loop lost to
-        # a restart.
+        # a restart. A coalesced duplicate never arms it: the
+        # primary's loop carries the one card.
         _schedule_deck_proposal(payload)
+    identity = _identity_block(entry, payload)
     out = {"ok": True, "request_id": request_id,
            "queue_state": state or "admitted",
-           "signable": signable}
+           "signable": signable,
+           "dedupe_key": identity["dedupe_key"],
+           "ask_count": identity["ask_count"],
+           "last_asked_at": identity["last_asked_at"],
+           "coalesced_into": identity["coalesced_into"]}
     pending = _pending_overrides(payload.get("node_id"))
     if pending:
         # override pickup rides the re-post the agent is already
@@ -1751,6 +2395,14 @@ def _agent_response(store, key):
         entry = store.get(request.path_params[key])
         if request.method == "DELETE":
             if entry is not None:
+                # collecting a coalesced notice is what later
+                # distinguishes a genuine re-ask (detach, new
+                # card) from poll healing (stay duplicate).
+                if entry.get("coalesced_into") \
+                        and isinstance(entry.get("response"), dict) \
+                        and entry["response"].get("kind") \
+                        == "coalesced":
+                    entry["waiter_notice_collected"] = True
                 entry["response"] = None
                 # proposal/enrollment payload stays until expiry so the
                 # page can still render "already answered"; the agent
@@ -1967,15 +2619,28 @@ async def page_get_proposal(request):
         return _err("proposal not found or expired", 404, cors=True)
     out = dict(entry["payload"])
     out["answered"] = entry["response"] is not None
+    # identity + consequence (dec 26 2026) ride every page
+    # payload under one relay-owned key, overwriting anything
+    # the agent sent under that name: the consequence line is
+    # template-generated here, never requester free text, and
+    # raw canonical bytes stay below it in the payload as
+    # before. A coalesced duplicate names its primary card.
+    out["identity"] = _identity_block(entry, entry["payload"])
+    if entry.get("coalesced_into"):
+        # duplicate of a pending card: not itself signable,
+        # whatever its queue state says; the primary card is
+        # the one oz answers.
+        out["signable"] = False
     if entry.get("queue_state") is not None \
             or _queue_snapshot is not None:
         # queue view rides along once the agent reports queue
         # state (oz dec 23): the approve page renders queued /
-        # blocked / live-grants from this. Legacy payloads keep
-        # the exact pre-queue shape.
+        # blocked / live-grants from this.
         view = _queue_view()
         out["queue_state"] = entry.get("queue_state") or "admitted"
-        out["signable"] = _is_signable_state(entry.get("queue_state"))
+        out["signable"] = _is_signable_state(
+            entry.get("queue_state")) \
+            and not entry.get("coalesced_into")
         out["queue"] = view["queue"]
         if not out["signable"]:
             # name the blocker on the proposal itself too (oz dec
@@ -2187,6 +2852,13 @@ async def page_post_proposal_response(request):
     entry = _proposals.get(request.path_params["request_id"])
     if entry is None:
         return _err("proposal not found or expired", 404, cors=True)
+    if entry.get("coalesced_into"):
+        # a coalesced duplicate is not a card: signing it would
+        # issue a second grant for the question the primary
+        # card already asks. Answer the primary instead.
+        return _err("proposal coalesced into %s; answer that "
+                    "card" % entry["coalesced_into"],
+                    409, cors=True)
     if not _is_signable_state(entry.get("queue_state")):
         # queued/blocked proposals carry no nonce and are not
         # signable (oz dec 23); an answer here could only be
@@ -2219,6 +2891,20 @@ async def page_post_proposal_response(request):
     return _json({"ok": True}, cors=True)
 
 
+def _enrollment_page_payload(entry):
+    out = dict(entry["payload"])
+    out["answered"] = entry["response"] is not None
+    # consequence only: enrollment ceremonies never coalesce
+    # (code + fingerprint confirmation are the identity), so
+    # no dedupe key is minted for them.
+    out["identity"] = {
+        "dedupe_key": None, "ask_count": 1,
+        "last_asked_at": None, "coalesced_into": None,
+        "consequence": _enrollment_consequence(entry["payload"]),
+    }
+    return out
+
+
 async def page_get_enrollment(request):
     gate = _page_gate(request)
     if gate:
@@ -2226,9 +2912,7 @@ async def page_get_enrollment(request):
     entry = _enrollments.get(request.path_params["enrollment_id"])
     if entry is None:
         return _err("enrollment not found or expired", 404, cors=True)
-    out = dict(entry["payload"])
-    out["answered"] = entry["response"] is not None
-    return _json(out, cors=True)
+    return _json(_enrollment_page_payload(entry), cors=True)
 
 
 async def page_get_enrollment_by_code(request):
@@ -2245,9 +2929,8 @@ async def page_get_enrollment_by_code(request):
     for entry in _enrollments.values():
         if hmac.compare_digest(
                 str(entry["payload"].get("code_hash", "")), code_hash):
-            out = dict(entry["payload"])
-            out["answered"] = entry["response"] is not None
-            return _json(out, cors=True)
+            return _json(_enrollment_page_payload(entry),
+                         cors=True)
     return _err("no open enrollment for that code", 404, cors=True)
 
 

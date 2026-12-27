@@ -26,7 +26,21 @@ def _summary(intent):
         "max_concurrent", "ttl_seconds", "intent_ttl_seconds",
         "public_key", "queue_state", "queue_position", "blocked",
         "blocked_reason", "blocked_by", "admitted_via",
-        "queue_expires_at")}
+        "queue_expires_at", "ask_count", "last_asked_at")}
+
+
+def _propose_note(intent):
+    note = ("queued silently for laptop pickup; oz is notified "
+            "only when the signable proposal posts (phone + "
+            "deck). poll local_proposal_status.")
+    if (intent.get("ask_count") or 1) > 1:
+        # identical pending intent coalesced (dec 26 2026):
+        # say so, so the caller waits on the existing ask
+        # instead of re-asking on a timer.
+        note = ("identical intent already pending; returned "
+                "the existing intent (asked %d times), no "
+                "duplicate queued. " % intent["ask_count"]) + note
+    return note
 
 
 def build(store=None):
@@ -84,10 +98,7 @@ def build(store=None):
         out = {"ok": True}
         out.update(_summary(intent))
         out["entries"] = intent.get("entries")
-        out["note"] = ("queued silently for laptop pickup; oz "
-                       "is notified only when the signable "
-                       "proposal posts (phone + deck). poll "
-                       "local_proposal_status.")
+        out["note"] = _propose_note(intent)
         return out
 
 
@@ -143,10 +154,7 @@ def build(store=None):
             return {"ok": False, "error": str(exc)}
         out = {"ok": True}
         out.update(_summary(intent))
-        out["note"] = ("queued silently for laptop pickup; oz "
-                       "is notified only when the signable "
-                       "proposal posts (phone + deck). poll "
-                       "local_proposal_status.")
+        out["note"] = _propose_note(intent)
         return out
 
     @mcp.tool(description=(

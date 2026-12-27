@@ -580,7 +580,13 @@ def test_update_proposal_round_trip_unchanged():
         assert r.status_code == 200
         body = r.json()
         assert body.pop("answered") is False
-        assert body == payload  # mailbox passes it through unchanged
+        identity = body.pop("identity")
+        assert set(identity["consequence"]) == {
+            "yes", "no", "expiry", "scope", "line"}
+        # mailbox passes it through unchanged apart from
+        # the relay-owned identity/consequence block
+        # (dec 26 2026)
+        assert body == payload
         # approval answer kind is unchanged at the relay; the signed
         # update kind inside the message is the agent's to verify.
         msg = {"kind": "approval", "request_id": rid,
@@ -728,7 +734,13 @@ def test_exec_proposal_round_trip_unchanged():
         assert r.status_code == 200
         body = r.json()
         assert body.pop("answered") is False
-        assert body == payload  # mailbox passes it through unchanged
+        identity = body.pop("identity")
+        assert set(identity["consequence"]) == {
+            "yes", "no", "expiry", "scope", "line"}
+        # mailbox passes it through unchanged apart from
+        # the relay-owned identity/consequence block
+        # (dec 26 2026)
+        assert body == payload
         # approval carries the exec object as its echo; answer kind
         # stays approval/denial at the relay, agent verifies inside.
         msg = {"kind": "approval", "request_id": rid,
@@ -1023,7 +1035,13 @@ def test_ssh_proposal_round_trip_unchanged():
         assert r.status_code == 200
         body = r.json()
         assert body.pop("answered") is False
-        assert body == payload  # mailbox passes it through unchanged
+        identity = body.pop("identity")
+        assert set(identity["consequence"]) == {
+            "yes", "no", "expiry", "scope", "line"}
+        # mailbox passes it through unchanged apart from
+        # the relay-owned identity/consequence block
+        # (dec 26 2026)
+        assert body == payload
         # approval carries the ssh object as its echo; answer kind
         # stays approval/denial at the relay.
         msg = {"kind": "approval", "request_id": rid,

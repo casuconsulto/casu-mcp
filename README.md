@@ -85,7 +85,12 @@ relay and card-bus contracts, deployment history — is preserved in
   signable at a time; an ssh proposal held by the live-grant cap
   sits blocked-on-cap) and only the signable one notifies; the
   author can passkey-sign a cap override from the approval page's
-  queue view to admit one queued proposal past the cap.
+  queue view to admit one queued proposal past the cap. identical
+  pending proposals/intents coalesce onto one card (dedupe key +
+  ask count; duplicates get the primary's resolution as a notice,
+  never a reused grant), and every card carries a plain-words
+  consequence line (yes / no / expiry / scope) generated from its
+  kind's template.
 
 ## how it works
 
