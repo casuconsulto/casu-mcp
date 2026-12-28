@@ -73,8 +73,8 @@ def test_surface_no_delete():
                      "player_playlist_remove", "player_play_track",
                      "player_queue", "player_control", "player_ask",
                      "player_view", "player_view_close",
-                     "player_result", "hub_update", "hub_reload", "hub_config_set",
-                     "hub_diagnostics"]
+                     "player_result", "hub_update", "module_update",
+                     "hub_reload", "hub_config_set", "hub_diagnostics"]
 
 
 def test_search_and_playlist_resolve():
@@ -443,6 +443,144 @@ def test_hub_update_shape_and_result(monkeypatch):
     assert out["action"] == "update" and out["phase"] == "applying"
     assert out["detail"] == "restarting into build 99"
     assert "restarting" in out["note"]
+
+
+def test_module_update_shape_and_result(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    detail = ("applied la.playa, pet; daemon/shell also "
+              "changed upstream (not applied)")
+    result = dict(APPROVED, action="module-update", detail=detail)
+    fake = FakeClient(result=result)
+    mcp = player.build(client=fake, library=fake_library)
+    out = _call(mcp, "module_update",
+                {"reason": "pet fix shipped",
+                 "modules": ["la.playa", "pet"]})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][1] == "/command"
+    assert posts[0][2] == {"cmd": "__hub",
+                           "action": "module-update",
+                           "reason": "pet fix shipped",
+                           "modules": ["la.playa", "pet"],
+                           "target": "desktop"}
+    assert posts[0][3] == {"authorization": "Bearer test-key"}
+    assert out["decision"] == "yes" and out["executed"] is True
+    assert out["action"] == "module-update"
+    assert out["detail"] == detail
+    # detail is the note; no restart follows a module update
+    assert out["note"] == detail
+    assert "restarting" not in out["note"]
+
+
+def test_module_update_omits_modules_when_unset_or_empty(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    result = dict(APPROVED, action="module-update",
+                  detail="applied pet")
+    fake = FakeClient(result=result)
+    mcp = player.build(client=fake, library=fake_library)
+    _call(mcp, "module_update", {})
+    _call(mcp, "module_update", {"modules": []})
+    _call(mcp, "module_update", {"reason": "all changed"})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert [c[2] for c in posts] == [
+        {"cmd": "__hub", "action": "module-update",
+         "target": "desktop"},
+        {"cmd": "__hub", "action": "module-update",
+         "target": "desktop"},
+        {"cmd": "__hub", "action": "module-update",
+         "reason": "all changed", "target": "desktop"},
+    ]
+
+
+def test_module_update_dedupes_preserving_order(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    fake = FakeClient(result=dict(APPROVED,
+                                  action="module-update",
+                                  detail="applied"))
+    mcp = player.build(client=fake, library=fake_library)
+    # edge-valid ids ride along: single char, 64 chars, ._- inside
+    _call(mcp, "module_update",
+          {"modules": ["pet", "la.playa", "pet", "a",
+                       "la.playa-2_x", "a" * 64, "la.playa"]})
+    posts = [c for c in fake.calls if c[0] == "POST"]
+    assert posts[0][2]["modules"] == [
+        "pet", "la.playa", "a", "la.playa-2_x", "a" * 64]
+
+
+def test_module_update_validation_refuses_without_posting(monkeypatch):
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    fake = FakeClient()
+    mcp = player.build(client=fake, library=fake_library)
+    bad = [
+        ["La.Playa"],            # uppercase
+        ["-pet"],                # must start [a-z0-9]
+        [".pet"],
+        ["_pet"],
+        [""],                    # empty id
+        ["pet module"],          # space
+        ["pet/mod"],             # slash
+        ["a" * 65],              # over 64 chars
+        [123],                   # non-string
+        [None],
+        [["pet"]],               # nested list
+        ["pet", "Bad Id"],       # one bad id poisons the list
+        ["m%d" % i for i in range(33)],  # over 32 ids
+    ]
+    for modules in bad:
+        out = _call(mcp, "module_update", {"modules": modules})
+        assert out["ok"] is False, modules
+        assert "modules" in out["error"], modules
+    # nothing posted, nothing polled, for any refusal
+    assert fake.calls == []
+
+
+def test_module_update_bus_card_class(monkeypatch):
+    # the parallel bus card must carry the daemon approval
+    # class module.update (not hub.update / bare lifecycle),
+    # or policy.module.update lookup misses bus-side.
+    monkeypatch.setenv("PLAYER_COMMAND_KEY", "test-key")
+    published = []
+    monkeypatch.setattr(
+        player.card_bus, "publish_card",
+        lambda card, origin=None: published.append((card, origin)))
+    fake = FakeClient(result=dict(APPROVED,
+                                  action="module-update",
+                                  detail="applied pet"))
+    mcp = player.build(client=fake, library=fake_library)
+    _call(mcp, "module_update",
+          {"reason": "pet fix", "modules": ["pet"]})
+    assert len(published) == 1
+    card, origin = published[0]
+    assert origin == "casu-mcp"
+    assert card["class"] == "module.update"
+    assert card["classes"] == ["module.update", "hub.lifecycle",
+                               "hub"]
+
+
+def test_module_update_description_policy_accurate():
+    mcp = player.build(client=FakeClient(), library=fake_library)
+
+    async def go():
+        async with Client(mcp) as c:
+            return {t.name: t.description
+                    for t in await c.list_tools()}
+
+    desc = run(go())["module_update"]
+    # module-only scope, no shell drag, no restart
+    assert "module components only" in desc
+    assert "daemon and shell are untouched" in desc
+    assert "nothing restarts" in desc
+    assert "whole zip/snapshot" in desc
+    assert "named modules only" in desc
+    assert "all changed modules" in desc
+    # approval: module.update class, default ask, policy can
+    # move it -- never hub lifecycle's always-asks claim, and
+    # never a veto default
+    assert "module.update" in desc
+    assert "default ask" in desc
+    assert "policy.module.update" in desc
+    assert "always asks" not in desc
+    assert "veto:" not in desc
+    assert "default veto" not in desc
 
 
 def test_hub_reload_veto_and_reason_cap(monkeypatch):

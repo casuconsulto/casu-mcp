@@ -60,7 +60,17 @@ when the shell reports done, carrying action/detail (phase=
 "applying" for an update staged and restarting). Oz never
 touches the tray. Distinct from the manifest watcher, which
 only swaps presentation on file change and never triggers
-lifecycle.
+lifecycle. module_update (oz dec 26-28 2026: a module update
+never drags the shell) posts __hub {action: "module-update",
+reason?, modules?} target=desktop: the plan is restricted to
+module components only -- daemon/shell untouched, no restart,
+never the whole zip/snapshot -- and modules, when given,
+scopes it to the named modules (omitted = all changed
+modules). Its approval class is module.update, default ask;
+unlike hub lifecycle, an explicit policy.module.update can
+move it (veto/auto). The result detail names the modules
+applied and notes when daemon/shell also changed upstream
+(not applied by this tool).
 
 Remote diagnostics (oz dec 16 2026 00:28): hub_diagnostics
 posts __diagnostics {log_lines, audit_limit, errors_only}
@@ -79,6 +89,7 @@ healthy or error-free.
 """
 import asyncio
 import os
+import re
 import time
 from typing import Literal, Optional
 
@@ -318,9 +329,20 @@ def build(client=None, library=None):
                 return
             if cmd == "__hub":
                 action = body.get("action")
-                classes = ["hub.%s" % action, "hub.lifecycle",
-                           "hub"] if action in ("update", "reload") \
-                    else ["hub.lifecycle", "hub"]
+                if action == "module-update":
+                    # daemon approval class is module.update
+                    # (default ask; policy.module.update can
+                    # move it), not hub.update -- the primary
+                    # class must name it or bus policy lookup /
+                    # class verification misses. hub.lifecycle
+                    # stays as the signing hierarchy.
+                    classes = ["module.update", "hub.lifecycle",
+                               "hub"]
+                elif action in ("update", "reload"):
+                    classes = ["hub.%s" % action, "hub.lifecycle",
+                               "hub"]
+                else:
+                    classes = ["hub.lifecycle", "hub"]
                 title = "mcp request: hub-%s" % action
             else:
                 classes = BUS_CLASSES.get(
@@ -472,6 +494,12 @@ def build(client=None, library=None):
                     "build; give it a few seconds, then verify "
                     "(e.g. hub_reload or player_now) instead "
                     "of re-triggering update.")
+        elif merged.get("action") == "module-update":
+            # detail names the modules applied and notes any
+            # daemon/shell change left unapplied; no restart
+            # follows a module-only update.
+            merged["note"] = (
+                merged.get("detail") or "module update done.")
         elif merged["other_kind"] == "yes-and":
             merged["note"] = ("approved with an addition — read "
                               "text and do that too.")
@@ -784,8 +812,10 @@ def build(client=None, library=None):
         return _pending(merged, remaining)
 
     # -- hub lifecycle (oz dec 15 2026 ~17:07) -------------------
-    # explicit mcp-triggered update/reload in place. always
-    # approval-gated daemon-side; result carries detail.
+    # explicit mcp-triggered update/reload in place. hub
+    # lifecycle always approval-gated daemon-side; module_update
+    # is class module.update (default ask, policy can move it).
+    # result carries detail.
     HUB_NOTE = (
         "An approval card appears on oz's machine (yes / no / "
         "other) -- lifecycle always asks; approval auto mode "
@@ -800,11 +830,72 @@ def build(client=None, library=None):
         "Only on oz's ask or when he has authorized shipping "
         "a build onto his machine.")
 
-    async def _hub(action, reason, wait_secs, settings=None):
+    # module_update approval note: NOT HUB_NOTE. HUB_NOTE says
+    # lifecycle always asks and auto never applies -- true for
+    # hub.update/hub.reload, false here: class module.update
+    # defaults to ask, and an explicit policy.module.update can
+    # move it to veto/auto.
+    MODULE_UPDATE_NOTE = (
+        "Approval card class module.update on oz's machine "
+        "(yes / no / other): default ask -- unlike hub "
+        "lifecycle, an explicit policy.module.update can move "
+        "it (veto or auto), so no card may appear if oz has "
+        "set that policy. This tool waits (chunked ~100s per "
+        "request; decision='pending' + poll=true means keep "
+        "waiting with player_result(id)) and returns "
+        "decision/other_kind/text/executed plus action/detail. "
+        "A veto is a normal result -- read the other text and "
+        "adjust. reason (<=500 chars) is shown on the card; "
+        "say why. wait_secs default 600, clamped 30-900 "
+        "(approval + download can take minutes). Only on oz's "
+        "ask or when he has authorized shipping a build onto "
+        "his machine.")
+
+    _MODULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+    def _validate_modules(modules):
+        """module_update modules arg -> (cleaned, error).
+
+        cleaned is None for omitted/empty (= all changed
+        modules, key left off the payload) or the deduped id
+        list preserving order. On error cleaned is None and
+        error names the refusal; the caller posts nothing."""
+        if modules is None:
+            return None, None
+        if not isinstance(modules, list):
+            return None, ("modules must be a list of module id "
+                          "strings (got %s)"
+                          % type(modules).__name__)
+        if not modules:
+            return None, None
+        if len(modules) > 32:
+            return None, ("modules: at most 32 module ids "
+                          "(got %d)" % len(modules))
+        cleaned = []
+        for i, module_id in enumerate(modules):
+            if not isinstance(module_id, str):
+                return None, ("modules[%d] must be a string "
+                              "module id (got %s)"
+                              % (i, type(module_id).__name__))
+            if len(module_id) > 64 \
+                    or not _MODULE_ID_RE.match(module_id):
+                return None, ("modules[%d] is not a valid "
+                              "module id: %r (want "
+                              "^[a-z0-9][a-z0-9._-]*$, "
+                              "<=64 chars)"
+                              % (i, module_id[:80]))
+            if module_id not in cleaned:
+                cleaned.append(module_id)
+        return cleaned, None
+
+    async def _hub(action, reason, wait_secs, settings=None,
+                   modules=None):
         payload = {"cmd": "__hub", "action": action,
                    "target": "desktop"}
         if settings is not None:
             payload["settings"] = settings
+        if modules:
+            payload["modules"] = modules
         if reason:
             payload["reason"] = str(reason)[:500]
         wait = min(900.0, max(30.0, float(wait_secs)))
@@ -823,6 +914,31 @@ def build(client=None, library=None):
     async def hub_update(reason: Optional[str] = None,
                          wait_secs: float = 600) -> dict:
         return await _hub("update", reason, wait_secs)
+
+    @mcp.tool(description=(
+        "Update casu-deck modules on oz's machine in place -- "
+        "module components only: the plan is restricted to "
+        "changed module components, daemon and shell are "
+        "untouched, nothing restarts, and it never pulls the "
+        "whole zip/snapshot. Use this to pull a module fix; "
+        "hub_update is all tiers and a module update must "
+        "never drag the shell. modules (optional, 1-32 ids "
+        "matching ^[a-z0-9][a-z0-9._-]*$, <=64 chars each) "
+        "scopes the update to the named modules only; omit "
+        "it (or pass []) to update all changed modules. "
+        "Invalid modules are refused here, nothing posts. "
+        "Result detail names the modules applied and notes "
+        "when daemon/shell also changed upstream -- those "
+        "are not applied by this tool. "
+        + MODULE_UPDATE_NOTE))
+    async def module_update(reason: Optional[str] = None,
+                            modules: Optional[list] = None,
+                            wait_secs: float = 600) -> dict:
+        cleaned, error = _validate_modules(modules)
+        if error is not None:
+            return {"ok": False, "error": error}
+        return await _hub("module-update", reason, wait_secs,
+                          modules=cleaned)
 
     @mcp.tool(description=(
         "Reload casu-deck on oz's machine in place without "
