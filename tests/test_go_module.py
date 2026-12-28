@@ -117,3 +117,30 @@ def test_create_validation_refuses_named():
         assert '"ok": false' in _text(result) or \
             "'ok': False" in _text(result)
     assert fake.calls == []  # refused before upstream
+
+
+def test_tools_pin_vendored_operations_manifest():
+    # declare-once: casu src/go-operations.js is the source,
+    # go.manifest.json its generated vendored copy. tool names,
+    # descriptions, and input properties must match it exactly.
+    import json
+    from pathlib import Path
+    manifest = json.loads((Path(__file__).parent.parent
+                           / "casu_mcp/modules/go.manifest.json")
+                          .read_text())
+    mcp = go.build(client=FakeClient())
+
+    async def main():
+        async with Client(mcp) as c:
+            return await c.list_tools()
+
+    tools = {t.name: t for t in run(main())}
+    assert [t["name"] for t in manifest["mcp_tools"]] == EXPECTED
+    for declared in manifest["mcp_tools"]:
+        tool = tools[declared["name"]]
+        assert tool.description == declared["description"]
+        assert set(tool.inputSchema["properties"]) == set(
+            declared["inputSchema"]["properties"])
+        for key, spec in declared["inputSchema"]["properties"].items():
+            assert tool.inputSchema["properties"][key][
+                "description"] == spec["description"]
