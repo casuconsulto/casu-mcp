@@ -177,6 +177,11 @@ copies = [
     ("TASKS_BRIDGE_TOKEN", "/home/ubuntu/tasks/.env", "TASKS_BRIDGE_TOKEN"),
     ("TASKS_READ_TOKEN", "/home/ubuntu/tasks/.env", "TASKS_READ_TOKEN"),
     ("CADS_WRITE_TOKEN", "/home/ubuntu/cads/.env", "CADS_WRITE_TOKEN"),
+    # go agent token (dec 28, go mcp surface): twin is GO_AGENT_TOKEN
+    # in the go canonical service .env on this box; scope enforced
+    # service-side (create + list-redacted). GO_API_BASE preserved
+    # below; module default is the public api surface.
+    ("GO_AGENT_TOKEN", "/home/ubuntu/go/.env", "GO_AGENT_TOKEN"),
 ]
 for name, src, key in copies:
     value = parse_env(src).get(key, "")
@@ -220,6 +225,13 @@ for name, src, key in copies:
 # on the VM and installed blind by the step above (incoming file
 # folded in below, then deleted); preserved across deploys after
 # that, never printed. No pull/fill tool exists by design.
+# FETCH_API_BASE/FETCH_INSTANCES/FETCH_INSTANCE_NAME/FETCH_TOKEN
+# (dec 28, delegate-fetch mcp surface): fetch module upstream
+# instance(s); default module-side is this box loopback :47835,
+# unreachable until a delegate-fetch instance is installed here
+# (slice 3) or these point at a reachable tailnet instance.
+# FETCH_TOKEN only if the instance config sets one (tailnet
+# presence is the auth model); preserved, never printed.
 # BOWNSER_API_BASE: api-host base shared by bouncer + tacitus
 # modules (default https://api.casuconsulto.click/bownser).
 # MCP_PASSCODE_HASH: legacy shared passcode hash (seeded Dec 11 from
@@ -243,7 +255,9 @@ preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "TRACKIST_API_BASE",
             "TRACKIST_PROJECTS_AGENT_TOKEN",
             "TRACKIST_PROJECTS_API_BASE",
-            "VAULT_AGENT_TOKEN", "VAULT_API_BASE"]
+            "VAULT_AGENT_TOKEN", "VAULT_API_BASE",
+            "FETCH_API_BASE", "FETCH_INSTANCES",
+            "FETCH_INSTANCE_NAME", "FETCH_TOKEN", "GO_API_BASE"]
 # elicit rename (Dec 22): carry RATIFY_* values to ELICIT_* blind;
 # an already-set ELICIT_* wins (post-flip deploys). Old names are
 # dropped below, not passed through.

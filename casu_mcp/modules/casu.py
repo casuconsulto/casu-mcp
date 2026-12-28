@@ -18,7 +18,7 @@ proxy-first): casu_mcp_list is the map, casu_tools(endpoint)
 returns that module's real tool descriptions + schemas,
 casu_call(endpoint, tool, args) forwards in-process — all
 gated by the caller's tier allowlist (oauth.scope_endpoints:
-narrow casu+wiki, operator 14 endpoints, full all 20).
+narrow casu+wiki, operator 15 endpoints, full all 22).
 casu_spec_new is deliberately excluded: scaffold writes to the
 specs repo and the box has no specs checkout or push
 credentials. Answers and done in elicit are oz's — no
@@ -56,8 +56,8 @@ _CHAIN = ("Chaining: casu_mcp_list is the map of endpoints, "
           "(endpoint, tool, args) calls one. Descriptions "
           "come from casu_tools — never guess a tool name or "
           "its args. Reachable endpoints follow your grant "
-          "tier (narrow: casu+wiki; operator: 14 endpoints, "
-          "no bouncer/discord/local/vault/cads/substack; full: all). ")
+          "tier (narrow: casu+wiki; operator: 15 endpoints, "
+          "no bouncer/discord/local/vault/cads/substack/go; full: all). ")
 
 
 class _OperatorGate(Middleware):

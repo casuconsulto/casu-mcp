@@ -60,6 +60,16 @@ relay and card-bus contracts, deployment history — is preserved in
   - `/vault` — secret requests the author fills via a one-time link,
     sealed to the recipient key; metadata only — no pull/fill tool,
     secrets never enter chat
+  - `/fetch` — delegate-fetch scoped public acquire:
+    fetch_submit/fetch_status/fetch_result over kind adapters
+    (youtube-transcript, article-text, media) + delegate_list
+    instance enumeration (presence probed, wall/breaker state).
+    oz-origin, no per-job approval — adapter schema is the scope.
+    upstream instance configurable (FETCH_API_BASE/FETCH_INSTANCES);
+    unreachable instances report present=false, never faked
+  - `/go` — link minifier: create (id + slug forms), list
+    redacted (targets never returned), doctor; full grant
+    only, disable/delete are oz-session only
   - `/local` — proposing commands for the author's laptop, which the
     laptop claims and the author approves by passkey — this service
     issues nothing by itself
@@ -67,7 +77,7 @@ relay and card-bus contracts, deployment history — is preserved in
   server (dynamic client registration, pkce, rotating refresh
   tokens), so an mcp client registers itself and the author only
   consents in a browser. consent picks the grant tier — casu + wiki only, casu only,
-  operator (14 endpoints; no bouncer/discord/local/vault/cads/substack),
+  operator (15 endpoints; no bouncer/discord/local/vault/cads/substack/go),
   or everything — plus a customizable refresh duration (1h/24h/
   7d/30d). a downscoped token opens only its tier's endpoints
   (403 elsewhere); that is the foreign-agent door. `/casu` also

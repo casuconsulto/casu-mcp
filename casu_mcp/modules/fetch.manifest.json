@@ -1,0 +1,201 @@
+{
+  "service": "delegate-fetch",
+  "surface": "fetch",
+  "origin": "oz",
+  "kinds": {
+    "article-text": {
+      "description": "public article/post page as readable text",
+      "payload": {
+        "url": {
+          "type": "str",
+          "required": true
+        },
+        "max_bytes": {
+          "type": "int",
+          "required": false
+        }
+      }
+    },
+    "media": {
+      "description": "public media download: url + format auto|video|audio|image|text",
+      "payload": {
+        "url": {
+          "type": "str",
+          "required": true
+        },
+        "format": {
+          "type": "str",
+          "required": false,
+          "default": "auto",
+          "enum": [
+            "auto",
+            "video",
+            "audio",
+            "image",
+            "text"
+          ]
+        },
+        "max_bytes": {
+          "type": "int",
+          "required": false
+        }
+      }
+    },
+    "youtube-transcript": {
+      "description": "youtube captions as md/txt/srt/vtt/json text",
+      "payload": {
+        "url": {
+          "type": "str",
+          "required": true
+        },
+        "format": {
+          "type": "str",
+          "required": false,
+          "default": "md",
+          "enum": [
+            "md",
+            "txt",
+            "srt",
+            "vtt",
+            "json"
+          ]
+        },
+        "lang": {
+          "type": "str",
+          "required": false,
+          "default": "en"
+        }
+      }
+    }
+  },
+  "operations": [
+    {
+      "name": "fetch_submit",
+      "description": "Submit a delegate-fetch job: scoped public acquire through a kind adapter, routed by the instance fleet (a source walling one machine's egress re-delegates to another; residential first for youtube-transcript). kind is one of youtube-transcript {url, format? md|txt|srt|vtt|json, lang?}, article-text {url, max_bytes?}, media {url, format? auto|video|audio|image|text, max_bytes?} \u2014 payload fields exactly as listed, unknown fields refuse; there is no arbitrary-url kind and no credentials ever. MCP submits are oz-origin. Returns the job view with job_id immediately (async); wait with fetch_status wait_secs, read the artifact with fetch_result. instance optionally names a configured instance to submit through (default: first configured; the job lives there even when another instance fetches it). idempotency_key: same key + same payload returns the recorded job instead of a second fetch. Submit is rate-capped 10/min in this module.",
+      "params": [
+        {
+          "name": "kind",
+          "type": "str",
+          "required": true
+        },
+        {
+          "name": "payload",
+          "type": "dict",
+          "required": true
+        },
+        {
+          "name": "instance",
+          "type": "str",
+          "required": false
+        },
+        {
+          "name": "idempotency_key",
+          "type": "str",
+          "required": false
+        }
+      ],
+      "surfaces": {
+        "mcp": {
+          "endpoint": "/fetch",
+          "tool": "fetch_submit"
+        },
+        "api": {
+          "method": "POST",
+          "path": "/jobs"
+        },
+        "cli": {
+          "verb": "casu fetch submit"
+        }
+      }
+    },
+    {
+      "name": "fetch_status",
+      "description": "Job status by job_id: status (queued|running|done|failed|cancelled), kind, attempts, visited instance chain, fetched_by, failure_class (wall|permanent|transient) + error when failed, result artifact metadata when done. wait_secs (0-100) subscribes to the instance event stream and waits that long for a terminal state, returning the latest view either way \u2014 call again to keep waiting. instance must match where fetch_submit sent the job when it was not the default.",
+      "params": [
+        {
+          "name": "job_id",
+          "type": "str",
+          "required": true
+        },
+        {
+          "name": "instance",
+          "type": "str",
+          "required": false
+        },
+        {
+          "name": "wait_secs",
+          "type": "int",
+          "required": false,
+          "default": 0
+        }
+      ],
+      "surfaces": {
+        "mcp": {
+          "endpoint": "/fetch",
+          "tool": "fetch_status"
+        },
+        "api": {
+          "method": "GET",
+          "path": "/jobs/{job_id}",
+          "subscribe": "/jobs/{job_id}/events"
+        },
+        "cli": {
+          "verb": "casu fetch status"
+        }
+      }
+    },
+    {
+      "name": "fetch_result",
+      "description": "Result of a finished job: result data plus artifact metadata (name, bytes, sha256, content_type). A text artifact up to 64KiB is inlined as artifact_text after sha256 verification against the instance's metadata; larger or binary artifacts (media downloads) are not inlined \u2014 metadata + sha256 only, bytes stay in the instance result store. artifact optionally names which artifact to inline (default: primary). A job not done yet returns its status view with done=false; a failed job returns failure_class + error named. instance must match the submitting instance when not default.",
+      "params": [
+        {
+          "name": "job_id",
+          "type": "str",
+          "required": true
+        },
+        {
+          "name": "instance",
+          "type": "str",
+          "required": false
+        },
+        {
+          "name": "artifact",
+          "type": "str",
+          "required": false
+        }
+      ],
+      "surfaces": {
+        "mcp": {
+          "endpoint": "/fetch",
+          "tool": "fetch_result"
+        },
+        "api": {
+          "method": "GET",
+          "path": "/jobs/{job_id}",
+          "artifact": "/jobs/{job_id}/artifacts/{name}"
+        },
+        "cli": {
+          "verb": "casu fetch result"
+        }
+      }
+    },
+    {
+      "name": "delegate_list",
+      "description": "Enumerate configured delegate-fetch instances: name, base url, presence (probed live via /capabilities), version + protocol_version, advertised kinds with adapter versions/caps/availability, peer names, and wall/breaker state per source where the instance reports it. An unreachable instance is present=false with the probe error named \u2014 presence is measured, never assumed. Read-only.",
+      "params": [],
+      "surfaces": {
+        "mcp": {
+          "endpoint": "/fetch",
+          "tool": "delegate_list"
+        },
+        "api": {
+          "method": "GET",
+          "path": "/capabilities"
+        },
+        "cli": {
+          "verb": "casu fetch list"
+        }
+      }
+    }
+  ]
+}

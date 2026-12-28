@@ -64,16 +64,17 @@ OPERATOR_SCOPE = "mcp:operator"
 # Every property endpoint on this server (app.PROPERTIES keys;
 # a chassis test pins the two lists equal).
 ALL_ENDPOINTS = (
-    "blog", "bouncer", "cads", "casu", "dashboard", "discord",
-    "elicit", "gigglebitch", "kinesys", "local", "player",
+    "blog", "bouncer", "cads", "casu", "dashboard", "discord", "fetch",
+    "elicit", "gigglebitch", "go", "kinesys", "local", "player",
     "pond", "ransom", "substack", "tacitus", "tasks",
     "trackist", "up",
     "vault", "wiki")
 # Operator tier (dec 23, oz approved proxy chaining with tier
 # allowlists): everything except the surfaces that send as oz,
-# touch his laptop/secrets, or carry recovery check-ins.
+# touch his laptop/secrets, carry recovery check-ins, or mint
+# public redirects under his domain (go, dec 28: full grant only).
 OPERATOR_ENDPOINTS = (
-    "blog", "casu", "dashboard", "elicit", "gigglebitch",
+    "blog", "casu", "dashboard", "elicit", "fetch", "gigglebitch",
     "kinesys", "player", "pond", "ransom", "tacitus", "tasks",
     "trackist", "up", "wiki")
 GRANT_SCOPES = ("mcp:casu mcp:wiki", "mcp:casu",
@@ -276,7 +277,7 @@ def scope_endpoints(scope):
     """Endpoint names a granted scope reaches (proxy allowlist
     and endpoint enforcement share this one map).
 
-    Bare "mcp" = all 20. "mcp:operator" = OPERATOR_ENDPOINTS.
+    Bare "mcp" = all 22. "mcp:operator" = OPERATOR_ENDPOINTS.
     "mcp:<property>" parts name endpoints directly. Anything
     else (incl. no scope) reaches nothing — fail closed.
     """
@@ -660,8 +661,8 @@ _GRANT_LABELS = (
     (OPERATOR_SCOPE,
      "operator — casu chaining to tasks, elicit, dashboard, "
      "player, trackist, tacitus, blog, up, pond, kinesys, "
-     "ransom, gigglebitch, wiki; no bouncer/discord/local/"
-     "vault/cads/substack"),
+     "ransom, gigglebitch, fetch, wiki; no bouncer/discord/local/"
+     "vault/cads/substack/go"),
     (SCOPE, "everything — all property endpoints, incl. cads, "
             "discord admin, local proposals, bouncer send"),
 )

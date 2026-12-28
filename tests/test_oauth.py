@@ -389,17 +389,17 @@ def test_operator_scope_tier_endpoints():
     assert not oauth.scope_is_operator("mcp:casu mcp:wiki")
     for name in ("casu", "wiki", "tasks", "elicit", "dashboard",
                  "player", "trackist", "tacitus", "blog", "up",
-                 "pond", "kinesys", "ransom", "gigglebitch"):
+                 "pond", "kinesys", "ransom", "gigglebitch", "fetch"):
         assert name in eps, name
         assert oauth.scope_allows_path("mcp:operator", "/" + name)
     for name in ("bouncer", "discord", "local", "vault", "cads",
-                 "substack"):
+                 "substack", "go"):
         assert name not in eps, name
         assert not oauth.scope_allows_path(
             "mcp:operator", "/" + name)
     assert oauth.scope_endpoints("mcp") == list(
         oauth.ALL_ENDPOINTS)
-    assert len(oauth.ALL_ENDPOINTS) == 20
+    assert len(oauth.ALL_ENDPOINTS) == 22
     assert oauth.scope_endpoints("mcp:casu mcp:wiki") == [
         "casu", "wiki"]
     assert oauth.scope_endpoints(None) == []
@@ -412,7 +412,7 @@ def test_operator_grant_consent_and_endpoints(client):
     r = client.get("/authorize", params=authorize_params(
         reg["client_id"], challenge))
     assert 'value="mcp:operator"' in r.text
-    assert "no bouncer/discord/local/vault/cads/substack" in r.text
+    assert "no bouncer/discord/local/vault/cads/substack/go" in r.text
     _, tokens = _grant(client, "mcp:operator")
     assert tokens["scope"] == "mcp:operator"
     auth = dict(ACCEPT,

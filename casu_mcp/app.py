@@ -20,8 +20,8 @@ from starlette.routing import Route
 from . import (approval_ledger, card_bus, deck_cards, local_intents,
                oauth, relay, token_minter)
 from .auth import BearerAuthMiddleware
-from .modules import (blog, bouncer, cads, casu, dashboard, discord,
-                      gigglebitch, kinesys, local, player, pond,
+from .modules import (blog, bouncer, cads, casu, dashboard, discord, fetch,
+                      gigglebitch, go, kinesys, local, player, pond,
                       elicit, ransom, substack, tacitus, tasks, trackist, up,
                       vault, wiki)
 
@@ -50,6 +50,8 @@ PROPERTIES = {
     "trackist": trackist.build,
     "vault": vault.build,
     "substack": substack.build,
+    "fetch": fetch.build,
+    "go": go.build,
 }
 
 LANDING = """<!doctype html>
@@ -105,6 +107,8 @@ patch, check, dispatch, history. never delete.</p>
 <p><code>POST /trackist</code> — library search, xrns validate/pattern-read/import-json; pattern proposals land as review tasks, no server grid to overwrite, no server audio render.</p>
 <p><code>POST /vault</code> — secret requests oz fills via a one-time link, sealed to the recipient key. metadata only here: no pull, no fill, secrets never enter chat.</p>
 <p><code>POST /substack</code> — ozmos publication verbs: drafts/posts/stats/subscribers (redacted)/notes/comments/sections/tags; publish + destructive + public writes confirm-gated, rider gate on publish paths. full grant only.</p>
+<p><code>POST /fetch</code> — delegate-fetch: submit scoped public-acquire jobs (youtube-transcript, article-text, media), status/result, delegate instance enumeration. oz-origin; kind adapter schema is the scope.</p>
+<p><code>POST /go</code> — link minifier: create short links (both id + slug forms), list redacted (never targets), doctor. full grant only; disable/delete are oz-session only, not tools.</p>
 <p><code>POST /discord</code> — admin tools for oz's discord servers: channels, roles, messages, threads, invites, moderation, declarative structure apply (dry-run first).</p>
 <p class="mut">more properties register here as modules (
 up-service, kinesys, gigglebitch, retention-pond — all live). each wraps its
