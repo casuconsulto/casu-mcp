@@ -399,7 +399,7 @@ def test_operator_scope_tier_endpoints():
             "mcp:operator", "/" + name)
     assert oauth.scope_endpoints("mcp") == list(
         oauth.ALL_ENDPOINTS)
-    assert len(oauth.ALL_ENDPOINTS) == 22
+    assert len(oauth.ALL_ENDPOINTS) == 23
     assert oauth.scope_endpoints("mcp:casu mcp:wiki") == [
         "casu", "wiki"]
     assert oauth.scope_endpoints(None) == []

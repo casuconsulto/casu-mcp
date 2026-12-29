@@ -41,7 +41,7 @@ class PropertyClient:
         return headers
 
     async def request(self, method, path, *, params=None, json_body=None,
-                      headers=None):
+                      headers=None, data=None):
         """Call the property API; return parsed JSON or an error dict.
 
         Upstream HTTP errors keep their status and body under
@@ -53,6 +53,7 @@ class PropertyClient:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 resp = await client.request(
                     method, url, params=params, json=json_body,
+                    data=data,
                     headers=self._headers(method, headers))
         except httpx.HTTPError as exc:
             return {"ok": False, "status": 0,
@@ -79,3 +80,10 @@ class PropertyClient:
 
     async def patch(self, path, json_body):
         return await self.request("PATCH", path, json_body=json_body)
+
+    async def post_form(self, path, form):
+        """Form-encoded POST (dpaste-dialect create endpoints)."""
+        return await self.request("POST", path, data=form)
+
+    async def delete(self, path):
+        return await self.request("DELETE", path)

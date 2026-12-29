@@ -70,6 +70,10 @@ relay and card-bus contracts, deployment history — is preserved in
   - `/go` — link minifier: create (id + slug forms), list
     redacted (targets never returned), doctor; full grant
     only, disable/delete are oz-session only
+  - `/paste` — pastebin (dpaste dialect): paste_create is the
+    write (url + metadata back, never content);
+    paste_list/disable/delete are operator tier, hidden from
+    and refused to narrow grants
   - `/local` — proposing commands for the author's laptop, which the
     laptop claims and the author approves by passkey — this service
     issues nothing by itself
@@ -77,7 +81,7 @@ relay and card-bus contracts, deployment history — is preserved in
   server (dynamic client registration, pkce, rotating refresh
   tokens), so an mcp client registers itself and the author only
   consents in a browser. consent picks the grant tier — casu + wiki only, casu only,
-  operator (15 endpoints; no bouncer/discord/local/vault/cads/substack/go),
+  operator (16 endpoints; no bouncer/discord/local/vault/cads/substack/go),
   or everything — plus a customizable refresh duration (1h/24h/
   7d/30d). a downscoped token opens only its tier's endpoints
   (403 elsewhere); that is the foreign-agent door. `/casu` also
@@ -180,3 +184,11 @@ mcp clients expect https.
    client, including that no destructive tool sneaks in.
 5. deploy, then verify live: unauthenticated request returns 401,
    tool listing works, one real call succeeds.
+
+## glossary
+
+| term | meaning |
+|---|---|
+| casu | the org's infrastructure/registry tool |
+| registry | the list of projects and their deploy manifests |
+| oz | the maintainer |

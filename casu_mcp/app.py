@@ -21,7 +21,7 @@ from . import (approval_ledger, card_bus, deck_cards, local_intents,
                oauth, relay, token_minter)
 from .auth import BearerAuthMiddleware
 from .modules import (blog, bouncer, cads, casu, dashboard, discord, fetch,
-                      gigglebitch, go, kinesys, local, player, pond,
+                      gigglebitch, go, kinesys, local, paste, player, pond,
                       elicit, ransom, substack, tacitus, tasks, trackist, up,
                       vault, wiki)
 
@@ -52,6 +52,7 @@ PROPERTIES = {
     "substack": substack.build,
     "fetch": fetch.build,
     "go": go.build,
+    "paste": paste.build,
 }
 
 LANDING = """<!doctype html>
@@ -109,6 +110,7 @@ patch, check, dispatch, history. never delete.</p>
 <p><code>POST /substack</code> — ozmos publication verbs: drafts/posts/stats/subscribers (redacted)/notes/comments/sections/tags; publish + destructive + public writes confirm-gated, rider gate on publish paths. full grant only.</p>
 <p><code>POST /fetch</code> — delegate-fetch: submit scoped public-acquire jobs (youtube-transcript, article-text, media), status/result, delegate instance enumeration. oz-origin; kind adapter schema is the scope.</p>
 <p><code>POST /go</code> — link minifier: create short links (both id + slug forms), list redacted (never targets), doctor. full grant only; disable/delete are oz-session only, not tools.</p>
+<p><code>POST /paste</code> — pastebin: create (url + metadata back, never content), list/disable/delete operator tier.</p>
 <p><code>POST /discord</code> — admin tools for oz's discord servers: channels, roles, messages, threads, invites, moderation, declarative structure apply (dry-run first).</p>
 <p class="mut">more properties register here as modules (
 up-service, kinesys, gigglebitch, retention-pond — all live). each wraps its

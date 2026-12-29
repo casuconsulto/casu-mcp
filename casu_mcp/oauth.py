@@ -66,17 +66,19 @@ OPERATOR_SCOPE = "mcp:operator"
 ALL_ENDPOINTS = (
     "blog", "bouncer", "cads", "casu", "dashboard", "discord", "fetch",
     "elicit", "gigglebitch", "go", "kinesys", "local", "player",
-    "pond", "ransom", "substack", "tacitus", "tasks",
+    "paste", "pond", "ransom", "substack", "tacitus", "tasks",
     "trackist", "up",
     "vault", "wiki")
 # Operator tier (dec 23, oz approved proxy chaining with tier
 # allowlists): everything except the surfaces that send as oz,
 # touch his laptop/secrets, carry recovery check-ins, or mint
 # public redirects under his domain (go, dec 28: full grant only).
+# paste is operator-reachable; its manage tools gate per-tool
+# inside the module (narrow mcp:paste grant creates only).
 OPERATOR_ENDPOINTS = (
     "blog", "casu", "dashboard", "elicit", "fetch", "gigglebitch",
-    "kinesys", "player", "pond", "ransom", "tacitus", "tasks",
-    "trackist", "up", "wiki")
+    "kinesys", "paste", "player", "pond", "ransom", "tacitus",
+    "tasks", "trackist", "up", "wiki")
 GRANT_SCOPES = ("mcp:casu mcp:wiki", "mcp:casu",
                 OPERATOR_SCOPE, SCOPE)
 CODE_TTL = 300            # authorization codes: 5 minutes, single-use
@@ -277,7 +279,7 @@ def scope_endpoints(scope):
     """Endpoint names a granted scope reaches (proxy allowlist
     and endpoint enforcement share this one map).
 
-    Bare "mcp" = all 22. "mcp:operator" = OPERATOR_ENDPOINTS.
+    Bare "mcp" = all 23. "mcp:operator" = OPERATOR_ENDPOINTS.
     "mcp:<property>" parts name endpoints directly. Anything
     else (incl. no scope) reaches nothing — fail closed.
     """
