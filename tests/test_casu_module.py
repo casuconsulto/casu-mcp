@@ -12,7 +12,8 @@ EXPECTED = ["casu_check", "casu_status", "casu_doctor",
             "casu_spec_search", "casu_spec_doctor",
             "casu_elicit_list", "casu_elicit_create",
             "casu_elicit_results", "casu_dns_list",
-            "casu_dns_doctor", "casu_rag_search", "casu_mcp_list",
+            "casu_dns_doctor", "casu_rag_search", "docs_search",
+            "docs_read", "casu_mcp_list",
             "casu_triage_box", "casu_triage_services",
             "casu_tools", "casu_call",
             "wiki_search", "wiki_page", "wiki_candidate_list",
@@ -161,8 +162,8 @@ def test_tool_surface_read_mostly():
     assert list_names() == EXPECTED
     assert list_names("mcp:casu mcp:wiki") == EXPECTED
     # full grant: operator tier visible (before mounted wiki)
-    assert list_names("mcp") == EXPECTED[:22] + OPERATOR \
-        + EXPECTED[22:]
+    assert list_names("mcp") == EXPECTED[:24] + OPERATOR \
+        + EXPECTED[24:]
     # no shell, no spec write, no elicit respond/done
     assert not any(w in n for n in EXPECTED + OPERATOR
                    for w in ("shell", "exec", "spec_new",
@@ -384,9 +385,40 @@ def test_proxy_unknown_endpoint_and_tool():
 
 def test_operator_scope_sees_operator_tools():
     names = list_names("mcp:operator")
-    assert names == EXPECTED[:22] + OPERATOR + EXPECTED[22:]
+    assert names == EXPECTED[:24] + OPERATOR + EXPECTED[24:]
     out, fake, _ = call(
         "elicit_close_session", {"session_id": "s-1"},
         scope="mcp:operator")
     assert fake.calls[0][0:2] == ("POST",
                                    "/api/sessions/s-1/close")
+
+def test_docs_search_read_scope_enforced(tmp_path, monkeypatch):
+    import json as _json
+    corpus = tmp_path / "docs-corpus.json"
+    corpus.write_text(_json.dumps({"generated": "2026-12-28",
+        "nodes": [
+            {"id": "docs:chapter", "title": "zqxchapter",
+             "summary": "public chapter", "visibility": "public",
+             "status": "current", "path": "prose/chapter.md",
+             "body": "zqxchapter body"},
+            {"id": "docs:internal/ops", "title": "zqxops",
+             "summary": "internal ops", "visibility": "internal",
+             "status": "current", "path": "prose/internal/ops.md",
+             "body": "zqxops body"}]}))
+    monkeypatch.setenv("DOCS_CORPUS_PATH", str(corpus))
+    out, _, _ = call("docs_search", {"query": "zqxchapter"},
+                     scope="mcp:casu mcp:wiki")
+    assert [r["id"] for r in out["results"]] == ["docs:chapter"]
+    out, _, _ = call("docs_search", {"query": "zqxops"},
+                     scope="mcp:casu mcp:wiki")
+    assert out["total"] == 0 and out["nodes_visible"] == 1
+    out, _, _ = call("docs_read", {"entry_id": "docs:internal/ops"},
+                     scope="mcp:casu mcp:wiki")
+    assert out["ok"] is False  # internal == missing for narrow
+    out, _, _ = call("docs_search", {"query": "zqxops"},
+                     scope="mcp")
+    assert out["total"] == 1
+    out, _, _ = call("docs_read", {"entry_id": "docs:internal/ops"},
+                     scope="mcp")
+    assert "zqxops body" in out["node"]["body"]
+

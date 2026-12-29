@@ -54,6 +54,19 @@ else
   cat /tmp/wiki-corpus.log || true
 fi
 
+
+echo "== site docs corpus snapshot (state/) =="
+# docs_search/docs_read serve docs-site prose chapters (dec 28):
+# snapshot via casu rag collectDocs export, install mode-600 into
+# state/. Visibility enforced at read time by grant scope.
+if bun "$HOME/workspace/casu/scripts/export-docs-corpus.mjs" > /tmp/docs-corpus.json 2>/tmp/docs-corpus.log; then
+  cat /tmp/docs-corpus.log
+  ssh -i "$KEY" "$BOX" 'mkdir -p /home/ubuntu/casu-mcp/state && umask 077 && cat > /home/ubuntu/casu-mcp/state/docs-corpus.json' < /tmp/docs-corpus.json
+else
+  echo "docs corpus build failed; preserving box snapshot if any"
+  cat /tmp/docs-corpus.log || true
+fi
+
 echo "== vault agent token (blind install if present) =="
 # VAULT_AGENT_TOKEN (Dec 23, vault ratified): upstream bearer for the
 # vault module, twin minted by the vault service lane into

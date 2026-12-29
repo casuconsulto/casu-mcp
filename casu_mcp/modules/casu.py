@@ -650,6 +650,83 @@ def build(client=None, fetch=None, tasks_client=None,
                 "note": "rag index vm-local, not exposed yet",
                 "hits": _grep(kb, query) + _grep(specs, query)}
 
+    # site docs (oz 2026-12-28): docs-site/content/prose chapters
+    # snapshotted into state/docs-corpus.json at deploy (casu
+    # scripts/export-docs-corpus.mjs). scope-enforced like wiki:
+    # operator/full grant sees public+internal, narrow/foreign
+    # public only, internal ids answer like missing ones.
+    _docs_cache = {"mtime": None, "doc": None}
+
+    def _docs_visible():
+        path = os.environ.get("DOCS_CORPUS_PATH",
+                              "state/docs-corpus.json")
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return None, None, None
+        if _docs_cache["doc"] is None or _docs_cache["mtime"] != mtime:
+            with open(path, encoding="utf-8") as fh:
+                _docs_cache.update(mtime=mtime, doc=json.load(fh))
+        doc = _docs_cache["doc"]
+        nodes = doc.get("nodes", [])
+        if oauth.scope_is_operator(scope_fn()):
+            return nodes, "operator (public+internal)", doc
+        return ([n for n in nodes
+                 if n.get("visibility") == "public"],
+                "foreign (public docs only)", doc)
+
+    @mcp.tool(description=(
+        "Search site documentation chapters (docs-site prose, "
+        "the operators manual) by terms. Scope-enforced: "
+        "narrow grants see public chapters only, operator "
+        "grants also internal. Returns id, title, summary, "
+        "visibility, path. Read-only."))
+    async def docs_search(query: str, limit: int = 20) -> dict:
+        terms = [t for t in re.split(r"\W+", (query or "").lower())
+                 if t]
+        if not terms:
+            return {"ok": False, "status": 400,
+                    "error": "query required"}
+        nodes, tier, doc = _docs_visible()
+        if nodes is None:
+            return {"ok": False, "error": "docs corpus not "
+                    "installed on this box"}
+        hits = []
+        for n in nodes:
+            hay = " ".join(str(n.get(k) or "") for k in
+                           ("id", "title", "summary", "body")).lower()
+            if all(t in hay for t in terms):
+                hits.append({k: n.get(k) for k in
+                             ("id", "title", "summary",
+                              "visibility", "status", "path")})
+        limit = max(1, min(100, limit))
+        return {"query": query, "search": "site docs chapters",
+                "visibility_tier": tier,
+                "corpus_generated": doc.get("generated"),
+                "nodes_visible": len(nodes),
+                "total": len(hits), "results": hits[:limit]}
+
+    @mcp.tool(description=(
+        "One site documentation chapter in full by id "
+        "(docs:<path> from docs_search). Scope-enforced: "
+        "internal chapters answer exactly like missing ones "
+        "for narrow grants. Read-only."))
+    async def docs_read(entry_id: str) -> dict:
+        if not re.match(r"^docs:[a-z0-9][a-z0-9/_-]*$",
+                        entry_id or ""):
+            return {"ok": False, "status": 400,
+                    "error": "entry_id must be docs:<path> "
+                             "from docs_search"}
+        nodes, tier, doc = _docs_visible()
+        if nodes is None:
+            return {"ok": False, "error": "docs corpus not "
+                    "installed on this box"}
+        for n in nodes:
+            if n.get("id") == entry_id:
+                return {"node": n, "visibility_tier": tier}
+        return {"ok": False, "error": "no such node",
+                "visibility_tier": tier}
+
     @mcp.tool(description=(
         "Enumerate mcp sources: casu-mcp endpoints live on this "
         "server (healthz properties), hosted mcp servers and "
