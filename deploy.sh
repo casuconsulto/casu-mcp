@@ -230,6 +230,10 @@ for name, src, key in copies:
 # instance(s); default module-side is this box loopback :47835,
 # unreachable until a delegate-fetch instance is installed here
 # (slice 3) or these point at a reachable tailnet instance.
+# PASTE_AGENT_TOKEN (dec 28, paste promotion): tacitus
+# create+manage token minted on the box into this .env mode 600;
+# tcpbot's create-only token never lands here. PASTE_API_BASE
+# preserved; module default is paste.casuconsulto.click.
 # FETCH_TOKEN only if the instance config sets one (tailnet
 # presence is the auth model); preserved, never printed.
 # BOWNSER_API_BASE: api-host base shared by bouncer + tacitus
@@ -257,7 +261,8 @@ preserve = ["UPLOAD_TOKEN_SECRET", "POND_MACHINE_TOKEN",
             "TRACKIST_PROJECTS_API_BASE",
             "VAULT_AGENT_TOKEN", "VAULT_API_BASE",
             "FETCH_API_BASE", "FETCH_INSTANCES",
-            "FETCH_INSTANCE_NAME", "FETCH_TOKEN", "GO_API_BASE"]
+            "FETCH_INSTANCE_NAME", "FETCH_TOKEN", "GO_API_BASE",
+            "PASTE_AGENT_TOKEN", "PASTE_API_BASE"]
 # elicit rename (Dec 22): carry RATIFY_* values to ELICIT_* blind;
 # an already-set ELICIT_* wins (post-flip deploys). Old names are
 # dropped below, not passed through.

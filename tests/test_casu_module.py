@@ -5,7 +5,8 @@ from fastmcp import Client
 
 from casu_mcp.modules import casu
 
-EXPECTED = ["casu_check", "casu_status", "casu_doctor", "casu_explain",
+EXPECTED = ["casu_check", "casu_status", "casu_doctor",
+            "casu_estate_modules", "casu_explain",
             "casu_welcome",
             "casu_where", "casu_spec_list", "casu_spec_show",
             "casu_spec_search", "casu_spec_doctor",
@@ -160,8 +161,8 @@ def test_tool_surface_read_mostly():
     assert list_names() == EXPECTED
     assert list_names("mcp:casu mcp:wiki") == EXPECTED
     # full grant: operator tier visible (before mounted wiki)
-    assert list_names("mcp") == EXPECTED[:21] + OPERATOR \
-        + EXPECTED[21:]
+    assert list_names("mcp") == EXPECTED[:22] + OPERATOR \
+        + EXPECTED[22:]
     # no shell, no spec write, no elicit respond/done
     assert not any(w in n for n in EXPECTED + OPERATOR
                    for w in ("shell", "exec", "spec_new",
@@ -383,7 +384,7 @@ def test_proxy_unknown_endpoint_and_tool():
 
 def test_operator_scope_sees_operator_tools():
     names = list_names("mcp:operator")
-    assert names == EXPECTED[:21] + OPERATOR + EXPECTED[21:]
+    assert names == EXPECTED[:22] + OPERATOR + EXPECTED[22:]
     out, fake, _ = call(
         "elicit_close_session", {"session_id": "s-1"},
         scope="mcp:operator")
