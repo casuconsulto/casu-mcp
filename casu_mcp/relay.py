@@ -97,8 +97,12 @@ never re-buzz the phone. Enrollment ceremonies are not
 proposals and do not fit the contract, so they are not
 surfaced. Deck failure never touches the proposal or phone.
 
-Proposal queue + cap override (oz dec 23 2026): proposals queue
-fifo in the agent (max 8 queued + 1 signable); an ssh proposal at
+Proposal queue + cap override (oz dec 23 2026; multiple signable
+dec 30 2026): proposals queue fifo in the agent (queue_max_queued
+queued + up to max_signable signable at once, both default 64,
+bounds 1..256; each signable proposal is its own payload with its
+own request_id/nonce and fans out on its own promotion); an ssh
+proposal at
 the head while the live-grant cap (default 1) is full sits
 blocked-on-cap until a grant ends or oz signs a cap_override
 admitting that one proposal. Relay side, the agent may post a
@@ -114,11 +118,17 @@ push + deck + the ledger pending event (plus
 with no queue_state are signable exactly as before, so the
 current agent is unaffected; unknown fields pass through.
 Queue state contract (approve slice): {node_id, queue:
-{max_live_ssh, live_ssh_grants:[{id,purpose,fingerprint,
-expires_at,user}], signable:{request_id,kind,purpose,expires_at}
-|null, queued:[{request_id,kind,purpose,position,queue_state,
-blocked_reason,blocked_by:{request_id,kind,purpose,expires_at},
-expires_at,fingerprint}], cap_override|null}} -- embedded in a.
+{max_live_ssh, max_signable, live_ssh_grants:[{id,purpose,
+fingerprint,expires_at,user}], signables:[{request_id,kind,
+purpose,expires_at,fingerprint}], signable:{...}|null (compat:
+always the first of signables; an old agent sending only signable
+reads as a one-entry signables list), queued:[{request_id,kind,
+purpose,position,queue_state,blocked_reason,blocked_by:
+{request_id,kind,purpose,expires_at},expires_at,fingerprint}],
+cap_override|null}} -- embedded in a. Served queue entries that
+match a mailbox proposal also carry its relay identity block
+(dedupe_key/ask_count/last_asked_at/coalesced_into/consequence),
+so the queue view keeps the asked-again + consequence wording.
 blocked_by names the actual blocker (oz dec 24: a queued proposal
 must say what it waits on -- the signable proposal ahead of it, or
 the live grant / cooldown holding the cap); sanitizers pass it
@@ -231,10 +241,14 @@ MAX_OVERRIDE_TTL_SECONDS = 4 * 3600 + 5 * 60  # cap_override
 QUEUE_STATES = ("queued", "blocked-on-cap", "admitted")
 # "signable" is accepted as an alias for admitted on the wire.
 SIGNABLE_STATES = ("admitted",)
-MAX_QUEUE_SNAPSHOT = 9      # 8 queued + 1 signable (oz dec 23)
-MAX_LIVE_GRANTS_SNAPSHOT = 8
+MAX_QUEUE_SNAPSHOT = 256    # queued list/positions (queue_max_queued
+                            # bound; oz dec 30 multi-signable)
+MAX_SIGNABLE_SNAPSHOT = 256  # signables list (max_signable bound)
+MAX_LIVE_GRANTS_SNAPSHOT = 256  # max_live_ssh bound
+DEFAULT_MAX_SIGNABLE = 64   # settings default (oz dec 30)
 REVOCATION_TTL = 15 * 60    # agent freshness window is 5 min
-MAX_ENTRIES = 64            # per kind; one node, one pending at a time
+MAX_ENTRIES = 512           # per kind; max_signable + queue_max_queued
+                            # at their 256 bounds, one node
 AGENT_BODY_CAP = 64 * 1024
 PAGE_BODY_CAP = 32 * 1024
 PAGE_RATE_PER_MIN = 120     # per IP, all page routes
@@ -561,6 +575,7 @@ def _sanitize_queued_entries(raw):
                 item.get("expires_at",
                          item.get("queue_expires_at")), 40),
             "fingerprint": _clean_str(item.get("fingerprint"), 128),
+            "identity": _sanitize_identity(item.get("identity")),
         }
         # blocked_reason/blocked_by stay present (null = none) so
         # readers refreshing stale copies can clear, not just set.
@@ -570,18 +585,72 @@ def _sanitize_queued_entries(raw):
     return out
 
 
+def _sanitize_identity(raw):
+    """identity -> {dedupe_key, ask_count, last_asked_at,
+    coalesced_into, consequence{yes,no,expiry,scope,line}}:
+    the asked-again + consequence block a queue entry may carry
+    (dec 26 2026). Whitelisted summary only; None when absent.
+    The relay re-derives this from the mailbox at serve time
+    (see _enrich_queue_identity); sanitizing the agent's copy
+    keeps it when the mailbox entry has already expired."""
+    if not isinstance(raw, dict):
+        return None
+    consequence = raw.get("consequence")
+    entry = {
+        "dedupe_key": _clean_str(raw.get("dedupe_key"), 128),
+        "ask_count": _clean_int(raw.get("ask_count"), 1, 100000),
+        "last_asked_at": _clean_str(raw.get("last_asked_at"), 40),
+        "coalesced_into": _clean_str(raw.get("coalesced_into"), 128),
+        "consequence": {
+            k: _clean_str(consequence.get(k), 2000)
+            for k in ("yes", "no", "expiry", "scope", "line")
+        } if isinstance(consequence, dict) else None,
+    }
+    if entry["consequence"] is not None:
+        entry["consequence"] = {
+            k: v for k, v in entry["consequence"].items()
+            if v is not None} or None
+    entry = {k: v for k, v in entry.items() if v is not None}
+    return entry or None
+
+
 def _sanitize_signable(raw):
     if not isinstance(raw, dict):
         return None
     entry = {
-        "request_id": _clean_str(raw.get("request_id"), 128),
+        "request_id": _clean_str(
+            raw.get("request_id", raw.get("id")), 128),
         "kind": _clean_str(raw.get("kind"), 32),
         "purpose": _clean_str(
             raw.get("purpose", raw.get("reason")), 512),
         "expires_at": _clean_str(raw.get("expires_at"), 40),
+        "fingerprint": _clean_str(raw.get("fingerprint"), 128),
+        "identity": _sanitize_identity(raw.get("identity")),
     }
     entry = {k: v for k, v in entry.items() if v is not None}
     return entry or None
+
+
+def _sanitize_signables(raw):
+    """signables -> [{request_id, kind, purpose, expires_at,
+    fingerprint, identity}] (oz dec 30: up to max_signable
+    proposals signable at once, each its own request_id/nonce).
+    Entries without a request_id cannot be linked or answered,
+    so they drop; duplicate request_ids keep the first (agent
+    order is promotion order). None when not a list."""
+    if not isinstance(raw, list):
+        return None
+    out = []
+    seen = set()
+    for item in raw[:MAX_SIGNABLE_SNAPSHOT]:
+        entry = _sanitize_signable(item)
+        if not entry or not entry.get("request_id"):
+            continue
+        if entry["request_id"] in seen:
+            continue
+        seen.add(entry["request_id"])
+        out.append(entry)
+    return out
 
 
 def _sanitize_cap_override(raw):
@@ -600,22 +669,39 @@ def _sanitize_cap_override(raw):
 
 
 def _empty_queue_object():
-    return {"max_live_ssh": 1, "live_ssh_grants": [],
-            "signable": None, "queued": [], "cap_override": None}
+    return {"max_live_ssh": 1, "max_signable": DEFAULT_MAX_SIGNABLE,
+            "live_ssh_grants": [], "signable": None, "signables": [],
+            "queued": [], "cap_override": None}
 
 
 def _sanitize_queue_object(raw):
     """The approve-slice queue contract object:
-    {max_live_ssh, live_ssh_grants:[{id,purpose,fingerprint,
-    expires_at,user}], signable:{request_id,kind,purpose,
-    expires_at}|null, queued:[{request_id,kind,purpose,position,
-    queue_state,blocked_reason,blocked_by,expires_at,fingerprint}],
+    {max_live_ssh, max_signable, live_ssh_grants:[{id,purpose,
+    fingerprint,expires_at,user}], signables:[{request_id,kind,
+    purpose,expires_at,fingerprint}], signable:{...}|null,
+    queued:[{request_id,kind,purpose,position,queue_state,
+    blocked_reason,blocked_by,expires_at,fingerprint}],
     cap_override|null}.
+    Multiple signable (oz dec 30): signables is the list, signable
+    is always its first entry (null when empty) so pre-multi
+    readers keep working; an old agent sending only signable
+    reads as a one-entry signables list, and one sending both
+    with a stale signable gets signable re-derived from the list
+    (the list is the newer, fuller truth). max_signable absent
+    or out of 1..256 defaults to 64.
     Whitelisted summary fields only -- no canonical bytes, nonce,
     or key material rides a snapshot."""
     if not isinstance(raw, dict):
         return None
     approver_ids = raw.get("approver_credential_ids")
+    signables = _sanitize_signables(raw.get("signables"))
+    if signables is None:
+        single = _sanitize_signable(raw.get("signable"))
+        signables = [single] if single \
+            and single.get("request_id") else []
+        signable = single
+    else:
+        signable = signables[0] if signables else None
     return {
         "approver_credential_ids": [
             _clean_str(i, 512) for i in approver_ids[:16]
@@ -623,9 +709,12 @@ def _sanitize_queue_object(raw):
         else [],
         "max_live_ssh": _clean_int(raw.get("max_live_ssh"), 1, 256)
         or 1,
+        "max_signable": _clean_int(raw.get("max_signable"), 1, 256)
+        or DEFAULT_MAX_SIGNABLE,
         "live_ssh_grants": _sanitize_live_ssh_grants(
             raw.get("live_ssh_grants")) or [],
-        "signable": _sanitize_signable(raw.get("signable")),
+        "signable": signable,
+        "signables": signables,
         "queued": _sanitize_queued_entries(raw.get("queued")) or [],
         "cap_override": _sanitize_cap_override(
             raw.get("cap_override")),
@@ -644,10 +733,24 @@ def _set_queue_snapshot(node_id, body):
     legacy_queued = _sanitize_queued_entries(raw_queue) \
         if isinstance(raw_queue, list) else None
     legacy_grants = _sanitize_live_ssh_grants(body.get("live_grants"))
+    # top-level signables/signable/max_signable carriers (a
+    # queue-state post naming them beside queue, or instead of
+    # it): signables list wins over the single signable compat.
+    legacy_signables = _sanitize_signables(body.get("signables"))
+    if legacy_signables is None and "signable" in body:
+        single = _sanitize_signable(body.get("signable"))
+        legacy_signables = [single] if single \
+            and single.get("request_id") else []
+    legacy_max_signable = _clean_int(body.get("max_signable"), 1, 256)
     cap = body.get("cap") if isinstance(body.get("cap"), dict) \
         else None
+    if cap is not None and legacy_max_signable is None:
+        legacy_max_signable = _clean_int(
+            cap.get("max_signable"), 1, 256)
     if queue_obj is None and legacy_queued is None \
-            and legacy_grants is None and cap is None:
+            and legacy_grants is None and cap is None \
+            and legacy_signables is None \
+            and legacy_max_signable is None:
         return False
     snap = dict(_queue_snapshot or {})
     if isinstance(node_id, str) and node_id:
@@ -663,6 +766,12 @@ def _set_queue_snapshot(node_id, body):
             merged["queued"] = legacy_queued
         if legacy_grants is not None:
             merged["live_ssh_grants"] = legacy_grants
+        if legacy_signables is not None:
+            merged["signables"] = legacy_signables
+            merged["signable"] = legacy_signables[0] \
+                if legacy_signables else None
+        if legacy_max_signable is not None:
+            merged["max_signable"] = legacy_max_signable
         if cap is not None:
             max_live = _clean_int(cap.get("max_live_ssh"), 1, 256)
             if max_live is not None:
@@ -691,24 +800,33 @@ def _purpose_of(payload):
 def _synthesized_queue_object(node_id=None):
     """Queue contract object from mailbox entries when the agent
     has not posted a snapshot: queued/blocked in position order,
-    the signable one, cap 1, no live grants known."""
+    every pending signable proposal (oz dec 30: up to
+    max_signable at once; signable = first of signables), cap 1,
+    max_signable default 64, no live grants known. Coalesced
+    duplicates and resolved entries are not pending signable
+    cards, so they never list as signable."""
     queue_obj = _empty_queue_object()
     queued = []
+    signables = []
     for request_id, entry in _proposals.items():
         payload = entry["payload"]
         if node_id and payload.get("node_id") not in (None, node_id):
             continue
         state = entry.get("queue_state")
         if _is_signable_state(state):
-            if queue_obj["signable"] is None:
-                queue_obj["signable"] = {
+            if not entry.get("coalesced_into") \
+                    and not entry.get("resolution") \
+                    and not entry.get("deck_cleared"):
+                signables.append({
                     k: v for k, v in {
                         "request_id": request_id,
                         "kind": _proposal_kind(payload),
                         "purpose": _purpose_of(payload),
                         "expires_at": _clean_str(
                             payload.get("expires_at"), 40),
-                    }.items() if v is not None}
+                        "fingerprint": _clean_str(
+                            payload.get("fingerprint"), 128),
+                    }.items() if v is not None})
             continue
         queued.append({k: v for k, v in {
             "request_id": request_id,
@@ -731,6 +849,9 @@ def _synthesized_queue_object(node_id=None):
     queued.sort(key=lambda e: e.get("position")
                 or MAX_QUEUE_SNAPSHOT + 1)
     queue_obj["queued"] = queued
+    queue_obj["signables"] = signables[:MAX_SIGNABLE_SNAPSHOT]
+    queue_obj["signable"] = queue_obj["signables"][0] \
+        if queue_obj["signables"] else None
     return queue_obj
 
 
@@ -758,6 +879,37 @@ def _active_cap_override(node_id=None):
     return None
 
 
+def _enrich_queue_identity(queue_obj):
+    """Serve-time copy of a queue object with signable/signables
+    in sync, max_signable defaulted, and each signable/queued
+    entry that matches a mailbox proposal carrying that
+    proposal's relay identity block (dedupe_key, ask_count,
+    last_asked_at, coalesced_into, consequence) -- the queue
+    view lists every signable card, so each keeps its
+    asked-again + consequence wording (oz dec 30), derived here
+    rather than trusted from the agent snapshot. Entries the
+    mailbox no longer holds keep any sanitized identity they
+    arrived with. The stored snapshot is never mutated."""
+    queue_obj = dict(queue_obj)
+    signables = [dict(e) for e in queue_obj.get("signables") or []
+                 if isinstance(e, dict)]
+    if not signables and isinstance(queue_obj.get("signable"), dict):
+        signables = [dict(queue_obj["signable"])]
+    queue_obj["signables"] = signables
+    queue_obj["signable"] = signables[0] if signables else None
+    if _clean_int(queue_obj.get("max_signable"), 1, 256) is None:
+        queue_obj["max_signable"] = DEFAULT_MAX_SIGNABLE
+    queue_obj["queued"] = [dict(e)
+                           for e in queue_obj.get("queued") or []
+                           if isinstance(e, dict)]
+    for entry in signables + queue_obj["queued"]:
+        mailbox = _proposals.get(entry.get("request_id"))
+        if mailbox is not None:
+            entry["identity"] = _identity_block(
+                mailbox, mailbox["payload"])
+    return queue_obj
+
+
 def _queue_view(node_id=None):
     """{node_id, queue, updated_at}: latest agent snapshot in the
     approve-slice contract shape, synthesized from the mailbox
@@ -767,7 +919,7 @@ def _queue_view(node_id=None):
     snap = _queue_snapshot or {}
     if snap.get("queue") is not None and (
             node_id is None or snap.get("node_id") in (None, node_id)):
-        queue_obj = dict(snap["queue"])
+        queue_obj = _enrich_queue_identity(snap["queue"])
         if not snap.get("cap_override_explicit"):
             queue_obj["cap_override"] = \
                 queue_obj.get("cap_override") \
@@ -775,15 +927,27 @@ def _queue_view(node_id=None):
         return {"node_id": snap.get("node_id") or node_id,
                 "queue": queue_obj,
                 "updated_at": snap.get("updated_at")}
-    queue_obj = _synthesized_queue_object(node_id)
+    queue_obj = _enrich_queue_identity(
+        _synthesized_queue_object(node_id))
     queue_obj["cap_override"] = _active_cap_override(node_id)
     return {"node_id": node_id, "queue": queue_obj,
             "updated_at": None}
 
 
+def _cap_alias(queue_obj):
+    """cap alias riding deck args + page payloads beside the
+    queue object: ssh cap/live count (pre-multi shape) plus the
+    signable cap and how many proposals are signable now."""
+    return {"max_live_ssh": queue_obj["max_live_ssh"],
+            "live_ssh": len(queue_obj["live_ssh_grants"]),
+            "max_signable": queue_obj.get("max_signable")
+            or DEFAULT_MAX_SIGNABLE,
+            "signable": len(queue_obj.get("signables") or [])}
+
+
 def _known_queue_request(request_id):
     """True when request_id is a mailbox proposal or named in the
-    latest queue snapshot (signable or queued)."""
+    latest queue snapshot (any signable, or queued)."""
     if request_id in _proposals:
         return True
     snap = _queue_snapshot or {}
@@ -793,7 +957,24 @@ def _known_queue_request(request_id):
         return True
     return any(isinstance(q, dict)
                and q.get("request_id") == request_id
-               for q in queue_obj.get("queued") or [])
+               for q in (queue_obj.get("signables") or [])
+               + (queue_obj.get("queued") or []))
+
+
+def _signable_entry_for(request_id):
+    """Latest known signable entry for request_id (agent snapshot
+    signables list, else synthesized from the mailbox), or None.
+    Intent status reads use it to report admission the moment a
+    snapshot lists the intent signable, even before its promotion
+    claim lands (oz dec 30 multi-signable)."""
+    if not request_id:
+        return None
+    queue_obj = _queue_view()["queue"]
+    for entry in queue_obj.get("signables") or []:
+        if isinstance(entry, dict) \
+                and entry.get("request_id") == request_id:
+            return entry
+    return None
 
 
 def _queue_entry_for(request_id):
@@ -1857,9 +2038,7 @@ def _deck_proposal_args(payload):
             args["blocked_reason"] = entry.get("blocked_reason")
         args["queue"] = view["queue"]
         args["live_grants"] = view["queue"]["live_ssh_grants"]
-        args["cap"] = {"max_live_ssh": view["queue"]["max_live_ssh"],
-                       "live_ssh": len(
-                           view["queue"]["live_ssh_grants"])}
+        args["cap"] = _cap_alias(view["queue"])
     return args
 
 
@@ -2661,19 +2840,19 @@ async def page_get_proposal(request):
             if qentry.get("queue_state"):
                 out["queue_state"] = qentry["queue_state"]
         out["live_grants"] = view["queue"]["live_ssh_grants"]
-        out["cap"] = {"max_live_ssh": view["queue"]["max_live_ssh"],
-                      "live_ssh": len(
-                          view["queue"]["live_ssh_grants"])}
+        out["cap"] = _cap_alias(view["queue"])
     return _json(out, cors=True)
 
 
 async def page_get_queue(request):
     """Approve-page queue payload (approve-slice contract):
     GET /page/queue/<node_id> -> {node_id, queue:{max_live_ssh,
-    live_ssh_grants:[{id,purpose,fingerprint,expires_at,user}],
-    signable:{request_id,kind,purpose,expires_at}|null,
-    queued:[{request_id,kind,purpose,position,blocked_reason,
-    expires_at,fingerprint}], cap_override|null}}. Relay-served
+    max_signable, live_ssh_grants:[{id,purpose,fingerprint,
+    expires_at,user}], signables:[{request_id,kind,purpose,
+    expires_at,fingerprint,identity}], signable:{...}|null
+    (first of signables, compat), queued:[{request_id,kind,
+    purpose,position,blocked_reason,blocked_by,expires_at,
+    fingerprint,identity}], cap_override|null}}. Relay-served
     from the agent's latest embedded/posted snapshot, synthesized
     from the mailbox when none. Unknown node 404s -- no listing
     of nodes."""
@@ -3084,16 +3263,25 @@ async def page_post_push_subscribe(request):
 # carrying the old defaults (3 / 8) migrate to 64 / 64 on load
 # (below), so a running agent picks the high cap up on its next
 # settings poll with no reinstall; custom values are preserved.
+# oz dec 30 2026 (multiple signable): max_signable joins the
+# settings, default 64, bounds 1..256. A persisted record with
+# no max_signable (every pre-multi record) serves the default
+# on load -- that is its migration; a custom in-bounds value is
+# preserved, an out-of-bounds/non-int one falls back to 64
+# rather than serving a cap the agent would refuse. An old
+# agent that does not know the key ignores it in the poll
+# response and keeps its one-signable behavior.
 SETTINGS_DEFAULTS = {"max_live_ssh": 64,
     "ssh_ttl_default_seconds": 3600, "ssh_ttl_max_seconds": 14400,
     "proposal_expiry_seconds": 900, "queue_max_queued": 64,
-    "queued_ttl_seconds": 14400}
+    "queued_ttl_seconds": 14400, "max_signable": DEFAULT_MAX_SIGNABLE}
 SETTINGS_BOUNDS = {"max_live_ssh": (1, 256),
     "ssh_ttl_default_seconds": (60, 14400),
     "ssh_ttl_max_seconds": (60, 14400),
     "proposal_expiry_seconds": (60, 3600),
     "queue_max_queued": (1, 256),
-    "queued_ttl_seconds": (300, 86400)}
+    "queued_ttl_seconds": (300, 86400),
+    "max_signable": (1, 256)}
 # pre-dec-30 defaults, for the one-time persisted-record migration
 SETTINGS_LEGACY_DEFAULTS = {"max_live_ssh": 3, "queue_max_queued": 8}
 # stamped on a record once the migration has run (or on any
@@ -3132,6 +3320,13 @@ def _settings_for(node_id):
     out.update({k: rec[k] for k in SETTINGS_DEFAULTS
                 if isinstance(rec.get(k), int)
                 and not isinstance(rec.get(k), bool)})
+    # max_signable migration/validation (oz dec 30): absent
+    # serves the 64 default above; a persisted value outside
+    # 1..256 is not a cap any agent accepts, so it falls back
+    # to the default instead of passing through.
+    lo, hi = SETTINGS_BOUNDS["max_signable"]
+    if not lo <= out["max_signable"] <= hi:
+        out["max_signable"] = DEFAULT_MAX_SIGNABLE
     if not rec.get(SETTINGS_CAP_MIGRATION_KEY):
         # one-time migration: a persisted value still equal to
         # the old default was never a deliberate choice the

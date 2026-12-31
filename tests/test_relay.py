@@ -1379,3 +1379,56 @@ def test_settings_put_bounds_and_deliberate_low_cap(
         r = c.get(P + "/settings/flyusa-32", headers=AGENT)
         assert r.json()["settings"]["max_live_ssh"] == 3
         assert r.json()["settings"]["queue_max_queued"] == 8
+
+
+# --- agent settings: max_signable (oz dec 30 multiple signable) ---------
+
+def test_settings_max_signable_default_migration_and_bounds(
+        tmp_path, monkeypatch):
+    assert relay.SETTINGS_DEFAULTS["max_signable"] == 64
+    assert relay.SETTINGS_BOUNDS["max_signable"] == (1, 256)
+    path = _settings_state(tmp_path, monkeypatch, {
+        # pre-multi record: no max_signable -> serves default 64
+        "old-node": {"max_live_ssh": 64, "queue_max_queued": 64,
+                     relay.SETTINGS_CAP_MIGRATION_KEY: True},
+        # custom in-bounds value preserved
+        "custom-node": {"max_signable": 4},
+        # out-of-bounds / non-int persisted values fall back to 64
+        "zero-node": {"max_signable": 0},
+        "huge-node": {"max_signable": 257},
+        "bool-node": {"max_signable": True},
+        "str-node": {"max_signable": "many"},
+    })
+    with client() as c:
+        def max_signable(node):
+            r = c.get(P + "/settings/" + node, headers=AGENT)
+            assert r.status_code == 200
+            return r.json()["settings"]["max_signable"]
+        assert max_signable("old-node") == 64
+        assert max_signable("custom-node") == 4
+        assert max_signable("zero-node") == 64
+        assert max_signable("huge-node") == 64
+        assert max_signable("bool-node") == 64
+        assert max_signable("str-node") == 64
+        # page settings read carries it too (passthrough)
+        r = c.get(P + "/page/settings/custom-node", headers=PAGE)
+        assert r.json()["settings"]["max_signable"] == 4
+    # serving the default does not rewrite the old record
+    on_disk = json.loads(path.read_text())
+    assert "max_signable" not in on_disk["old-node"]
+    # page PUT validates 1..256 and persists a deliberate value
+    monkeypatch.setattr(deck_cards, "session_valid",
+                        lambda request: True)
+    monkeypatch.setattr(deck_cards, "session_auth_method",
+                        lambda request: "passkey-session")
+    with client() as c:
+        for bad in (0, 257, 2.5, "64", True):
+            r = c.put(P + "/page/settings/old-node", headers=PAGE,
+                      json={"settings": {"max_signable": bad}})
+            assert r.status_code == 400, bad
+        r = c.put(P + "/page/settings/old-node", headers=PAGE,
+                  json={"settings": {"max_signable": 1}})
+        assert r.status_code == 200
+        assert r.json()["settings"]["max_signable"] == 1
+        r = c.get(P + "/settings/old-node", headers=AGENT)
+        assert r.json()["settings"]["max_signable"] == 1

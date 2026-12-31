@@ -633,3 +633,250 @@ def test_high_ssh_cap_snapshot_and_override_accepted(clean):
         queue = c.get(P + "/page/queue/flyusa-32",
                       headers=PAGE).json()["queue"]
         assert queue["cap_override"]["max_live_ssh"] == 64
+
+
+# --- multiple signable (oz dec 30 2026) ----------------------------------
+# agent contract: queueState signables[] + signable=first compat +
+# max_signable (default 64); each proposal payload carries its own
+# request_id/nonce. Relay: every pending signable lists, each
+# promotion fans out on its own, identical asks still coalesce.
+
+def multi_ssh(request_id, reason, key_char="A", **over):
+    """Distinct ssh question: own public key + reason in the
+    canonical bytes (identity), own nonce."""
+    import json as _json
+    payload = ssh_payload(request_id=request_id)
+    payload["ssh"] = dict(payload["ssh"], reason=reason,
+                          public_key="ssh-ed25519 " + key_char * 44)
+    payload["canonical_bytes"] = _json.dumps({
+        "action": "ssh", "cwd": "C:\\Users\\oz", "node_id": "flyusa-32",
+        "public_key": payload["ssh"]["public_key"],
+        "reason": reason, "ttl_seconds": 3600, "user": "oz"})
+    payload["nonce_b64url"] = "nonce-" + request_id
+    payload.update(over)
+    return payload
+
+
+def test_multiple_signable_promotions_each_fan_out(clean):
+    pushes, posted = clean
+    ids = ["req-multi-1", "req-multi-2", "req-multi-3"]
+    with client() as c:
+        # all three queue silently first
+        for i, rid in enumerate(ids):
+            queued = multi_ssh(rid, "session %d" % i, chr(65 + i),
+                               minutes=240, queue_state="queued",
+                               queue_position=i + 1)
+            del queued["canonical_bytes"], queued["nonce_b64url"]
+            r = c.post(P + "/proposals", json=queued, headers=AGENT)
+            assert r.status_code == 200 and r.json()["signable"] is False
+        time.sleep(0.2)
+        assert pushes == [] and posted == []
+        # each promotion is its own fan-out moment (push + deck),
+        # snapshot riding the last one lists all three signable
+        snapshot = {
+            "max_live_ssh": 64, "max_signable": 64,
+            "live_ssh_grants": [],
+            "signables": [{
+                "request_id": rid, "kind": "ssh",
+                "purpose": "session %d" % i,
+                "expires_at": in_minutes(15)} for i, rid in
+                enumerate(ids)],
+            "signable": {"request_id": ids[0], "kind": "ssh",
+                         "purpose": "session 0",
+                         "expires_at": in_minutes(15)},
+            "queued": [{"request_id": "req-multi-4", "kind": "ssh",
+                        "purpose": "still waiting", "position": 1,
+                        "queue_state": "blocked-on-cap",
+                        "blocked_reason": "blocked-on-cap",
+                        "blocked_by": {"request_id": ids[0],
+                                       "kind": "ssh",
+                                       "purpose": "session 0"},
+                        "expires_at": in_minutes(240)}],
+            "cap_override": None}
+        for i, rid in enumerate(ids):
+            promoted = multi_ssh(rid, "session %d" % i, chr(65 + i),
+                                 minutes=15, queue_state="admitted",
+                                 admitted_via="promotion")
+            if i == len(ids) - 1:
+                promoted["queue"] = snapshot
+            r = c.post(P + "/proposals", json=promoted, headers=AGENT)
+            assert r.status_code == 200, r.text
+            assert r.json()["signable"] is True
+            assert r.json()["coalesced_into"] is None
+        assert wait_for(lambda: len(posted) == 3)
+        assert [p["request_id"] for p in pushes] == ids
+        assert {a["id"] for _, a in posted} == set(ids)
+        for rid in ids:
+            assert ledger_resolutions(rid) == ["queued", "pending"]
+        # queue view: all signable listed, signable = first,
+        # blocked entry + blocker preserved, identity rides each
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        assert queue["max_signable"] == 64
+        assert [e["request_id"] for e in queue["signables"]] == ids
+        assert queue["signable"]["request_id"] == ids[0]
+        assert queue["queued"][0]["queue_state"] == "blocked-on-cap"
+        assert queue["queued"][0]["blocked_by"]["request_id"] == ids[0]
+        for entry in queue["signables"]:
+            identity = entry["identity"]
+            assert identity["ask_count"] == 1
+            assert identity["coalesced_into"] is None
+            assert "full" in identity["consequence"]["yes"]
+            assert identity["consequence"]["line"]
+        # each proposal page is independently signable, cap alias
+        # names the signable count + cap
+        for rid in ids:
+            body = c.get(P + "/page/proposals/" + rid,
+                         headers=PAGE).json()
+            assert body["signable"] is True
+            assert body["nonce_b64url"] == "nonce-" + rid
+            assert body["cap"]["max_signable"] == 64
+            assert body["cap"]["signable"] == 3
+            assert [e["request_id"]
+                    for e in body["queue"]["signables"]] == ids
+
+
+def test_identical_signable_asks_coalesce_not_double_list(clean):
+    pushes, posted = clean
+    with client() as c:
+        first = multi_ssh("req-dup-1", "same session", "A", minutes=15,
+                          queue_state="admitted")
+        second = multi_ssh("req-dup-2", "same session", "A", minutes=15,
+                           queue_state="admitted")
+        r = c.post(P + "/proposals", json=first, headers=AGENT)
+        assert r.json()["coalesced_into"] is None
+        r = c.post(P + "/proposals", json=second, headers=AGENT)
+        # asked-again: attaches to the one card, no second fan-out
+        assert r.json()["coalesced_into"] == "req-dup-1"
+        assert r.json()["ask_count"] == 2
+        assert wait_for(lambda: len(posted) == 1)
+        time.sleep(0.2)
+        assert len(pushes) == 1 and len(posted) == 1
+        # synthesized queue view lists the primary once, with the
+        # asked-again identity; the duplicate page is not signable
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        assert [e["request_id"] for e in queue["signables"]] == \
+            ["req-dup-1"]
+        assert queue["signable"]["request_id"] == "req-dup-1"
+        assert queue["signables"][0]["identity"]["ask_count"] == 2
+        assert queue["max_signable"] == 64
+        body = c.get(P + "/page/proposals/req-dup-2",
+                     headers=PAGE).json()
+        assert body["signable"] is False
+        assert body["identity"]["coalesced_into"] == "req-dup-1"
+        assert body["identity"]["ask_count"] == 2
+
+
+def test_queue_snapshot_signables_compat_shapes(clean):
+    with client() as c:
+        # old agent: only signable, no max_signable
+        r = c.post(P + "/queue-state", headers=AGENT, json={
+            "node_id": "flyusa-32",
+            "queue": {"max_live_ssh": 1, "live_ssh_grants": [],
+                      "signable": {"request_id": "req-old-1",
+                                   "kind": "grant",
+                                   "purpose": "old agent ask",
+                                   "expires_at": in_minutes(10)},
+                      "queued": [], "cap_override": None}})
+        assert r.status_code == 200
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        assert [e["request_id"] for e in queue["signables"]] == \
+            ["req-old-1"]
+        assert queue["signable"]["request_id"] == "req-old-1"
+        assert queue["max_signable"] == 64
+        # new agent: signables list wins over a stale signable;
+        # duplicate / id-less entries drop; bad max_signable -> 64
+        r = c.post(P + "/queue-state", headers=AGENT, json={
+            "node_id": "flyusa-32",
+            "queue": {"max_live_ssh": 64, "max_signable": 999,
+                      "live_ssh_grants": [],
+                      "signable": {"request_id": "req-stale",
+                                   "kind": "ssh"},
+                      "signables": [
+                          {"request_id": "req-a", "kind": "ssh",
+                           "purpose": "a"},
+                          {"request_id": "req-a", "kind": "ssh",
+                           "purpose": "a again"},
+                          {"kind": "ssh", "purpose": "no id"},
+                          {"request_id": "req-b", "kind": "exec",
+                           "purpose": "b"}],
+                      "queued": [], "cap_override": None}})
+        assert r.status_code == 200
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        assert [e["request_id"] for e in queue["signables"]] == \
+            ["req-a", "req-b"]
+        assert queue["signable"]["request_id"] == "req-a"
+        assert queue["max_signable"] == 64
+        # explicit empty signables + custom cap, top-level carriers
+        r = c.post(P + "/queue-state", headers=AGENT, json={
+            "node_id": "flyusa-32", "signables": [],
+            "max_signable": 2})
+        assert r.status_code == 200
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        assert queue["signables"] == [] and queue["signable"] is None
+        assert queue["max_signable"] == 2
+
+
+def test_synthesized_signables_exclude_resolved(clean):
+    pushes, posted = clean
+    with client() as c:
+        for i, rid in enumerate(["req-syn-1", "req-syn-2"]):
+            r = c.post(P + "/proposals", headers=AGENT,
+                       json=multi_ssh(rid, "syn %d" % i, chr(65 + i),
+                                      minutes=15,
+                                      queue_state="admitted"))
+            assert r.status_code == 200
+        assert wait_for(lambda: len(posted) == 2)
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        assert [e["request_id"] for e in queue["signables"]] == \
+            ["req-syn-1", "req-syn-2"]
+        # answering one removes it from the pending signable list;
+        # the other stays signable (no one-at-a-time assumption)
+        r = c.post(P + "/page/proposals/req-syn-1/response",
+                   json={"kind": "denial", "denial_text": "no"},
+                   headers=PAGE)
+        assert r.status_code == 200
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        assert [e["request_id"] for e in queue["signables"]] == \
+            ["req-syn-2"]
+        assert queue["signable"]["request_id"] == "req-syn-2"
+        body = c.get(P + "/page/proposals/req-syn-2",
+                     headers=PAGE).json()
+        assert body["signable"] is True and body["answered"] is False
+
+
+def test_intent_status_admitted_from_signables_snapshot(clean):
+    intent = ssh_intent("promoted quietly")
+    claimed = local_intents.claim(intent["intent_id"], {
+        "queue_state": "queued", "queue_position": 200,
+        "blocked_reason": "queued-ahead",
+        "request_id": "req-intent-multi", "node_id": "flyusa-32",
+        "proposal_expires_at": in_minutes(240)})
+    assert claimed["status"] == "queued"
+    assert claimed["queue_position"] == 200
+    # agent snapshot lists it signable (among others) before the
+    # promotion claim report lands: status reads admitted
+    with client() as c:
+        r = c.post(P + "/queue-state", headers=AGENT, json={
+            "node_id": "flyusa-32",
+            "queue": {"max_live_ssh": 64, "max_signable": 64,
+                      "live_ssh_grants": [],
+                      "signables": [
+                          {"request_id": "req-other", "kind": "ssh"},
+                          {"request_id": "req-intent-multi",
+                           "kind": "ssh",
+                           "purpose": "promoted quietly"}],
+                      "queued": [], "cap_override": None}})
+        assert r.status_code == 200
+    got, _ = local_intents.status(intent["intent_id"])
+    assert got["status"] == "admitted"
+    assert got["queue_state"] == "admitted"
+    assert got["blocked"] is False
+    assert got["queue_position"] is None
+    assert got["blocked_by"] is None

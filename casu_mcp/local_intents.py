@@ -147,8 +147,12 @@ MAX_JOBS = 32
 INTENT_JSON_CAP = 32 * 1024     # serialized intent ceiling
 COMPLETE_BODY_CAP = 32 * 1024
 CLAIM_BODY_CAP = 16 * 1024
-MAX_ACTIVE = 16                 # queued+claimed; one node, fifo
-MAX_RETAINED = 128              # total records kept (terminal pruned)
+MAX_ACTIVE = 512                # queued+claimed; one node, fifo.
+                                # max_signable + queue_max_queued
+                                # at their 256 bounds (oz dec 30
+                                # multiple signable; was 16 when
+                                # one proposal was signable)
+MAX_RETAINED = 640              # total records kept (terminal pruned)
 DEFAULT_INTENT_TTL = 3600       # laptop pickup window
 MIN_INTENT_TTL = 60
 MAX_INTENT_TTL = 24 * 3600
@@ -794,6 +798,21 @@ def _refresh_queue_fields(intent):
                                             "blocked-on-cap") \
             or intent.get("claimed_at") is None:
         return intent
+    # multiple signable (oz dec 30): a snapshot listing this
+    # intent among the signables is admission, even when the
+    # promotion claim report has not landed yet -- status must
+    # not keep calling a signable proposal queued/blocked.
+    # Overlay only, like the queue fields below; the stored
+    # record still transitions on the claim itself.
+    if relay._signable_entry_for(intent.get("request_id")) \
+            is not None:
+        intent["status"] = "admitted"
+        intent["queue_state"] = "admitted"
+        intent["blocked"] = False
+        intent["queue_position"] = None
+        intent["blocked_reason"] = None
+        intent["blocked_by"] = None
+        return intent
     entry = relay._queue_entry_for(intent.get("request_id"))
     if entry is None:
         return intent
@@ -924,7 +943,7 @@ def _check_queue_fields(body):
     """Validate optional agent-queue report fields on a claim
     (oz dec 23). Returns the provided subset, normalized:
     queue_state queued|blocked-on-cap|admitted ("signable"
-    alias), queue_position 1..9 (1 = head), blocked_reason,
+    alias), queue_position 1..256 (1 = head), blocked_reason,
     admitted_via promotion|override, queue_expires_at (<=4h
     wait + headroom), node_id. Unknown fields elsewhere in the
     body stay tolerated; known fields with bad shapes refuse so
@@ -949,9 +968,9 @@ def _check_queue_fields(body):
         # claim 400ed on this + zero-time queue_expires_at,
         # intents sat queued with no approval_url).
         position = body["queue_position"]
-        if not _is_int(position) or not 1 <= position <= 9:
+        if not _is_int(position) or not 1 <= position <= 256:
             raise IntentError(
-                "queue_position must be an integer in 1..9 "
+                "queue_position must be an integer in 1..256 "
                 "(1 = queue head)")
         fields["queue_position"] = position
     if body.get("blocked_reason") is not None:
