@@ -6,6 +6,7 @@ from fastmcp import Client
 from casu_mcp.modules import casu
 
 EXPECTED = ["casu_check", "casu_status", "casu_doctor",
+            "progress_list",
             "casu_estate_modules", "casu_explain",
             "casu_welcome",
             "casu_where", "casu_spec_list", "casu_spec_show",
@@ -162,8 +163,9 @@ def test_tool_surface_read_mostly():
     assert list_names() == EXPECTED
     assert list_names("mcp:casu mcp:wiki") == EXPECTED
     # full grant: operator tier visible (before mounted wiki)
-    assert list_names("mcp") == EXPECTED[:24] + OPERATOR \
-        + EXPECTED[24:]
+    assert list_names("mcp") == EXPECTED[:3] \
+        + ["progress_report"] + EXPECTED[3:25] + OPERATOR \
+        + EXPECTED[25:]
     # no shell, no spec write, no elicit respond/done
     assert not any(w in n for n in EXPECTED + OPERATOR
                    for w in ("shell", "exec", "spec_new",
@@ -385,7 +387,8 @@ def test_proxy_unknown_endpoint_and_tool():
 
 def test_operator_scope_sees_operator_tools():
     names = list_names("mcp:operator")
-    assert names == EXPECTED[:24] + OPERATOR + EXPECTED[24:]
+    assert names == EXPECTED[:3] + ["progress_report"] \
+        + EXPECTED[3:25] + OPERATOR + EXPECTED[25:]
     out, fake, _ = call(
         "elicit_close_session", {"session_id": "s-1"},
         scope="mcp:operator")
@@ -422,3 +425,24 @@ def test_docs_search_read_scope_enforced(tmp_path, monkeypatch):
                      scope="mcp")
     assert "zqxops body" in out["node"]["body"]
 
+
+def test_progress_tools(monkeypatch):
+    # unconfigured: named, never fabricated
+    monkeypatch.delenv("CASU_PROGRESS_TOKEN", raising=False)
+    out, _, _ = call("progress_list")
+    assert out["error"] == "progress_unconfigured"
+    # narrow grant cannot report (operator tier)
+    monkeypatch.setenv("CASU_PROGRESS_TOKEN", "t")
+    out, _, _ = call("progress_report",
+                     {"id": "x", "owner": "o", "label": "l"},
+                     scope="mcp:casu mcp:wiki")
+    assert out["error"] == "insufficient_scope"
+    # validation mirrors casu progress verb
+    out, _, _ = call("progress_report",
+                     {"id": "x", "owner": "o", "label": "l",
+                      "producer_class": "robot"}, scope="mcp")
+    assert "class unknown" in out["error"]
+    out, _, _ = call("progress_report",
+                     {"id": "x", "owner": "o", "label": "l",
+                      "source": "direct"}, scope="mcp")
+    assert "requires endpoint" in out["error"]

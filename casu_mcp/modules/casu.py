@@ -44,7 +44,7 @@ from .tasks import MODEL as _TASK_MODEL
 OPERATOR_TOOLS = frozenset({
     "elicit_close_session", "elicit_reopen_session",
     "tasks_list", "tasks_get", "tasks_patch", "tasks_check",
-    "wiki_candidate_dismiss"})
+    "wiki_candidate_dismiss", "progress_report"})
 
 _OPERATOR = ("Operator tier: full or operator grant only. "
              "Narrow foreign grants neither see nor can call "
@@ -386,6 +386,103 @@ def build(client=None, fetch=None, tasks_client=None,
                 "spec_flags": (doc.get("spec") or {}).get("flags"),
                 "spec_flags_units": "occurrences across specs",
                 "elicit_flags": (doc.get("elicit") or {}).get("flags")}
+
+    def _progress_base():
+        return os.environ.get(
+            "CASU_PROGRESS_URL",
+            "https://api.casuconsulto.click/casu").rstrip("/")
+
+    def _progress_headers():
+        token = os.environ.get("CASU_PROGRESS_TOKEN", "")
+        return {"authorization": "Bearer " + token} if token else {}
+
+    @mcp.tool(description=(
+        "progress producers: report progress for a producer "
+        "record in the central apparatus (same store the casu "
+        "progress verb and infra aggregate read). class machine "
+        "= realtime/direct-query producer, agent = last-known "
+        "update with age. source push (default) reports through "
+        "central; source direct declares a queryable endpoint "
+        "infra reads itself. heartbeat=true moves heartbeat "
+        "only, never progress. Operator tier. " + _OPERATOR))
+    async def progress_report(
+            id: str, owner: str, label: str,
+            done: Optional[float] = None,
+            total: Optional[float] = None,
+            producer_class: str = "agent",
+            phase: Optional[str] = None,
+            note: Optional[str] = None,
+            terminal: Optional[str] = None,
+            heartbeat: bool = False,
+            source: str = "push",
+            endpoint: Optional[str] = None) -> dict:
+        denied = _denied()
+        if denied:
+            return denied
+        if producer_class not in ("machine", "agent"):
+            return {"ok": False,
+                    "error": "class unknown: %s (machine|agent)"
+                             % producer_class}
+        if source not in ("push", "direct"):
+            return {"ok": False,
+                    "error": "source unknown: %s (push|direct)"
+                             % source}
+        if source == "direct" and not endpoint:
+            return {"ok": False,
+                    "error": "source direct requires endpoint"}
+        if not os.environ.get("CASU_PROGRESS_TOKEN"):
+            return {"ok": False,
+                    "error": "progress_unconfigured",
+                    "detail": "CASU_PROGRESS_TOKEN not set on "
+                              "casu-mcp host"}
+        body = {"id": id, "owner": owner, "label": label,
+                "class": producer_class, "phase": phase,
+                "note": note, "terminal": terminal,
+                "heartbeat": heartbeat, "source": source,
+                "endpoint": endpoint}
+        if done is not None:
+            body["done"] = done
+        if total is not None:
+            body["total"] = total
+        return await fetch(
+            _progress_base() + "/progress/report", "POST", body,
+            _progress_headers())
+
+    @mcp.tool(description=(
+        "progress producers: list records from the central "
+        "apparatus with class (machine realtime/direct vs "
+        "agent last-known), source (push|direct + endpoint), "
+        "phase, age_seconds, stale, heartbeat age. Filter by "
+        "producer_class / active / stale. Test records "
+        "excluded unless include_test. Read-only."))
+    async def progress_list(
+            producer_class: Optional[str] = None,
+            active: bool = False, stale: bool = False,
+            include_test: bool = False) -> dict:
+        if producer_class and producer_class not in (
+                "machine", "agent"):
+            return {"ok": False,
+                    "error": "class unknown: %s (machine|agent)"
+                             % producer_class}
+        if not os.environ.get("CASU_PROGRESS_TOKEN"):
+            return {"ok": False,
+                    "error": "progress_unconfigured",
+                    "detail": "CASU_PROGRESS_TOKEN not set on "
+                              "casu-mcp host"}
+        qs = []
+        if producer_class:
+            qs.append("class=" + producer_class)
+        if active:
+            qs.append("active=1")
+        if stale:
+            qs.append("stale=1")
+        if include_test:
+            qs.append("include_test=1")
+        url = _progress_base() + "/progress.json"
+        if qs:
+            url += "?" + "&".join(qs)
+        return await fetch(url, "GET", None,
+                           _progress_headers())
 
     @mcp.tool(description=(
         "casu estate modules: the one-process bun estate "
