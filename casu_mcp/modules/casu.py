@@ -415,7 +415,9 @@ def build(client=None, fetch=None, tasks_client=None,
             terminal: Optional[str] = None,
             heartbeat: bool = False,
             source: str = "push",
-            endpoint: Optional[str] = None) -> dict:
+            endpoint: Optional[str] = None,
+            query_address: Optional[str] = None,
+            update_kind: Optional[str] = None) -> dict:
         denied = _denied()
         if denied:
             return denied
@@ -427,6 +429,11 @@ def build(client=None, fetch=None, tasks_client=None,
             return {"ok": False,
                     "error": "source unknown: %s (push|direct)"
                              % source}
+        if update_kind and update_kind not in (
+                "advancing", "state"):
+            return {"ok": False,
+                    "error": "update_kind unknown: %s "
+                             "(advancing|state)" % update_kind}
         if source == "direct" and not endpoint:
             return {"ok": False,
                     "error": "source direct requires endpoint"}
@@ -439,7 +446,9 @@ def build(client=None, fetch=None, tasks_client=None,
                 "class": producer_class, "phase": phase,
                 "note": note, "terminal": terminal,
                 "heartbeat": heartbeat, "source": source,
-                "endpoint": endpoint}
+                "endpoint": endpoint,
+                "query_address": query_address,
+                "update_kind": update_kind}
         if done is not None:
             body["done"] = done
         if total is not None:

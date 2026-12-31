@@ -195,6 +195,10 @@ copies = [
     # service-side (create + list-redacted). GO_API_BASE preserved
     # below; module default is the public api surface.
     ("GO_AGENT_TOKEN", "/home/ubuntu/go/.env", "GO_AGENT_TOKEN"),
+    # progress apparatus token (dec 30): twin in casu estate
+    # module .env on this box, assembled by casu-api deploy.
+    ("CASU_PROGRESS_TOKEN", "/home/ubuntu/casu/.env",
+     "CASU_PROGRESS_TOKEN"),
 ]
 for name, src, key in copies:
     value = parse_env(src).get(key, "")
