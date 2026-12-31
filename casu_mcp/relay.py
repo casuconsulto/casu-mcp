@@ -186,6 +186,25 @@ never requester free text as the consequence itself. Ledger
 events carry dedupe_key + ask_count (hash only, never canonical
 bytes or nonce).
 
+Vault fill prompts (phase 4, oz dec 31 2026) ride the mailbox in
+the other direction: the vault module (creator) deposits a
+vault-signed manifest envelope + one-time fill token for one node,
+the agent polls it outbound, verifies the manifest against its
+pinned vault identity, and owns the local input window; values are
+sealed in-process on the machine and posted by the agent straight
+to vault. Relay/deck/chat see no values: the deck fan-out is a
+notification only (__vault_fill_prompt {id, title, purpose,
+expires_at, node_id}; no fields, no token, no manifest, no input
+surface), terminal outcomes fan out __vault_fill_prompt_clear, and
+the result route rejects any ciphertext/value/token keys outright.
+The token rides only this in-memory mailbox to the agent's
+authenticated poll and is dropped from the entry at terminal
+state. Prompt payload: {prompt_id, node_id, nonce,
+manifest_envelope:{manifest, signature_b64,
+identity_pubkey_spki_b64}, fill_token, expires_at} (expires_at
+normalized to rfc3339 from the manifest, whose own expires_at is
+epoch seconds upstream).
+
 Subscriptions are the one persisted thing here, deliberately:
 they are config-like (a phone subscribes once and expects the
 doorbell to keep working across relay restarts/deploys), while the
@@ -259,6 +278,14 @@ PUSH_TIMEOUT_SECONDS = 8
 DECK_RETRY_DELAYS = (3, 8, 20, 30)  # failure backoff, then last repeats
 DECK_REPUBLISH_SECS = 60  # escalation re-publish while unresolved
 VAPID_SUBJECT_DEFAULT = "https://approve.casuconsulto.click"
+# vault fill prompts: vault requests default to 72h expiry, so the
+# prompt mailbox lifetime follows the manifest, capped at 31 days
+# of token storage; envelope/manifest/token sizes bound abuse.
+MAX_VAULT_PROMPT_TTL_SECONDS = 31 * 24 * 3600
+MAX_VAULT_PROMPTS_PENDING = 64
+MAX_VAULT_MANIFEST_BYTES = 32 * 1024
+MAX_VAULT_ENVELOPE_BYTES = 64 * 1024
+VAULT_PROMPT_OUTCOMES = ("filled", "cancelled", "expired", "refused")
 
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _CODE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -273,6 +300,10 @@ _queue_snapshot = None  # latest agent {node_id, queue, live_grants,
 _overrides = {}    # admit_request_id -> {answer, node_id, expires,
                    # override_id, ledger_signed, ledger_expired}
 _enrollments = {}  # enrollment_id -> {payload, expires, response}
+_vault_prompts = {}  # prompt_id -> {payload (pending only; dropped
+                   # at terminal), node_id, request_id, name,
+                   # purpose, recipient, status, created/expires/
+                   # resolved epochs + iso, detail}
 _revocations = []  # [{id, node_id, message, expires}]
 _rate = {}         # (bucket, ip) -> [timestamps]
 _push_codes = {}   # code_hash -> expires epoch (hash only, single use)
@@ -299,6 +330,7 @@ def _reset_for_tests():
     _queue_snapshot = None
     _overrides.clear()
     _enrollments.clear()
+    _vault_prompts.clear()
     _revocations.clear()
     _rate.clear()
     _push_codes.clear()
@@ -2164,6 +2196,306 @@ def _schedule_deck_clear(request_id, resolution):
                    {"id": request_id, "resolution": resolution})
 
 
+# --- vault fill prompts (phase 4, oz dec 31 2026) -------------------------
+# Creator (modules/vault.py, delivery="local") deposits; agent polls
+# outbound and owns the input window; deck only notifies. The deck
+# ingress verbs below (__vault_fill_prompt / _clear) are the
+# deck-lane contract: notification-only args, deck rendering and
+# ingress allowlisting are deck's slice, not this module's. No
+# fields, values, token, or manifest ever ride the deck fan-out,
+# status reads, or result posts -- filling is not the dangerous
+# direction, exfiltrating is, so every control binds egress.
+
+_B64_ANY_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+
+
+def _iso_of(epoch):
+    return datetime.fromtimestamp(
+        epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _vault_expiry_epoch(raw):
+    """Manifest expires_at -> epoch seconds, or None. Upstream
+    vault manifests carry epoch seconds (int); rfc3339 strings are
+    accepted so the shape does not silently depend on that."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw) if raw > 0 else None
+    return _parse_iso_epoch(raw)
+
+
+def _validate_vault_prompt(node_id, manifest_envelope, fill_token):
+    """Shape/bounds check -> (manifest, expires_epoch).
+    Raises ValueError naming the defect; messages never echo the
+    token or envelope contents. Signature/pinned-identity checks
+    are the agent's, before any window opens -- the relay stays an
+    untrusted mailbox and verifies nothing cryptographic."""
+    if not isinstance(node_id, str) or not _ID_RE.match(node_id):
+        raise ValueError("node_id must be an id "
+                         "(letters, digits, . - _, max 128)")
+    if not isinstance(fill_token, str) \
+            or not 8 <= len(fill_token) <= 512 \
+            or any(ord(ch) <= 0x20 for ch in fill_token):
+        raise ValueError("fill_token must be a bounded string "
+                         "(8..512 chars, no whitespace)")
+    if not isinstance(manifest_envelope, dict):
+        raise ValueError("manifest_envelope must be an object")
+    if set(manifest_envelope) != {"manifest", "signature_b64",
+                                  "identity_pubkey_spki_b64"}:
+        raise ValueError("manifest_envelope must carry exactly "
+                         "manifest, signature_b64, "
+                         "identity_pubkey_spki_b64")
+    try:
+        envelope_bytes = len(json.dumps(
+            manifest_envelope, separators=(",", ":")).encode())
+    except (TypeError, ValueError):
+        raise ValueError("manifest_envelope is not json")
+    if envelope_bytes > MAX_VAULT_ENVELOPE_BYTES:
+        raise ValueError("manifest_envelope too large")
+    for key in ("signature_b64", "identity_pubkey_spki_b64"):
+        value = manifest_envelope[key]
+        if not isinstance(value, str) \
+                or not 16 <= len(value) <= 4096 \
+                or not _B64_ANY_RE.match(value):
+            raise ValueError(key + " must be bounded base64")
+    manifest = manifest_envelope["manifest"]
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be an object")
+    if len(json.dumps(manifest, separators=(",", ":")).encode()) \
+            > MAX_VAULT_MANIFEST_BYTES:
+        raise ValueError("manifest too large")
+    request_id = manifest.get("request_id")
+    if not isinstance(request_id, str) or not _ID_RE.match(request_id):
+        raise ValueError("manifest.request_id must be an id")
+    for key, cap in (("name", 512), ("purpose", 2000),
+                     ("recipient", 512)):
+        value = manifest.get(key)
+        if not isinstance(value, str) or not value.strip() \
+                or len(value) > cap:
+            raise ValueError(
+                "manifest.%s must be a non-empty string (max %d)"
+                % (key, cap))
+    if "expires_at" not in manifest:
+        raise ValueError("manifest.expires_at required")
+    expires = _vault_expiry_epoch(manifest["expires_at"])
+    now = now_fn()
+    if expires is None or expires <= now:
+        raise ValueError("manifest.expires_at missing or past")
+    if expires > now + MAX_VAULT_PROMPT_TTL_SECONDS:
+        raise ValueError("manifest.expires_at too far out "
+                         "(max 31 days of prompt storage)")
+    return manifest, expires
+
+
+def _resolve_vault_prompt(entry, outcome, detail=None):
+    """Terminal transition (once): drop the payload -- token and
+    manifest leave memory here, only metadata stays for status --
+    and fan out the deck clear. Returns True iff this call made
+    the transition."""
+    if entry["status"] != "pending":
+        return False
+    entry["status"] = outcome
+    entry["detail"] = detail
+    entry["resolved_epoch"] = now_fn()
+    entry["resolved_at"] = _iso_of(entry["resolved_epoch"])
+    entry["payload"] = None
+    _schedule_deck("__vault_fill_prompt_clear",
+                   {"id": entry["prompt_id"], "resolution": outcome})
+    return True
+
+
+def _sweep_vault_prompts():
+    """Lazy expiry (on create/list/result/status): pending past
+    the manifest expiry resolves expired + deck clear; terminal
+    metadata prunes after expiry / an hour past resolution,
+    whichever is later, plus grace."""
+    now = now_fn()
+    for prompt_id in list(_vault_prompts):
+        entry = _vault_prompts[prompt_id]
+        if entry["status"] == "pending" \
+                and entry["expires_epoch"] <= now:
+            _resolve_vault_prompt(entry, "expired")
+        if entry["status"] != "pending":
+            retain_until = max(entry["expires_epoch"],
+                               entry["resolved_epoch"] + 3600) \
+                + GRACE_SECONDS
+            if retain_until <= now:
+                del _vault_prompts[prompt_id]
+
+
+def create_vault_prompt(node_id, manifest_envelope, fill_token):
+    """Deposit a vault fill prompt for one node -> prompt payload
+    {prompt_id, node_id, nonce, manifest_envelope, fill_token,
+    expires_at}. The payload is agent-bound only: callers must
+    never return it (or the token) into chat/MCP results -- the
+    creator returns prompt_id/node_id metadata only.
+
+    Dedupe: a pending prompt for the same manifest request_id is
+    returned as-is (asked-again semantics: same prompt_id/nonce,
+    no second deck fan-out, original token kept). A terminal
+    prompt for the request does not block a fresh one."""
+    _sweep_vault_prompts()
+    manifest, expires = _validate_vault_prompt(
+        node_id, manifest_envelope, fill_token)
+    for entry in _vault_prompts.values():
+        if entry["status"] == "pending" \
+                and entry["request_id"] == manifest["request_id"]:
+            return json.loads(json.dumps(entry["payload"]))
+    pending = sum(1 for e in _vault_prompts.values()
+                  if e["status"] == "pending")
+    if pending >= MAX_VAULT_PROMPTS_PENDING:
+        raise ValueError("vault prompt mailbox full")
+    prompt_id = "vp-" + secrets.token_urlsafe(18)
+    while prompt_id in _vault_prompts:
+        prompt_id = "vp-" + secrets.token_urlsafe(18)
+    now = now_fn()
+    payload = {
+        "prompt_id": prompt_id,
+        "node_id": node_id,
+        "nonce": secrets.token_urlsafe(32),
+        # copy: caller mutation must not rewrite the mailbox entry
+        "manifest_envelope": json.loads(
+            json.dumps(manifest_envelope)),
+        "fill_token": fill_token,
+        "expires_at": _iso_of(expires),
+    }
+    _vault_prompts[prompt_id] = {
+        "prompt_id": prompt_id,
+        "payload": payload,
+        "node_id": node_id,
+        "request_id": manifest["request_id"],
+        "name": manifest["name"],
+        "purpose": manifest["purpose"],
+        "recipient": manifest["recipient"],
+        "status": "pending",
+        "created_epoch": now,
+        "created_at": _iso_of(now),
+        "expires_epoch": expires,
+        "expires_at": payload["expires_at"],
+        "resolved_epoch": None,
+        "resolved_at": None,
+        "detail": None,
+    }
+    # deck notification only (deck-lane contract, see section
+    # header): title/purpose/expiry/node, never fields/token/
+    # manifest. Best-effort via _schedule_deck -> _publish_deck;
+    # deck failure never touches the prompt.
+    _schedule_deck("__vault_fill_prompt", {
+        "id": prompt_id,
+        "title": manifest["name"],
+        "purpose": manifest["purpose"],
+        "expires_at": payload["expires_at"],
+        "node_id": node_id,
+    })
+    return json.loads(json.dumps(payload))
+
+
+def vault_prompt_status(prompt_id):
+    """Metadata-only status -> {prompt_id, node_id, request_id,
+    name, recipient, status, created_at, expires_at, resolved_at}
+    or None when unknown/pruned. Never token, manifest, purpose,
+    fields, or ciphertext."""
+    _sweep_vault_prompts()
+    if not isinstance(prompt_id, str):
+        return None
+    entry = _vault_prompts.get(prompt_id)
+    if entry is None:
+        return None
+    return {key: entry[key] for key in (
+        "prompt_id", "node_id", "request_id", "name", "recipient",
+        "status", "created_at", "expires_at", "resolved_at")}
+
+
+def _forbidden_result_key(value):
+    """First ciphertext/value/token-ish key anywhere in a result
+    body, or None. The result channel carries an outcome word;
+    anything value-shaped riding it is exfiltration, refused."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            lowered = str(key).lower()
+            if any(word in lowered for word in (
+                    "ciphertext", "cipher_text", "token", "value",
+                    "plaintext")):
+                return str(key)
+            found = _forbidden_result_key(item)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _forbidden_result_key(item)
+            if found is not None:
+                return found
+    return None
+
+
+async def agent_list_vault_prompts(request):
+    """Agent poll: GET /vault-prompts?node_id=X ->
+    {prompts: [payload...]}, pending only, oldest first. The
+    payload (manifest envelope + one-time fill token) goes to the
+    authenticated agent and nowhere else."""
+    auth = _agent_authorized(request)
+    if auth is None:
+        return _err("relay key not configured", 503)
+    if not auth:
+        return _err("unauthorized", 401)
+    node_id = request.query_params.get("node_id", "")
+    if not _ID_RE.match(node_id):
+        return _err("node_id required (id shape)", 400)
+    _sweep_vault_prompts()
+    pending = [e for e in _vault_prompts.values()
+               if e["status"] == "pending"
+               and e["node_id"] == node_id]
+    pending.sort(key=lambda e: e["created_epoch"])
+    return _json({"prompts": [
+        json.loads(json.dumps(e["payload"])) for e in pending]})
+
+
+async def agent_post_vault_prompt_result(request):
+    """Agent outcome: POST /vault-prompts/{prompt_id}/result
+    {outcome: filled|cancelled|expired|refused, detail?}.
+    Terminal + deck clear. Any ciphertext/value/token key, at
+    any depth, refuses the whole post and leaves the prompt
+    pending. Same-outcome re-post is idempotent (agent retry);
+    a different outcome after terminal is 409."""
+    auth = _agent_authorized(request)
+    if auth is None:
+        return _err("relay key not configured", 503)
+    if not auth:
+        return _err("unauthorized", 401)
+    _sweep_vault_prompts()
+    payload, err = await _read_json(request, 16 * 1024)
+    if err:
+        return err
+    forbidden = _forbidden_result_key(payload)
+    if forbidden is not None:
+        return _err("result must not carry ciphertext/value/token "
+                    "keys: " + forbidden, 400)
+    if set(payload) - {"outcome", "detail"}:
+        return _err("result carries only outcome and detail", 400)
+    outcome = payload.get("outcome")
+    if outcome not in VAULT_PROMPT_OUTCOMES:
+        return _err("outcome must be filled|cancelled|expired|"
+                    "refused", 400)
+    detail = payload.get("detail")
+    if detail is not None and (not isinstance(detail, str)
+                               or len(detail) > 512):
+        return _err("detail must be a string (max 512)", 400)
+    prompt_id = request.path_params["prompt_id"]
+    entry = _vault_prompts.get(prompt_id)
+    if entry is None:
+        return _err("vault prompt not found", 404)
+    if entry["status"] != "pending":
+        if entry["status"] == outcome:
+            return _json({"ok": True, "prompt_id": prompt_id,
+                          "status": outcome})
+        return _err("vault prompt already terminal: "
+                    + entry["status"], 409)
+    _resolve_vault_prompt(entry, outcome, detail)
+    return _json({"ok": True, "prompt_id": prompt_id,
+                  "status": outcome})
+
+
 # --- approval history ledger (approval_ledger.py) ---------------------------
 # Append-only audit record, oz dec 17: proposed + resolved events,
 # summary only, never canonical/nonce/signature. Ledger failure
@@ -3441,6 +3773,10 @@ def routes():
         Route(p + "/push/code", agent_post_push_code, methods=["POST"]),
         Route(p + "/push/subscriptions",
               agent_delete_push_subscriptions, methods=["DELETE"]),
+        Route(p + "/vault-prompts", agent_list_vault_prompts,
+              methods=["GET"]),
+        Route(p + "/vault-prompts/{prompt_id}/result",
+              agent_post_vault_prompt_result, methods=["POST"]),
         # page-side
         Route(p + "/page/proposals/{request_id}", page_get_proposal,
               methods=["GET", "OPTIONS"]),

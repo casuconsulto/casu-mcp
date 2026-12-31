@@ -4,6 +4,7 @@ The relay is untrusted transport: these tests pin the mailbox contract
 (local-agent relay.go), the agent/page auth split, expiry, and caps.
 Signature verification is the agent's job and is tested there.
 """
+import asyncio
 import base64
 import hashlib
 import json
@@ -1436,3 +1437,267 @@ def test_settings_max_signable_default_migration_and_bounds(
         assert r.json()["settings"]["max_signable"] == 1
         r = c.get(P + "/settings/old-node", headers=AGENT)
         assert r.json()["settings"]["max_signable"] == 1
+
+
+# --- vault fill prompts (phase 4, oz dec 31 2026) -------------------------
+# Creator deposits manifest envelope + fill token; agent polls and
+# owns the window; deck notifies only. Load-bearing: token/fields
+# ride the authenticated agent poll and nothing else -- not deck
+# args, not status, not result posts.
+
+VAULT_TOKEN = "fill-token-SECRET-0123456789"
+
+
+def vault_envelope(request_id="vault-req-1", minutes=60, **over):
+    # upstream manifest shape: expires_at is epoch seconds
+    manifest = {
+        "request_id": request_id, "name": "example api key",
+        "purpose": "wire the thing",
+        "fields": [{"name": "api_key", "label": "API key",
+                    "kind": "secret", "required": True}],
+        "scope": {"service": "example"},
+        "recipient": "example-service",
+        "recipient_pubkey_spki_b64": "UFVCTElL",
+        "suite": "RSA-OAEP-3072-SHA256+AES-256-GCM",
+        "fill_endpoint": "/api/requests/%s/fill" % request_id,
+        "expires_at": int(time.time()) + minutes * 60,
+        "template_version": 1, "sig_format": "ecdsa-der",
+    }
+    manifest.update(over)
+    return {"manifest": manifest,
+            "signature_b64": "c2lnbmF0dXJlLXNpZ25hdHVyZQ==",
+            "identity_pubkey_spki_b64": "aWRlbnRpdHktaWRlbnRpdHk="}
+
+
+def create_vault_prompt(node_id="FLYUSA-32", envelope=None,
+                        token=VAULT_TOKEN):
+    # create inside a running loop so the deck fan-out task runs,
+    # exactly as the creator tool calls it
+    async def go():
+        prompt = relay.create_vault_prompt(
+            node_id, envelope or vault_envelope(), token)
+        await asyncio.sleep(0.05)
+        return prompt
+    return asyncio.run(go())
+
+
+def test_vault_prompt_create_list_result_flow(monkeypatch):
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    prompt = create_vault_prompt()
+    assert set(prompt) == {"prompt_id", "node_id", "nonce",
+                           "manifest_envelope", "fill_token",
+                           "expires_at"}
+    assert prompt["node_id"] == "FLYUSA-32"
+    assert prompt["fill_token"] == VAULT_TOKEN
+    assert prompt["nonce"] and prompt["prompt_id"].startswith("vp-")
+    # deck notification only: exact args, no token/fields/manifest
+    assert len(posted) == 1
+    cmd, args = posted[0]
+    assert cmd == "__vault_fill_prompt"
+    assert args == {"id": prompt["prompt_id"],
+                    "title": "example api key",
+                    "purpose": "wire the thing",
+                    "expires_at": prompt["expires_at"],
+                    "node_id": "FLYUSA-32"}
+    assert VAULT_TOKEN not in json.dumps(posted)
+    assert "api_key" not in json.dumps(posted)
+    with client() as c:
+        # auth required on both agent routes
+        assert c.get(P + "/vault-prompts?node_id=FLYUSA-32"
+                     ).status_code == 401
+        bad = {"authorization": "Bearer wrong"}
+        assert c.get(P + "/vault-prompts?node_id=FLYUSA-32",
+                     headers=bad).status_code == 401
+        assert c.post(P + "/vault-prompts/%s/result"
+                      % prompt["prompt_id"],
+                      json={"outcome": "filled"}
+                      ).status_code == 401
+        # node_id required and id-shaped
+        assert c.get(P + "/vault-prompts",
+                     headers=AGENT).status_code == 400
+        # other nodes see nothing; the named node gets the payload
+        r = c.get(P + "/vault-prompts?node_id=other-node",
+                  headers=AGENT)
+        assert r.json() == {"prompts": []}
+        r = c.get(P + "/vault-prompts?node_id=FLYUSA-32",
+                  headers=AGENT)
+        assert r.status_code == 200
+        assert r.json() == {"prompts": [prompt]}
+        # result resolves terminal + deck clear
+        r = c.post(P + "/vault-prompts/%s/result"
+                   % prompt["prompt_id"],
+                   json={"outcome": "filled"}, headers=AGENT)
+        assert r.status_code == 200
+        assert r.json()["status"] == "filled"
+        assert wait_for(lambda: len(posted) == 2)
+        assert posted[1] == ("__vault_fill_prompt_clear",
+                             {"id": prompt["prompt_id"],
+                              "resolution": "filled"})
+        # pending only: gone from the poll
+        r = c.get(P + "/vault-prompts?node_id=FLYUSA-32",
+                  headers=AGENT)
+        assert r.json() == {"prompts": []}
+        # same-outcome re-post idempotent, no second clear;
+        # a different outcome after terminal conflicts
+        r = c.post(P + "/vault-prompts/%s/result"
+                   % prompt["prompt_id"],
+                   json={"outcome": "filled"}, headers=AGENT)
+        assert r.status_code == 200
+        r = c.post(P + "/vault-prompts/%s/result"
+                   % prompt["prompt_id"],
+                   json={"outcome": "cancelled"}, headers=AGENT)
+        assert r.status_code == 409
+        time.sleep(0.2)
+        assert len(posted) == 2
+        # unknown prompt 404s
+        r = c.post(P + "/vault-prompts/vp-nope/result",
+                   json={"outcome": "filled"}, headers=AGENT)
+        assert r.status_code == 404
+    # status is metadata only, exact keys, nothing secret-shaped
+    status = relay.vault_prompt_status(prompt["prompt_id"])
+    assert set(status) == {"prompt_id", "node_id", "request_id",
+                           "name", "recipient", "status",
+                           "created_at", "expires_at", "resolved_at"}
+    assert status["status"] == "filled"
+    assert status["request_id"] == "vault-req-1"
+    assert status["resolved_at"] is not None
+    blob = json.dumps(status)
+    assert VAULT_TOKEN not in blob
+    assert "manifest" not in blob and "api_key" not in blob
+    assert relay.vault_prompt_status("vp-nope") is None
+
+
+def test_vault_prompt_result_rejects_value_keys():
+    prompt = create_vault_prompt()
+    pid = prompt["prompt_id"]
+    with client() as c:
+        for body in (
+                {"outcome": "filled", "ciphertext_b64": "SECRET"},
+                {"outcome": "filled", "value": "SECRET"},
+                {"outcome": "filled", "values": {"api_key": "x"}},
+                {"outcome": "filled", "fill_token": VAULT_TOKEN},
+                {"outcome": "filled",
+                 "detail": {"nested": {"token": "SECRET"}}},
+                {"outcome": "filled", "surprise": "extra"},
+                {"outcome": "done"},
+                {"detail": "no outcome"}):
+            r = c.post(P + "/vault-prompts/%s/result" % pid,
+                       json=body, headers=AGENT)
+            assert r.status_code == 400, body
+            # refused posts leave the prompt pending
+            assert relay.vault_prompt_status(pid)["status"] \
+                == "pending"
+        r = c.post(P + "/vault-prompts/%s/result" % pid,
+                   json={"outcome": "cancelled",
+                         "detail": "oz cancelled"}, headers=AGENT)
+        assert r.status_code == 200
+    assert relay.vault_prompt_status(pid)["status"] == "cancelled"
+
+
+def test_vault_prompt_dedupe_same_request(monkeypatch):
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    first = create_vault_prompt()
+    # asked again (even with a rotated token / other node): the
+    # pending prompt is returned as-is, no second deck fan-out
+    second = create_vault_prompt(
+        node_id="other-node",
+        envelope=vault_envelope(name="renamed"),
+        token="rotated-token-SECRET-9876543210")
+    assert second == first
+    assert len(posted) == 1
+    with client() as c:
+        r = c.get(P + "/vault-prompts?node_id=FLYUSA-32",
+                  headers=AGENT)
+        assert r.json() == {"prompts": [first]}
+        c.post(P + "/vault-prompts/%s/result" % first["prompt_id"],
+               json={"outcome": "refused",
+                     "detail": "identity mismatch"}, headers=AGENT)
+    # terminal does not block a fresh prompt for the same request
+    third = create_vault_prompt()
+    assert third["prompt_id"] != first["prompt_id"]
+    assert third["nonce"] != first["nonce"]
+
+
+def test_vault_prompt_expiry_sweep(monkeypatch):
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    prompt = create_vault_prompt(envelope=vault_envelope(minutes=5))
+    assert len(posted) == 1
+    real_now = relay.now_fn
+    monkeypatch.setattr(relay, "now_fn", lambda: real_now() + 6 * 60)
+    with client() as c:
+        # lazy sweep on list: expired is terminal, not pending
+        r = c.get(P + "/vault-prompts?node_id=FLYUSA-32",
+                  headers=AGENT)
+        assert r.json() == {"prompts": []}
+        assert wait_for(lambda: len(posted) == 2)
+        assert posted[1] == ("__vault_fill_prompt_clear",
+                             {"id": prompt["prompt_id"],
+                              "resolution": "expired"})
+        # a late filled result conflicts with the expiry
+        r = c.post(P + "/vault-prompts/%s/result"
+                   % prompt["prompt_id"],
+                   json={"outcome": "filled"}, headers=AGENT)
+        assert r.status_code == 409
+    status = relay.vault_prompt_status(prompt["prompt_id"])
+    assert status["status"] == "expired"
+    assert VAULT_TOKEN not in json.dumps(status)
+
+
+def test_vault_prompt_validation(monkeypatch):
+    posted = []
+    monkeypatch.setattr(deck_cards, "_command_poster",
+                        recording_poster(posted))
+    good = vault_envelope()
+    cases = [
+        ("bad node!", good, VAULT_TOKEN),
+        ("", good, VAULT_TOKEN),
+        ("FLYUSA-32", good, "short"),
+        ("FLYUSA-32", good, "has whitespace in it........"),
+        ("FLYUSA-32", good, "x" * 513),
+        ("FLYUSA-32", {"manifest": good["manifest"]}, VAULT_TOKEN),
+        ("FLYUSA-32", dict(good, extra="smuggled"), VAULT_TOKEN),
+        ("FLYUSA-32", dict(good, signature_b64="x" * 4097),
+         VAULT_TOKEN),
+        ("FLYUSA-32", vault_envelope(request_id="bad id!"),
+         VAULT_TOKEN),
+        ("FLYUSA-32", vault_envelope(name=""), VAULT_TOKEN),
+        ("FLYUSA-32", vault_envelope(purpose="x" * 2001),
+         VAULT_TOKEN),
+        ("FLYUSA-32", vault_envelope(recipient=None), VAULT_TOKEN),
+        ("FLYUSA-32", vault_envelope(minutes=-5), VAULT_TOKEN),
+        ("FLYUSA-32", vault_envelope(minutes=40 * 24 * 60),
+         VAULT_TOKEN),
+    ]
+    for node_id, envelope, token in cases:
+        with pytest.raises(ValueError):
+            relay.create_vault_prompt(node_id, envelope, token)
+    missing = vault_envelope()
+    del missing["manifest"]["expires_at"]
+    with pytest.raises(ValueError):
+        relay.create_vault_prompt("FLYUSA-32", missing, VAULT_TOKEN)
+    # nothing deposited, nothing fanned out, token in no message
+    assert relay._vault_prompts == {}
+    assert posted == []
+    # rfc3339 manifest expiry is accepted alongside epoch seconds
+    iso = vault_envelope(expires_at=rfc3339(
+        datetime.now(timezone.utc) + timedelta(hours=2)))
+    prompt = create_vault_prompt(envelope=iso)
+    assert prompt["expires_at"].endswith("Z")
+
+
+def test_vault_prompt_routes_fail_closed_without_key(monkeypatch):
+    prompt = create_vault_prompt()
+    monkeypatch.delenv("LOCAL_AGENT_RELAY_KEY")
+    with client() as c:
+        assert c.get(P + "/vault-prompts?node_id=FLYUSA-32",
+                     headers=AGENT).status_code == 503
+        assert c.post(P + "/vault-prompts/%s/result"
+                      % prompt["prompt_id"],
+                      json={"outcome": "filled"},
+                      headers=AGENT).status_code == 503
