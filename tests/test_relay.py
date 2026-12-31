@@ -1259,3 +1259,123 @@ def test_deck_delivery_expiry_clear_without_sweep(monkeypatch):
             cmd == "__local_proposal_clear"
             and a.get("resolution") == "expired"
             for cmd, a in posted))
+
+
+# --- agent settings: dec 30 cap raise + old-default migration -----------
+
+def _settings_state(tmp_path, monkeypatch, data=None):
+    path = tmp_path / "local-agent-settings.json"
+    monkeypatch.setenv("LOCAL_AGENT_SETTINGS_STATE", str(path))
+    if data is not None:
+        path.write_text(json.dumps(data))
+    return path
+
+
+def test_settings_defaults_are_high_cap(tmp_path, monkeypatch):
+    path = _settings_state(tmp_path, monkeypatch)
+    assert relay.SETTINGS_DEFAULTS["max_live_ssh"] == 64
+    assert relay.SETTINGS_DEFAULTS["queue_max_queued"] == 64
+    assert relay.SETTINGS_BOUNDS["max_live_ssh"] == (1, 256)
+    assert relay.SETTINGS_BOUNDS["queue_max_queued"] == (1, 256)
+    with client() as c:
+        r = c.get(P + "/settings/flyusa-32", headers=AGENT)
+        assert r.status_code == 200
+        assert r.json()["settings"]["max_live_ssh"] == 64
+        assert r.json()["settings"]["queue_max_queued"] == 64
+        r = c.get(P + "/page/settings/flyusa-32", headers=PAGE)
+        assert r.status_code == 200
+        assert r.json()["settings"]["max_live_ssh"] == 64
+    # no persisted record -> nothing to migrate, no file created
+    assert not path.exists()
+
+
+def test_settings_old_defaults_migrate_on_load(tmp_path, monkeypatch):
+    path = _settings_state(tmp_path, monkeypatch, {
+        "flyusa-32": {
+            "max_live_ssh": 3, "queue_max_queued": 8,
+            "ssh_ttl_default_seconds": 7200,
+            "updated_at": "2026-12-24T00:00:00Z",
+            "updated_by": "passkey-session"},
+        "other-node": {"max_live_ssh": 3, "queue_max_queued": 8},
+    })
+    with client() as c:
+        # the running agent's settings poll sees the high cap
+        r = c.get(P + "/settings/flyusa-32", headers=AGENT)
+        assert r.status_code == 200
+        settings = r.json()["settings"]
+        assert settings["max_live_ssh"] == 64
+        assert settings["queue_max_queued"] == 64
+        # custom values + audit metadata preserved
+        assert settings["ssh_ttl_default_seconds"] == 7200
+        assert r.json()["updated_by"] == "passkey-session"
+        # second poll: stable, no re-migration churn
+        r = c.get(P + "/settings/flyusa-32", headers=AGENT)
+        assert r.json()["settings"]["max_live_ssh"] == 64
+    on_disk = json.loads(path.read_text())
+    rec = on_disk["flyusa-32"]
+    assert rec["max_live_ssh"] == 64
+    assert rec["queue_max_queued"] == 64
+    assert rec["ssh_ttl_default_seconds"] == 7200
+    assert rec["updated_by"] == "passkey-session"
+    assert rec[relay.SETTINGS_CAP_MIGRATION_KEY] is True
+    # other nodes migrate on their own load, not as a side effect
+    assert on_disk["other-node"] == {
+        "max_live_ssh": 3, "queue_max_queued": 8}
+
+
+def test_settings_custom_values_not_clobbered(tmp_path, monkeypatch):
+    _settings_state(tmp_path, monkeypatch, {
+        "custom-node": {"max_live_ssh": 2, "queue_max_queued": 16},
+        "mixed-max": {"max_live_ssh": 3, "queue_max_queued": 16},
+        "mixed-queue": {"max_live_ssh": 2, "queue_max_queued": 8},
+    })
+    with client() as c:
+        def caps(node):
+            r = c.get(P + "/settings/" + node, headers=AGENT)
+            assert r.status_code == 200
+            s = r.json()["settings"]
+            return s["max_live_ssh"], s["queue_max_queued"]
+        assert caps("custom-node") == (2, 16)
+        # each old-default key migrates independently
+        assert caps("mixed-max") == (64, 16)
+        assert caps("mixed-queue") == (2, 64)
+
+
+def test_settings_deliberate_old_values_respected_after_migration(
+        tmp_path, monkeypatch):
+    _settings_state(tmp_path, monkeypatch, {
+        "flyusa-32": {
+            "max_live_ssh": 3, "queue_max_queued": 8,
+            relay.SETTINGS_CAP_MIGRATION_KEY: True},
+    })
+    with client() as c:
+        r = c.get(P + "/settings/flyusa-32", headers=AGENT)
+        assert r.json()["settings"]["max_live_ssh"] == 3
+        assert r.json()["settings"]["queue_max_queued"] == 8
+
+
+def test_settings_put_bounds_and_deliberate_low_cap(
+        tmp_path, monkeypatch):
+    _settings_state(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(deck_cards, "session_valid",
+                        lambda request: True)
+    monkeypatch.setattr(deck_cards, "session_auth_method",
+                        lambda request: "passkey-session")
+    with client() as c:
+        r = c.put(P + "/page/settings/flyusa-32", headers=PAGE,
+                  json={"settings": {"max_live_ssh": 256,
+                                     "queue_max_queued": 256}})
+        assert r.status_code == 200
+        assert r.json()["settings"]["max_live_ssh"] == 256
+        assert r.json()["settings"]["queue_max_queued"] == 256
+        r = c.put(P + "/page/settings/flyusa-32", headers=PAGE,
+                  json={"settings": {"max_live_ssh": 257}})
+        assert r.status_code == 400
+        # a deliberate low cap written after dec 30 sticks
+        r = c.put(P + "/page/settings/flyusa-32", headers=PAGE,
+                  json={"settings": {"max_live_ssh": 3,
+                                     "queue_max_queued": 8}})
+        assert r.status_code == 200
+        r = c.get(P + "/settings/flyusa-32", headers=AGENT)
+        assert r.json()["settings"]["max_live_ssh"] == 3
+        assert r.json()["settings"]["queue_max_queued"] == 8

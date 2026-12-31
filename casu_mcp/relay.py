@@ -270,6 +270,7 @@ _push_tasks = set()      # strong refs to in-flight fan-out tasks
 _deck_tasks = set()      # strong refs to in-flight deck publishes
 _deck_delivery = {}      # request_id -> delivery-loop task
 _deck_unconfigured_warned = False  # log poster-None once, not per proposal
+_settings_migration_logged = set()  # (node_id, keys) already audit-logged
 
 # transport seam for tests: async (endpoint, headers, body) -> status.
 # None = real httpx POST to the push service.
@@ -293,6 +294,7 @@ def _reset_for_tests():
     _subs_cache = None
     _subs_cache_path = None
     _deck_unconfigured_warned = False
+    _settings_migration_logged.clear()
 
 
 def _sweep():
@@ -589,7 +591,7 @@ def _sanitize_cap_override(raw):
         "id": _clean_str(raw.get("id"), 128),
         "admit_request_id": _clean_str(
             raw.get("admit_request_id"), 128),
-        "max_live_ssh": _clean_int(raw.get("max_live_ssh"), 2, 4),
+        "max_live_ssh": _clean_int(raw.get("max_live_ssh"), 2, 256),
         "expires_at": _clean_str(raw.get("expires_at"), 40),
         "issued_at": _clean_str(raw.get("issued_at"), 40),
     }
@@ -619,7 +621,7 @@ def _sanitize_queue_object(raw):
             _clean_str(i, 512) for i in approver_ids[:16]
             if _clean_str(i, 512)] if isinstance(approver_ids, list)
         else [],
-        "max_live_ssh": _clean_int(raw.get("max_live_ssh"), 1, 4)
+        "max_live_ssh": _clean_int(raw.get("max_live_ssh"), 1, 256)
         or 1,
         "live_ssh_grants": _sanitize_live_ssh_grants(
             raw.get("live_ssh_grants")) or [],
@@ -662,7 +664,7 @@ def _set_queue_snapshot(node_id, body):
         if legacy_grants is not None:
             merged["live_ssh_grants"] = legacy_grants
         if cap is not None:
-            max_live = _clean_int(cap.get("max_live_ssh"), 1, 4)
+            max_live = _clean_int(cap.get("max_live_ssh"), 1, 256)
             if max_live is not None:
                 merged["max_live_ssh"] = max_live
         snap["queue"] = merged
@@ -749,7 +751,7 @@ def _active_cap_override(node_id=None):
             "id": record.get("override_id"),
             "admit_request_id": admit_id,
             "max_live_ssh": _clean_int(
-                signed.get("max_live_ssh"), 2, 4),
+                signed.get("max_live_ssh"), 2, 256),
             "expires_at": record.get("expires_at"),
             "issued_at": _clean_str(signed.get("issued_at"), 40),
         }.items() if v is not None}
@@ -2726,8 +2728,8 @@ def _store_cap_override(node_id, message):
                           cors=True)
     max_live = signed.get("max_live_ssh")
     if not isinstance(max_live, int) or isinstance(max_live, bool) \
-            or not 2 <= max_live <= 4:
-        return None, _err("max_live_ssh must be an integer in 2..4",
+            or not 2 <= max_live <= 256:
+        return None, _err("max_live_ssh must be an integer in 2..256",
                           400, cors=True)
     expires = _parse_iso_epoch(signed.get("expires_at"))
     now = now_fn()
@@ -3077,16 +3079,27 @@ async def page_post_push_subscribe(request):
 
 
 # --- persistent agent settings (oz dec 24, infra panel) ---
-SETTINGS_DEFAULTS = {"max_live_ssh": 3,
+# oz dec 30 2026: ssh grant cap effectively removed -- defaults
+# 64 live / 64 queued, bounds to 256. Persisted records still
+# carrying the old defaults (3 / 8) migrate to 64 / 64 on load
+# (below), so a running agent picks the high cap up on its next
+# settings poll with no reinstall; custom values are preserved.
+SETTINGS_DEFAULTS = {"max_live_ssh": 64,
     "ssh_ttl_default_seconds": 3600, "ssh_ttl_max_seconds": 14400,
-    "proposal_expiry_seconds": 900, "queue_max_queued": 8,
+    "proposal_expiry_seconds": 900, "queue_max_queued": 64,
     "queued_ttl_seconds": 14400}
-SETTINGS_BOUNDS = {"max_live_ssh": (1, 4),
+SETTINGS_BOUNDS = {"max_live_ssh": (1, 256),
     "ssh_ttl_default_seconds": (60, 14400),
     "ssh_ttl_max_seconds": (60, 14400),
     "proposal_expiry_seconds": (60, 3600),
-    "queue_max_queued": (1, 32),
+    "queue_max_queued": (1, 256),
     "queued_ttl_seconds": (300, 86400)}
+# pre-dec-30 defaults, for the one-time persisted-record migration
+SETTINGS_LEGACY_DEFAULTS = {"max_live_ssh": 3, "queue_max_queued": 8}
+# stamped on a record once the migration has run (or on any
+# settings write after dec 30), so a later deliberate 3 / 8 set
+# through the panel is respected instead of re-migrated forever
+SETTINGS_CAP_MIGRATION_KEY = "_cap_defaults_migrated_2026_12_30"
 
 def _settings_path():
     return os.environ.get("LOCAL_AGENT_SETTINGS_STATE",
@@ -3100,11 +3113,66 @@ def _load_settings():
     except (OSError, ValueError):
         return {}
 
+def _store_settings(all_settings):
+    path = _settings_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)),
+                mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(all_settings, fh)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
 def _settings_for(node_id):
-    rec = _load_settings().get(node_id) or {}
+    all_settings = _load_settings()
+    rec = all_settings.get(node_id)
+    if not isinstance(rec, dict):
+        rec = {}
     out = dict(SETTINGS_DEFAULTS)
     out.update({k: rec[k] for k in SETTINGS_DEFAULTS
-                if isinstance(rec.get(k), int)})
+                if isinstance(rec.get(k), int)
+                and not isinstance(rec.get(k), bool)})
+    if not rec.get(SETTINGS_CAP_MIGRATION_KEY):
+        # one-time migration: a persisted value still equal to
+        # the old default was never a deliberate choice the
+        # record can prove, and oz dec 30 wants the cap gone.
+        # Each key migrates independently; any other value
+        # (custom cap, ttls, updated_at/by, extra keys) is
+        # preserved untouched.
+        migrated = {}
+        for key, old in SETTINGS_LEGACY_DEFAULTS.items():
+            value = rec.get(key)
+            if isinstance(value, int) \
+                    and not isinstance(value, bool) \
+                    and value == old:
+                out[key] = SETTINGS_DEFAULTS[key]
+                migrated[key] = (old, out[key])
+        if migrated:
+            new_rec = dict(rec)
+            for key in migrated:
+                new_rec[key] = out[key]
+            new_rec[SETTINGS_CAP_MIGRATION_KEY] = True
+            all_settings[node_id] = new_rec
+            log_key = (node_id, tuple(sorted(migrated)))
+            try:
+                _store_settings(all_settings)
+            except OSError:
+                # serve the migrated values anyway; the agent
+                # poll must not fail on a state-write hiccup,
+                # and the next load retries the persist
+                if log_key not in _settings_migration_logged:
+                    _settings_migration_logged.add(log_key)
+                    log.warning(
+                        "agent settings cap migration for node=%s "
+                        "%s could not persist; serving migrated "
+                        "values", node_id, migrated, exc_info=True)
+            else:
+                if log_key not in _settings_migration_logged:
+                    _settings_migration_logged.add(log_key)
+                    log.warning(
+                        "agent settings migrated node=%s %s "
+                        "(oz dec 30 cap raise; custom values "
+                        "preserved)", node_id, migrated)
     return {"node_id": node_id, "settings": out,
             "updated_at": rec.get("updated_at"),
             "updated_by": rec.get("updated_by")}
@@ -3145,15 +3213,11 @@ async def page_settings(request):
         now_fn(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cur["updated_by"] = deck_cards.session_auth_method(request) \
         or "session"
+    # a post-dec-30 write is current-schema: stamp the migration
+    # marker so even a deliberate 3 / 8 here is never re-migrated
+    cur[SETTINGS_CAP_MIGRATION_KEY] = True
     all_settings[node_id] = cur
-    path = _settings_path()
-    os.makedirs(os.path.dirname(os.path.abspath(path)),
-                mode=0o700, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as fh:
-        json.dump(all_settings, fh)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _store_settings(all_settings)
     log.warning("agent settings updated node=%s by=%s %s",
                 node_id, cur["updated_by"],
                 {k: cur[k] for k in SETTINGS_DEFAULTS})

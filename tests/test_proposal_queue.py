@@ -208,7 +208,7 @@ def test_blocked_on_cap_override_round_trip(clean):
                      headers=PAGE).status_code == 404
         # override shape checks (exact contract endpoint)
         assert c.post(P + "/page/cap-overrides",
-                      json=override_body(max_live=5),
+                      json=override_body(max_live=257),
                       headers=PAGE).status_code == 400
         assert c.post(P + "/page/cap-overrides",
                       json=override_body(admit="req-unknown"),
@@ -611,3 +611,25 @@ def test_blocked_head_queued_wire_derives_blocked_on_cap(clean):
     view = relay._queue_view("flyusa-32")["queue"]
     assert view["queued"][0]["queue_state"] == "blocked-on-cap"
     assert view["approver_credential_ids"] == ["cred-1"]
+
+
+def test_high_ssh_cap_snapshot_and_override_accepted(clean):
+    # oz dec 30: cap effectively removed (default 64, bound 256);
+    # queue snapshots and signed overrides carrying a high cap
+    # must pass the relay sanitizers, not drop to 1 / 400.
+    blocked = ssh_payload(
+        minutes=240, queue_state="blocked-on-cap", queue_position=1,
+        queue={"max_live_ssh": 64, "live_ssh_grants": [],
+               "signable": None, "queued": [], "cap_override": None})
+    with client() as c:
+        assert c.post(P + "/proposals", json=blocked,
+                      headers=AGENT).status_code == 200
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        assert queue["max_live_ssh"] == 64
+        r = c.post(P + "/page/cap-overrides", headers=PAGE,
+                   json=override_body(max_live=64))
+        assert r.status_code == 200
+        queue = c.get(P + "/page/queue/flyusa-32",
+                      headers=PAGE).json()["queue"]
+        assert queue["cap_override"]["max_live_ssh"] == 64
