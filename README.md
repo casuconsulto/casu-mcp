@@ -74,6 +74,10 @@ relay and card-bus contracts, deployment history — is preserved in
     write (url + metadata back, never content);
     paste_list/disable/delete are operator tier, hidden from
     and refused to narrow grants
+  - `/logs` — polybius central structured logs, read-only:
+    logs_search/logs_problems/logs_kinds/logs_event over the
+    same filter object + state envelope as viewer/cli;
+    operator-reachable, reads audited (logs.read, no contents)
   - `/local` — proposing commands for the author's laptop, which the
     laptop claims and the author approves by passkey — this service
     issues nothing by itself
@@ -81,7 +85,7 @@ relay and card-bus contracts, deployment history — is preserved in
   server (dynamic client registration, pkce, rotating refresh
   tokens), so an mcp client registers itself and the author only
   consents in a browser. consent picks the grant tier — casu + wiki only, casu only,
-  operator (16 endpoints; no bouncer/discord/local/vault/cads/substack/go),
+  operator (17 endpoints; no bouncer/discord/local/vault/cads/substack/go),
   or everything — plus a customizable refresh duration (1h/24h/
   7d/30d). a downscoped token opens only its tier's endpoints
   (403 elsewhere); that is the foreign-agent door. `/casu` also

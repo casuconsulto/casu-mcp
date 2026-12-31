@@ -68,6 +68,7 @@ OPERATOR_SCOPE = "mcp:operator"
 # a chassis test pins the two lists equal).
 ALL_ENDPOINTS = (
     "blog", "bouncer", "cads", "casu", "dashboard", "discord", "fetch",
+    "logs",
     "elicit", "gigglebitch", "go", "kinesys", "local", "player",
     "paste", "pond", "ransom", "substack", "tacitus", "tasks",
     "trackist", "up",
@@ -79,7 +80,7 @@ ALL_ENDPOINTS = (
 # paste is operator-reachable; its manage tools gate per-tool
 # inside the module (narrow mcp:paste grant creates only).
 OPERATOR_ENDPOINTS = (
-    "blog", "casu", "dashboard", "elicit", "fetch", "gigglebitch",
+    "blog", "casu", "dashboard", "elicit", "fetch", "gigglebitch", "logs",
     "kinesys", "paste", "player", "pond", "ransom", "tacitus",
     "tasks", "trackist", "up", "wiki")
 GRANT_SCOPES = ("mcp:casu mcp:wiki", "mcp:casu",
@@ -272,11 +273,23 @@ def access_token_scope(token):
     return row["scope"]
 
 
+def access_token_principal(token):
+    """{client_id, scope} of a live OAuth access token, else
+    None. Principal identity for read auditing (logs module);
+    never returns token material."""
+    if not token:
+        return None
+    row = store().get_token(token, "access")
+    if row is None or row["expires"] <= _now():
+        return None
+    return {"client_id": row["client_id"], "scope": row["scope"]}
+
+
 def scope_endpoints(scope):
     """Endpoint names a granted scope reaches (proxy allowlist
     and endpoint enforcement share this one map).
 
-    Bare "mcp" = all 23. "mcp:operator" = OPERATOR_ENDPOINTS.
+    Bare "mcp" = all 24. "mcp:operator" = OPERATOR_ENDPOINTS.
     "mcp:<property>" parts name endpoints directly. Anything
     else (incl. no scope) reaches nothing — fail closed.
     """

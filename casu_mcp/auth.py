@@ -29,6 +29,27 @@ def current_scope():
     return _current_scope.get()
 
 
+# Principal (client_id + scope) of the request being served,
+# for read auditing. Static bearer = box loopback tooling.
+_current_principal = contextvars.ContextVar("casu_mcp_principal",
+                                            default=None)
+
+
+def current_principal():
+    return _current_principal.get()
+
+
+def grant_principal(headers):
+    header = headers.get("authorization", "")
+    if not header.startswith("Bearer "):
+        return None
+    presented = header[len("Bearer "):]
+    token = expected_token()
+    if token and hmac.compare_digest(presented, token):
+        return {"client_id": "static-bearer", "scope": "mcp"}
+    return oauth.access_token_principal(presented)
+
+
 def grant_scope(headers):
     """Scope string for a credential, or None when invalid."""
     header = headers.get("authorization", "")
@@ -120,6 +141,7 @@ class BearerAuthMiddleware:
         status = authorization_status(headers, scope.get("path", ""))
         if status == "ok":
             _current_scope.set(grant_scope(headers))
+            _current_principal.set(grant_principal(headers))
             await self.app(scope, receive, send)
             return
         forbidden = status == "forbidden"

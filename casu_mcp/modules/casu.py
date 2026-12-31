@@ -18,7 +18,7 @@ proxy-first): casu_mcp_list is the map, casu_tools(endpoint)
 returns that module's real tool descriptions + schemas,
 casu_call(endpoint, tool, args) forwards in-process — all
 gated by the caller's tier allowlist (oauth.scope_endpoints:
-narrow casu+wiki, operator 16 endpoints, full all 23).
+narrow casu+wiki, operator 17 endpoints, full all 24).
 casu_spec_new is deliberately excluded: scaffold writes to the
 specs repo and the box has no specs checkout or push
 credentials. Answers and done in elicit are oz's — no
