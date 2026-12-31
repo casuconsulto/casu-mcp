@@ -463,11 +463,15 @@ def build(client=None, fetch=None, tasks_client=None,
         "agent last-known), source (push|direct + endpoint), "
         "phase, age_seconds, stale, heartbeat age. Filter by "
         "producer_class / active / stale. Test records "
-        "excluded unless include_test. Read-only."))
+        "excluded unless include_test. include_history=true "
+        "adds each record's step history (advancing/info "
+        "events); default lean, history_count only. "
+        "Read-only."))
     async def progress_list(
             producer_class: Optional[str] = None,
             active: bool = False, stale: bool = False,
-            include_test: bool = False) -> dict:
+            include_test: bool = False,
+            include_history: bool = False) -> dict:
         if producer_class and producer_class not in (
                 "machine", "agent"):
             return {"ok": False,
@@ -487,6 +491,8 @@ def build(client=None, fetch=None, tasks_client=None,
             qs.append("stale=1")
         if include_test:
             qs.append("include_test=1")
+        if include_history:
+            qs.append("history=1")
         url = _progress_base() + "/progress.json"
         if qs:
             url += "?" + "&".join(qs)
