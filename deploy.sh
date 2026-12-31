@@ -215,6 +215,14 @@ copies = [
     # module .env on this box, assembled by casu-api deploy.
     ("CASU_PROGRESS_TOKEN", "/home/ubuntu/casu/.env",
      "CASU_PROGRESS_TOKEN"),
+    # mail scoped tokens (dec 31, spec casu-mail): twins in casu
+    # .env on this box, assembled by casu-api deploy.
+    ("CASU_MAIL_TOKEN_READ", "/home/ubuntu/casu/.env",
+     "CASU_MAIL_TOKEN_READ"),
+    ("CASU_MAIL_TOKEN_DRAFT", "/home/ubuntu/casu/.env",
+     "CASU_MAIL_TOKEN_DRAFT"),
+    ("CASU_MAIL_TOKEN_SEND", "/home/ubuntu/casu/.env",
+     "CASU_MAIL_TOKEN_SEND"),
 ]
 for name, src, key in copies:
     value = parse_env(src).get(key, "")

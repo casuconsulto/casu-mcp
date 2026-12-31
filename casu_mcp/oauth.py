@@ -68,7 +68,7 @@ OPERATOR_SCOPE = "mcp:operator"
 # a chassis test pins the two lists equal).
 ALL_ENDPOINTS = (
     "blog", "bouncer", "cads", "casu", "dashboard", "discord", "fetch",
-    "logs",
+    "logs", "mail",
     "elicit", "gigglebitch", "go", "kinesys", "local", "player",
     "paste", "pond", "ransom", "substack", "tacitus", "tasks",
     "trackist", "up",
