@@ -12,17 +12,17 @@ Shape:
 - ``POST /register`` (RFC 7591): issue a client_id; a secret only
   when the client asks for a confidential auth method. Public
   clients (``token_endpoint_auth_method: none``) rely on PKCE.
-- ``GET/POST /authorize``: consent page gated by oz's existing
-  passcode (or, dec 17, a webauthn passkey assertion — apex
-  rp_id casuconsulto.click, scope "mcp", legacy
-  mcp.casuconsulto.click credentials dual-rp — enrollment
-  passcode-gated,
-  assertion mints the same authorization code; see webauthn.py),
-  verified against its sha256 hash (the oauth service's own
-  ``OAUTH_PASSCODE_HASH``; dec 18 per-service passcodes,
-  passcodes.py — legacy shared ``MCP_PASSCODE_HASH`` only while
-  the own var is unset; NOT the dashboard or tasks/bidipoqo
-  passcode once set; plaintext is never stored or printed). PKCE S256 is required. Codes are
+- ``GET/POST /authorize``: consent page whose human identity
+  check is the unified-auth IdP (slice 2 cluster F, idp.py):
+  no consent session -> redirect through auth.casuconsulto.click
+  as client ``mcp-consent`` (code+PKCE), callback at
+  ``/authorize/idp-callback`` mints a 30-min signed session
+  cookie (principal + mcp:consent:grant scope + csrf) and
+  returns to the consent page with the shown scopes unchanged —
+  consent binds to what was shown, downscoped grants unchanged.
+  the consent passcode and mcp passkey doors are removed. this
+  server stays an authorization server for foreign agents; only
+  the human identity check moved. PKCE S256 is required. Codes are
   single-use, <=5 min.
 - ``POST /token``: authorization_code (PKCE verifier checked) and
   refresh_token (rotating) grants. Access tokens are opaque.
@@ -40,6 +40,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 import re
 import secrets
@@ -49,7 +50,9 @@ from urllib.parse import urlencode, urlparse
 
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from . import passcodes, webauthn
+from . import idp
+
+log = logging.getLogger(__name__)
 
 ISSUER = os.environ.get("MCP_ISSUER", "https://mcp.casuconsulto.click")
 RESOURCE = ISSUER
@@ -102,22 +105,16 @@ PUBLIC_PATHS = (
     "/.well-known/oauth-authorization-server",
     "/register",
     "/authorize",
+    "/authorize/idp-callback",
     "/token",
 )
 
-# passkey alternative to the consent passcode (dec 17): origin is
-# the issuer itself; rp_id is the issuer host for new enrollments
-# (per-host ruling dec 22/24, scope "mcp" in webauthn.py so an
-# approve-login credential cannot consent), with apex-era
-# casuconsulto.click records kept as dual-rp legacy login.
-# enrollment gated by the passcode; a login assertion mints the
-# same single-use code the passcode mints.
-_ISSUER_HOST = urlparse(ISSUER).hostname or "mcp.casuconsulto.click"
-PASSKEY_RP_ID = _ISSUER_HOST
-PASSKEY_LEGACY_RP_ID = webauthn.APEX_RP_ID \
-    if _ISSUER_HOST.endswith("." + webauthn.APEX_RP_ID) else None
-PASSKEY_ORIGIN = ISSUER.rstrip("/")
-PASSKEY_SURFACE = "oauth-consent"
+# consent session (IdP-minted, slice 2): signed cookie carrying
+# principal + scopes + csrf, 30 min. keyed by the mcp-consent
+# client secret (idp.py sign_payload).
+CONSENT_COOKIE = "__Host-mcp_consent_session"
+CONSENT_TTL = 30 * 60
+CONSENT_SCOPE = "mcp:consent:grant"
 
 
 def _hash(value):
@@ -332,13 +329,7 @@ def _error(status, error, description=""):
         headers={"cache-control": "no-store"})
 
 
-def _passcode_matches(passcode, env_name=passcodes.OAUTH_ENV):
-    """consent passcode check; token_minter passes its own env
-    name so each service's passcode is its own (dec 18)."""
-    return passcodes.matches(env_name, passcode)
-
-
-# authorize rate limit: failed passcode attempts per source ip
+# authorize rate limit: failed consent attempts per source ip
 _failures = {}
 
 
@@ -536,10 +527,9 @@ h1{{color:#7dff8a;font-size:1.3rem}}
 .card{{border:2px solid #2a4a2a;border-radius:6px;padding:1rem 1.25rem;
 background:#0e160e;box-shadow:4px 4px 0 #000}}
 .err{{color:#ff8a8a}}
-input[type=password]{{width:100%;box-sizing:border-box;padding:.8rem;font-size:1.1rem;
-background:#0a0f0a;color:#c8e6c8;border:2px solid #2a4a2a;border-radius:6px}}
 button{{width:100%;padding:.9rem;margin-top:1rem;font-size:1.05rem;font-family:inherit;
 background:#123d16;color:#7dff8a;border:2px solid #2a4a2a;border-radius:6px}}
+button.deny{{background:#3d1212;color:#ff8a8a}}
 .mut{{color:#8aa88a;font-size:.9rem}}
 </style></head><body><main>
 <h1>casu mcp</h1>
@@ -553,28 +543,13 @@ pick how much of it this grant opens:</p>
 <p class="mut">how long the grant lives (refresh credential;
 access tokens always last 1 hour):</p>
 {duration_options}
-<input type="hidden" name="username" value="oz" autocomplete="username">
-<label>passcode<br>
-<input type="password" name="passcode" autocomplete="current-password"
-autofocus required></label>
-<button type="submit">authorize</button>
+<button type="submit" name="decision" value="grant">authorize</button>
+<button type="submit" name="decision" value="deny" class="deny">deny</button>
 </form>
-<div id="passkey-ui" hidden>
-<button type="button" id="passkey-login">authorize with passkey</button>
-<button type="button" id="passkey-enroll">enroll a passkey
-(uses the passcode above)</button>
-<p class="mut" id="passkey-msg"></p>
-<p class="mut">enroll once in a synced authenticator (or on the
-phone) and the passkey works across devices, qr included. a
-desktop platform-bound passkey may not be detected on the phone
-— that can need one phone/synced enrollment. this credential
-consents here and logs into the token minter; it is not the
-approve login passkey and signs no proposals.</p>
-</div>
-<p class="mut">the oauth consent passcode (its own, not the dashboard's). this grants the client
-an access token; no secret changes hands.</p>
+<p class="mut">signed in as {principal} via auth.casuconsulto.click.
+this grants the client an access token for exactly the scope
+picked above; no secret changes hands.</p>
 </div></main>
-<script>{passkey_js}</script>
 <script>
 (function(){{
   var touched=false;
@@ -588,67 +563,6 @@ an access token; no secret changes hands.</p>
       document.querySelectorAll("input[name=grant_duration]")
         .forEach(function(d){{d.checked=d.value===want;}});
     }});}});
-}})();
-</script>
-<script>
-(function(){{
-  if(!pkSupported())return;
-  document.getElementById("passkey-ui").hidden=false;
-  var msg=document.getElementById("passkey-msg");
-  function params(){{var out={{}};
-    document.querySelectorAll("form input[type=hidden]").forEach(
-      function(el){{if(el.name!=="username")out[el.name]=el.value;}});
-    var grant=document.querySelector(
-      "input[name=grant_scope]:checked");
-    if(grant)out.grant_scope=grant.value;
-    var dur=document.querySelector(
-      "input[name=grant_duration]:checked");
-    if(dur)out.grant_duration=dur.value;
-    return out;}}
-  function fail(text){{msg.textContent=text+
-    " the passcode form above still works.";}}
-  document.getElementById("passkey-login").addEventListener(
-    "click",async function(){{
-    msg.textContent="waiting for passkey…";
-    try{{
-      var opt=await pkPost("/authorize/passkey/login/options",params());
-      if(opt.status!==200||!opt.data||!opt.data.publicKey)
-        return fail("passkey options refused ("+opt.status+").");
-      if(!opt.data.enrolled)
-        return fail("no passkey enrolled for this site yet — "+
-          "enroll one below first.");
-      var cred=await pkGet(opt.data.publicKey);
-      var fin=await pkPost("/authorize/passkey/login/finish",
-        {{credential:cred}});
-      if(fin.status===200&&fin.data&&fin.data.redirect_uri){{
-        window.location=fin.data.redirect_uri;return;}}
-      fail("passkey refused ("+fin.status+")"+
-        (fin.data&&fin.data.error?": "+fin.data.error:"")+".");
-    }}catch(e){{fail("passkey prompt cancelled or unavailable.");}}
-  }});
-  document.getElementById("passkey-enroll").addEventListener(
-    "click",async function(){{
-    var passcode=document.querySelector(
-      "input[name=passcode]").value;
-    if(!passcode){{msg.textContent=
-      "type the passcode first — enrollment is gated by it.";return;}}
-    msg.textContent="waiting for passkey…";
-    try{{
-      var opt=await pkPost("/authorize/passkey/enroll/options",
-        {{passcode:passcode}});
-      if(opt.status!==200||!opt.data||!opt.data.publicKey)
-        return fail("enrollment options refused ("+opt.status+")"+
-          (opt.data&&opt.data.error?": "+opt.data.error:"")+".");
-      var cred=await pkCreate(opt.data.publicKey);
-      var fin=await pkPost("/authorize/passkey/enroll/finish",
-        {{credential:cred}});
-      if(fin.status===200){{
-        msg.textContent="passkey enrolled. now tap "+
-          "'authorize with passkey'.";return;}}
-      fail("enrollment refused ("+fin.status+")"+
-        (fin.data&&fin.data.error?": "+fin.data.error:"")+".");
-    }}catch(e){{fail("passkey prompt cancelled or unavailable.");}}
-  }});
 }})();
 </script>
 </body></html>
@@ -670,12 +584,24 @@ _GRANT_LABELS = (
 )
 
 
-def _consent_page(params, client_name, error="", status=200):
+def _consent_session(request):
+    session = idp.read_session(request, CONSENT_COOKIE,
+                               idp.MCP_CONSENT)
+    if session is None or not idp.scope_allowed(
+            session.get("scopes"), CONSENT_SCOPE):
+        return None
+    return session
+
+
+def _consent_page(params, client_name, session, error="",
+                  status=200):
     hidden = "\n".join(
         '<input type="hidden" name="%s" value="%s">'
         % (html.escape(k, quote=True), html.escape(v, quote=True))
         for k, v in params.items()
         if k not in ("grant_scope", "grant_duration"))
+    hidden += ('\n<input type="hidden" name="csrf" value="%s">'
+               % html.escape(session.get("csrf", ""), quote=True))
     # Narrow grant pre-picked, always: gemini sends resource=root
     # even for a /casu app (observed dec 23), so resource-based
     # defaulting silently pre-picked everything. Full surface is
@@ -701,7 +627,8 @@ def _consent_page(params, client_name, error="", status=200):
         error='<p class="err">%s</p>' % html.escape(error) if error else "",
         hidden=hidden, grant_options=grant_options,
         duration_options=duration_options,
-        passkey_js=webauthn.PASSKEY_JS)
+        principal=html.escape(session.get("name")
+                              or session.get("sub") or "?"))
     return HTMLResponse(body, status_code=status,
                         headers={"cache-control": "no-store"})
 
@@ -753,9 +680,16 @@ def _check_authorize_params(params):
     return ""
 
 
+_AUTHORIZE_KEYS = (
+    "client_id", "redirect_uri", "response_type", "state", "scope",
+    "code_challenge", "code_challenge_method", "resource",
+    "grant_scope", "grant_duration")
+
+
 async def authorize(request):
     if request.method == "GET":
-        params = dict(request.query_params)
+        params = {k: request.query_params.get(k, "")
+                  for k in _AUTHORIZE_KEYS}
         client, error = _validate_authorize(params)
         if error is not None:
             return error
@@ -763,13 +697,18 @@ async def authorize(request):
         if problem:
             code, _, description = problem.partition(": ")
             return _redirect_error(params, code, description)
-        return _consent_page(params, client["client_name"])
+        session = _consent_session(request)
+        if session is None:
+            # human identity check at the IdP; the authorize
+            # params ride the signed pending cookie and come
+            # back unchanged, so what is shown is what was asked.
+            return idp.begin_login(idp.MCP_CONSENT,
+                                   return_to="/authorize",
+                                   extra=params)
+        return _consent_page(params, client["client_name"], session)
 
     form = dict(await request.form())
-    params = {k: form.get(k, "") for k in (
-        "client_id", "redirect_uri", "response_type", "state", "scope",
-        "code_challenge", "code_challenge_method", "resource",
-        "grant_scope", "grant_duration")}
+    params = {k: form.get(k, "") for k in _AUTHORIZE_KEYS}
     client, error = _validate_authorize(params)
     if error is not None:
         return error
@@ -777,19 +716,32 @@ async def authorize(request):
     if problem:
         code, _, description = problem.partition(": ")
         return _redirect_error(params, code, description)
+    session = _consent_session(request)
+    if session is None:
+        return idp.begin_login(idp.MCP_CONSENT,
+                               return_to="/authorize", extra=params)
     ip = _client_ip(request)
     if _rate_limited(ip):
-        return _consent_page(params, client["client_name"],
-                             "too many attempts — wait a bit", status=429)
-    if not _passcode_matches(form.get("passcode", "")):
+        return _consent_page(params, client["client_name"], session,
+                             "too many attempts — wait a bit",
+                             status=429)
+    if not idp.csrf_ok(request, session, form.get("csrf", "")):
         _record_failure(ip)
-        return _consent_page(params, client["client_name"],
-                             "wrong passcode", status=401)
+        log.warning("consent csrf refused principal=%s",
+                    session.get("sub"))
+        return _consent_page(params, client["client_name"], session,
+                             "form expired — try again", status=403)
+    if form.get("decision") == "deny":
+        log.info("consent denied principal=%s client=%s",
+                 session.get("sub"), client["client_id"])
+        return _redirect_error(params, "access_denied")
     code = secrets.token_urlsafe(32)
     scope = _granted_scope(params)
     store().add_code(code, client["client_id"], params["redirect_uri"],
                      params["code_challenge"], scope,
                      refresh_ttl=_refresh_ttl(params, scope))
+    log.info("consent granted principal=%s client=%s scope=%s",
+             session.get("sub"), client["client_id"], scope)
     query = {"code": code}
     if params["state"]:
         query["state"] = params["state"]
@@ -799,137 +751,37 @@ async def authorize(request):
         headers={"cache-control": "no-store"})
 
 
-# ------------------------------------------------------- passkey consent
-# json endpoints behind the consent page buttons. login options
-# validate the authorize params exactly like GET/POST /authorize
-# and bind them into the challenge server-side; finish mints the
-# code from that bound context, never from client-sent params.
-
-def _passkey_error(status, message):
-    return JSONResponse({"ok": False, "error": message},
-                        status_code=status,
-                        headers={"cache-control": "no-store"})
-
-
-async def _json_body(request):
-    try:
-        body = await request.json()
-    except Exception:
-        return None
-    return body if isinstance(body, dict) else None
-
-
-async def passkey_login_options(request):
-    ip = _client_ip(request)
-    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
-        return _passkey_error(429, "too many attempts — wait a bit")
-    body = await _json_body(request)
-    if body is None:
-        return _passkey_error(400, "json body required")
-    params = {k: body.get(k, "") if isinstance(body.get(k, ""), str)
-              else "" for k in (
-                  "client_id", "redirect_uri", "response_type", "state",
-                  "scope", "code_challenge", "code_challenge_method",
-                  "resource", "grant_scope", "grant_duration")}
-    client, error = _validate_authorize(params)
+async def idp_callback(request):
+    """IdP return leg: exchange, require mcp:consent:grant,
+    mint the consent session cookie, return to /authorize with
+    the original params (from the signed pending cookie)."""
+    claims, pending, error = await idp.handle_callback(
+        request, idp.MCP_CONSENT)
     if error is not None:
-        return _passkey_error(400, "unknown client or redirect_uri")
-    problem = _check_authorize_params(params)
-    if problem:
-        return _passkey_error(400, problem)
-    try:
-        options = webauthn.request_options(
-            PASSKEY_RP_ID, PASSKEY_SURFACE, context=params,
-            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-        enrolled = webauthn.enrolled_count(
-            PASSKEY_RP_ID, PASSKEY_SURFACE,
-            PASSKEY_LEGACY_RP_ID) > 0
-    except webauthn.RegistryError:
-        return _passkey_error(503, "passkey registry unavailable")
-    return JSONResponse({"ok": True, "enrolled": enrolled,
-                         "publicKey": options},
-                        headers={"cache-control": "no-store"})
+        return error
+    if not idp.scope_allowed(claims["scopes"], CONSENT_SCOPE):
+        log.warning("consent login refused, no %s principal=%s",
+                    CONSENT_SCOPE, claims["sub"])
+        return HTMLResponse(
+            "login failed: this account cannot grant mcp consent",
+            status_code=403, headers={"cache-control": "no-store"})
+    cookie, _payload = idp.session_cookie_header(
+        CONSENT_COOKIE, idp.MCP_CONSENT, claims, CONSENT_TTL)
+    params = {k: v for k, v in (pending.get("extra") or {}).items()
+              if k in _AUTHORIZE_KEYS and isinstance(v, str) and v}
+    return idp.finish_redirect(
+        "/authorize?" + urlencode(params), idp.MCP_CONSENT,
+        extra_cookies=(cookie,))
 
 
-async def passkey_login_finish(request):
-    ip = _client_ip(request)
-    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
-        return _passkey_error(429, "too many attempts — wait a bit")
-    body = await _json_body(request)
-    if body is None:
-        return _passkey_error(400, "json body required")
-    try:
-        _record, params = webauthn.finish_login(
-            PASSKEY_RP_ID, PASSKEY_ORIGIN, PASSKEY_SURFACE,
-            body.get("credential"),
-            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-    except webauthn.RegistryError:
-        return _passkey_error(503, "passkey registry unavailable")
-    except webauthn.WebAuthnError as exc:
-        _record_failure(ip)
-        return _passkey_error(401, str(exc))
-    # params come from the server-bound challenge context; validate
-    # again anyway — a client deleted mid-ceremony mints nothing.
-    client, error = _validate_authorize(params)
-    if error is not None or _check_authorize_params(params):
-        return _passkey_error(400, "authorize params no longer valid")
-    code = secrets.token_urlsafe(32)
-    scope = _granted_scope(params)
-    store().add_code(code, client["client_id"], params["redirect_uri"],
-                     params["code_challenge"], scope,
-                     refresh_ttl=_refresh_ttl(params, scope))
-    query = {"code": code}
-    if params.get("state"):
-        query["state"] = params["state"]
-    sep = "&" if "?" in params["redirect_uri"] else "?"
+async def passkey_gone(request):
+    """consent passkey doors, removed at the unified-auth
+    cutover. explicit 410 so a stale page fails legibly."""
     return JSONResponse(
-        {"ok": True,
-         "redirect_uri": params["redirect_uri"] + sep + urlencode(query)},
-        headers={"cache-control": "no-store"})
-
-
-async def passkey_enroll_options(request):
-    ip = _client_ip(request)
-    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
-        return _passkey_error(429, "too many attempts — wait a bit")
-    body = await _json_body(request)
-    if body is None:
-        return _passkey_error(400, "json body required")
-    if not _passcode_matches(body.get("passcode", "")
-                             if isinstance(body.get("passcode"), str)
-                             else ""):
-        _record_failure(ip)
-        return _passkey_error(401, "wrong passcode")
-    try:
-        options = webauthn.creation_options(
-            PASSKEY_RP_ID, "casu mcp", PASSKEY_SURFACE,
-            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-    except webauthn.RegistryError:
-        return _passkey_error(503, "passkey registry unavailable")
-    return JSONResponse({"ok": True, "publicKey": options},
-                        headers={"cache-control": "no-store"})
-
-
-async def passkey_enroll_finish(request):
-    ip = _client_ip(request)
-    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
-        return _passkey_error(429, "too many attempts — wait a bit")
-    body = await _json_body(request)
-    if body is None:
-        return _passkey_error(400, "json body required")
-    try:
-        record = webauthn.finish_enrollment(
-            PASSKEY_RP_ID, PASSKEY_ORIGIN, PASSKEY_SURFACE,
-            body.get("credential"))
-    except webauthn.RegistryError:
-        return _passkey_error(503, "passkey registry unavailable")
-    except webauthn.WebAuthnError as exc:
-        _record_failure(ip)
-        return _passkey_error(401, str(exc))
-    return JSONResponse(
-        {"ok": True, "enrolled": True,
-         "credential_id": record["credential_id"]},
-        headers={"cache-control": "no-store"})
+        {"ok": False,
+         "error": "passcode and passkey consent removed; "
+                  "identity check is at auth.casuconsulto.click"},
+        status_code=410, headers={"cache-control": "no-store"})
 
 
 # ---------------------------------------------------------------- token

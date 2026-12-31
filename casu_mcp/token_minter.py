@@ -1,11 +1,16 @@
-"""passcode-gated web token minter (oz dec 14 2026).
+"""IdP-gated web token minter (oz dec 14 2026; unified-auth
+slice 2 cluster F).
 
 oz hands scoped tokens to bots/agents from a browser:
-GET/POST /token-minter, gated by the minter's own passcode
-(``MINTER_PASSCODE_HASH`` sha256 in the service env; dec 18
-per-service passcodes, passcodes.py — legacy shared
-``MCP_PASSCODE_HASH`` only while the own var is unset; plaintext
-never stored).
+GET/POST /token-minter, identity via the estate IdP
+(auth.casuconsulto.click, client ``mcp-minter``, idp.py) —
+no session redirects through the IdP, the callback mints a
+signed session cookie (principal + mcp:tokens:mint scope +
+auth_time + csrf, 12h). the per-mint passcode and the minter
+passkey are removed. step-up: mint and revoke require a fresh
+IdP authentication (auth_time < 10 min); a stale session
+re-authorizes with prompt=login before the act. list needs
+only session + scope. forms carry a csrf token.
 
 minted tokens are the agent-onboarding casu tokens: casu_tok_*
 plaintext shown exactly once in the POST response (no-store,
@@ -19,20 +24,9 @@ deliberate small mirror of token_lib (ec2 has no agent-onboarding
 checkout); the event format is the contract, keep them in sync.
 
 every mint/list/revoke attempt is audit-logged to
-state/token-minter-audit.log (result, agent, scopes, ip, auth
-method — never token or passcode material). failed passcodes
-rate-limit per ip (10 / 10 min, same shape as oauth authorize).
-
-passkey alternative (dec 17, webauthn.py): apex rp_id
-casuconsulto.click, scope "mcp" (shared with oauth consent,
-never with approve login), legacy mcp.casuconsulto.click
-credentials dual-rp, enrollment gated by the passcode. the
-passcode path has no session (it authorizes each action), so a
-passkey login mints a short-lived (30 min) HMAC session token —
-keyed by TOKEN_MINTER_SESSION_SECRET, deploy-generated once and
-preserved; unset = passkey login 503, passcode unaffected — that
-stands in for the passcode on mint/list/revoke. the page keeps it
-in sessionStorage and fills the forms' hidden session field.
+state/token-minter-audit.log (result, agent, scopes, ip,
+principal — never token material). failed attempts rate-limit
+per ip (10 / 10 min, same shape as oauth authorize).
 """
 import datetime
 import hashlib
@@ -46,7 +40,7 @@ import time
 
 from starlette.responses import HTMLResponse, JSONResponse
 
-from . import oauth, passcodes, webauthn
+from . import idp, oauth
 
 TOKEN_PREFIX = "casu_tok_"
 AGENT_RE = re.compile(r"^(agent|human):[a-z0-9][a-z0-9_-]*$")
@@ -59,11 +53,9 @@ SCOPES = {
     "propose": ("propose", "*", 168),
     "task-write": ("task-write", "*", 168),
 }
-PASSKEY_RP_ID = oauth.PASSKEY_RP_ID
-PASSKEY_LEGACY_RP_ID = oauth.PASSKEY_LEGACY_RP_ID
-PASSKEY_ORIGIN = oauth.PASSKEY_ORIGIN
-PASSKEY_SURFACE = "token-minter"
-SESSION_TTL = 30 * 60
+SESSION_COOKIE = "__Host-mcp_minter_session"
+SESSION_TTL = 12 * 60 * 60
+MINT_SCOPE = "mcp:tokens:mint"
 PREVIEW_MAX_HOURS = 72
 TTL_CHOICES = {"1h": 1, "4h": 4, "24h": 24, "72h": 72, "7d": 168}
 
@@ -105,11 +97,12 @@ def _iso(dt):
 
 
 def _audit(action, result, ip, agent="", scopes=None, token_id="",
-           auth="passcode"):
+           auth="idp-session", principal=""):
     _append(_audit_path(),
             {"at": _iso(_now()), "action": action, "result": result,
              "ip": ip, "agent": agent, "scopes": scopes or [],
-             "token_id": token_id, "auth": auth})
+             "token_id": token_id, "auth": auth,
+             "principal": principal})
 
 
 def _rate_limited(ip):
@@ -118,36 +111,14 @@ def _rate_limited(ip):
     return len(recent) >= 10
 
 
-def _session_secret():
-    return os.environ.get("TOKEN_MINTER_SESSION_SECRET", "")
-
-
-def _issue_session(secret):
-    expires = int(time.time()) + SESSION_TTL
-    payload = "v1.%d.pk%s" % (expires, secrets.token_hex(7))
-    sig = hmac.new(secret.encode(), payload.encode(),
-                   hashlib.sha256).hexdigest()
-    return "%s.%s" % (payload, sig), expires
-
-
-def _session_valid(token):
-    secret = _session_secret()
-    if not secret or not isinstance(token, str):
-        return False
-    parts = token.split(".")
-    if len(parts) != 4 or parts[0] != "v1" \
-            or not parts[2].startswith("pk"):
-        return False
-    try:
-        expires = int(parts[1])
-    except ValueError:
-        return False
-    if expires <= time.time():
-        return False
-    expected = hmac.new(secret.encode(),
-                        ".".join(parts[:3]).encode(),
-                        hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, parts[3])
+def _session(request):
+    """IdP-minted minter session or None (scope checked)."""
+    session = idp.read_session(request, SESSION_COOKIE,
+                               idp.MCP_MINTER)
+    if session is None or not idp.scope_allowed(
+            session.get("scopes"), MINT_SCOPE):
+        return None
+    return session
 
 
 def read_tokens():
@@ -242,77 +213,6 @@ def revoke(token_id):
                           "at": _iso(_now())})
 
 
-_PASSKEY_UI_JS = """
-(function(){
-  var KEY="token-minter-session";
-  function applySession(){
-    var token=null;
-    try{token=sessionStorage.getItem(KEY);}catch(e){}
-    if(!token)return;
-    document.querySelectorAll(".pk-session").forEach(function(el){
-      el.value=token;});
-    document.querySelectorAll("input[name=passcode]").forEach(
-      function(el){el.required=false;
-        el.placeholder="passkey session active — passcode optional";});
-    var note=document.getElementById("passkey-msg");
-    if(note)note.textContent="passkey session active (30 min). "+
-      "forms below no longer need the passcode.";
-  }
-  applySession();
-  if(!pkSupported())return;
-  var ui=document.getElementById("passkey-ui");
-  if(!ui)return;
-  ui.hidden=false;
-  var msg=document.getElementById("passkey-msg");
-  function fail(text){msg.textContent=text+
-    " the passcode forms still work.";}
-  document.getElementById("passkey-login").addEventListener(
-    "click",async function(){
-    msg.textContent="waiting for passkey…";
-    try{
-      var opt=await pkPost("/token-minter/passkey/login/options",{});
-      if(opt.status!==200||!opt.data||!opt.data.publicKey)
-        return fail("passkey options refused ("+opt.status+")"+
-          (opt.data&&opt.data.error?": "+opt.data.error:"")+".");
-      if(!opt.data.enrolled)
-        return fail("no passkey enrolled for this site yet — "+
-          "enroll one below first.");
-      var cred=await pkGet(opt.data.publicKey);
-      var fin=await pkPost("/token-minter/passkey/login/finish",
-        {credential:cred});
-      if(fin.status===200&&fin.data&&fin.data.session_token){
-        try{sessionStorage.setItem(KEY,fin.data.session_token);}
-        catch(e){}
-        applySession();return;}
-      fail("passkey refused ("+fin.status+")"+
-        (fin.data&&fin.data.error?": "+fin.data.error:"")+".");
-    }catch(e){fail("passkey prompt cancelled or unavailable.");}
-  });
-  document.getElementById("passkey-enroll").addEventListener(
-    "click",async function(){
-    var passcode=document.getElementById("enroll-passcode").value;
-    if(!passcode){msg.textContent=
-      "type the passcode first — enrollment is gated by it.";return;}
-    msg.textContent="waiting for passkey…";
-    try{
-      var opt=await pkPost("/token-minter/passkey/enroll/options",
-        {passcode:passcode});
-      if(opt.status!==200||!opt.data||!opt.data.publicKey)
-        return fail("enrollment options refused ("+opt.status+")"+
-          (opt.data&&opt.data.error?": "+opt.data.error:"")+".");
-      var cred=await pkCreate(opt.data.publicKey);
-      var fin=await pkPost("/token-minter/passkey/enroll/finish",
-        {credential:cred});
-      if(fin.status===200){msg.textContent=
-        "passkey enrolled. now tap 'log in with passkey'.";return;}
-      fail("enrollment refused ("+fin.status+")"+
-        (fin.data&&fin.data.error?": "+fin.data.error:"")+".");
-    }catch(e){fail("passkey prompt cancelled or unavailable.");}
-  });
-})();
-"""
-
-
 def _page(body, status=200):
     return HTMLResponse(
         "<!doctype html><html lang=\"en\"><head><meta charset="
@@ -330,47 +230,38 @@ def _page(body, status=200):
         "button{background:#143314;color:#7dff8a;border:1px solid "
         "#2a4a2a;padding:.5rem 1rem;font:inherit;cursor:pointer}"
         "label{display:block;margin:.6rem 0}</style></head><body>"
-        f"<main>{body}</main>"
-        "<script>" + webauthn.PASSKEY_JS + _PASSKEY_UI_JS
-        + "</script></body></html>",
+        f"<main>{body}</main></body></html>",
         status_code=status,
         headers={"cache-control": "no-store",
                  "referrer-policy": "no-referrer",
                  "x-robots-tag": "noindex"})
 
 
-def _form(msg=""):
+def _form(session, msg=""):
     boxes = "".join(
         f'<label><input type="checkbox" name="scope" value="{s}"> '
         f"{s}</label>" for s in SCOPES)
     ttls = "".join(f'<option value="{k}"'
                    f'{" selected" if k == "24h" else ""}>{k}</option>'
                    for k in TTL_CHOICES)
+    csrf = html.escape(session.get("csrf", ""), quote=True)
+    fresh = idp.auth_fresh(session)
+    freshness = (
+        "authentication is fresh — mint/revoke are open."
+        if fresh else
+        "authentication is stale (&gt;10 min) — mint/revoke "
+        "will re-authenticate at the identity provider first. "
+        '<a href="/token-minter/reauth">re-authenticate now</a>')
     return _page(f"""
 <h1>token minter</h1>
 <p class="mut">scoped tokens for bots/agents. shown once, hash-only
-at rest, expiring, revocable. the minter passcode is its own, not the dashboard's.</p>
+at rest, expiring, revocable. signed in as
+{html.escape(session.get('name') or session.get('sub') or '?')}
+via auth.casuconsulto.click; {freshness}</p>
 {f'<p>{html.escape(msg)}</p>' if msg else ''}
-<div class="card" id="passkey-ui" hidden>
-<p>passkey instead of the passcode:</p>
-<button type="button" id="passkey-login">log in with passkey</button>
-<label>passcode (enrollment only)<br>
-<input type="password" id="enroll-passcode"
- autocomplete="current-password"></label>
-<button type="button" id="passkey-enroll">enroll a passkey</button>
-<p class="mut" id="passkey-msg"></p>
-<p class="mut">enroll once in a synced authenticator (or on the
-phone) and the passkey works across devices, qr included. a
-desktop platform-bound passkey may not be detected on the phone
-— that can need one phone/synced enrollment. this credential
-also consents on the oauth page; it is not the approve login
-passkey and signs no proposals.</p>
-</div>
 <div class="card"><form method="post" action="/token-minter">
 <input type="hidden" name="action" value="mint">
-<input type="hidden" name="session_token" class="pk-session">
-<label>passcode<br><input type="password" name="passcode"
- autocomplete="current-password" required></label>
+<input type="hidden" name="csrf" value="{csrf}">
 <label>agent identity<br><input name="agent" placeholder="agent:mu-llm"
  required></label>
 <fieldset><legend>scopes</legend>{boxes}
@@ -383,32 +274,39 @@ passkey and signs no proposals.</p>
 </form></div>
 <div class="card"><form method="post" action="/token-minter">
 <input type="hidden" name="action" value="list">
-<input type="hidden" name="session_token" class="pk-session">
-<label>passcode<br><input type="password" name="passcode"
- autocomplete="current-password" required></label>
+<input type="hidden" name="csrf" value="{csrf}">
 <button type="submit">list tokens</button>
 </form></div>""")
 
 
 async def token_minter(request):
+    session = _session(request)
+    if session is None:
+        return idp.begin_login(idp.MCP_MINTER,
+                               return_to="/token-minter")
     if request.method == "GET":
-        return _form()
+        return _form(session)
     form = await request.form()
     ip = oauth._client_ip(request)
     action = form.get("action", "mint")
+    principal = session.get("sub") or ""
     if _rate_limited(ip):
-        _audit(action, "rate_limited", ip)
+        _audit(action, "rate_limited", ip, principal=principal)
         return _page("<h1>slow down</h1><p>too many failed "
-                     "passcode attempts; wait ten minutes.</p>", 429)
-    if oauth._passcode_matches(form.get("passcode", ""),
-                                    passcodes.MINTER_ENV):
-        auth = "passcode"
-    elif _session_valid(form.get("session_token", "")):
-        auth = "passkey-session"
-    else:
+                     "attempts; wait ten minutes.</p>", 429)
+    if not idp.csrf_ok(request, session, form.get("csrf", "")):
         _failures.setdefault(ip, []).append(time.time())
-        _audit(action, "bad_passcode", ip)
-        return _form("wrong passcode")
+        _audit(action, "bad_csrf", ip, principal=principal)
+        return _form(session, "form expired — try again")
+    if action in ("mint", "revoke") and not idp.auth_fresh(session):
+        # step-up: fresh IdP authentication before mint/revoke.
+        # form contents do not survive the redirect; the page
+        # says so up front when auth is stale.
+        _audit(action, "reauth_required", ip, principal=principal)
+        return idp.begin_login(idp.MCP_MINTER,
+                               return_to="/token-minter",
+                               extra={"reauth_for": action},
+                               prompt="login")
     try:
         if action == "mint":
             scopes = list(form.getlist("scope"))
@@ -422,7 +320,7 @@ async def token_minter(request):
                               scopes, ttl,
                               (form.get("note") or "").strip())
             _audit("mint", "ok", ip, rec["agent"], rec["scopes"],
-                   rec["token_id"], auth=auth)
+                   rec["token_id"], principal=principal)
             return _page(f"""
 <h1>minted {html.escape(rec['token_id'])}</h1>
 <p>{html.escape(rec['agent'])} · scopes
@@ -435,7 +333,8 @@ and mint another. <a href="/token-minter">back</a></p>""")
         if action == "revoke":
             tid = (form.get("token_id") or "").strip()
             revoke(tid)
-            _audit("revoke", "ok", ip, token_id=tid, auth=auth)
+            _audit("revoke", "ok", ip, token_id=tid,
+                   principal=principal)
             return _page(f"<h1>revoked {html.escape(tid)}</h1>"
                          '<p><a href="/token-minter">back</a></p>')
         # list
@@ -453,136 +352,68 @@ and mint another. <a href="/token-minter">back</a></p>""")
                 f"{t['sha256'][:12]}"
                 + (f''' <form method="post" action="/token-minter"
  style="display:inline"><input type="hidden" name="action"
- value="revoke"><input type="hidden" name="session_token"
- class="pk-session"><input type="hidden" name="token_id"
- value="{html.escape(t['token_id'])}"><input type="password"
- name="passcode" placeholder="passcode" required>
+ value="revoke"><input type="hidden" name="csrf"
+ value="{html.escape(session.get('csrf', ''), quote=True)}">
+ <input type="hidden" name="token_id"
+ value="{html.escape(t['token_id'])}">
  <button type="submit">revoke</button></form>'''
                    if state == "live" else "")
                 + "</li>")
-        _audit("list", "ok", ip, auth=auth)
+        _audit("list", "ok", ip, principal=principal)
         return _page("<h1>tokens</h1><ul>"
                      + ("".join(rows) or "<li>none minted yet</li>")
                      + '</ul><p><a href="/token-minter">back</a></p>')
     except ValueError as e:
         _audit(action, "refused", ip,
-               (form.get("agent") or "").strip(), auth=auth)
-        return _form(f"refused: {e}")
+               (form.get("agent") or "").strip(),
+               principal=principal)
+        return _form(session, f"refused: {e}")
 
 
-# ------------------------------------------------------- passkey login
-# json endpoints behind the page buttons; same failure bucket as
-# the passcode forms. login mints the session token the forms
-# accept in place of the passcode; enrollment is passcode-gated.
-
-def _passkey_error(status, message):
-    return JSONResponse({"ok": False, "error": message},
-                        status_code=status,
-                        headers={"cache-control": "no-store"})
+async def reauth(request):
+    """explicit step-up entry (stale-auth banner link)."""
+    return idp.begin_login(idp.MCP_MINTER,
+                           return_to="/token-minter",
+                           extra={"reauth_for": "manual"},
+                           prompt="login")
 
 
-async def _json_body(request):
-    try:
-        body = await request.json()
-    except Exception:
-        return None
-    return body if isinstance(body, dict) else None
+async def idp_callback(request):
+    claims, pending, error = await idp.handle_callback(
+        request, idp.MCP_MINTER)
+    if error is not None:
+        return error
+    if not idp.scope_allowed(claims["scopes"], MINT_SCOPE):
+        return _page("<h1>not allowed</h1><p>this account does "
+                     "not hold mcp:tokens:mint.</p>", 403)
+    if pending.get("prompt") == "login" \
+            and not idp.auth_fresh(claims):
+        # prompt=login was asked and auth_time did not move:
+        # the IdP is not honoring forced re-authentication yet.
+        # fail closed and name it instead of looping the mint
+        # form through authorize forever.
+        _audit("reauth", "stale_after_prompt_login",
+               oauth._client_ip(request),
+               principal=claims["sub"])
+        return _page(
+            "<h1>re-authentication did not refresh</h1>"
+            "<p>the identity provider returned the same "
+            "auth_time after prompt=login, so mint/revoke stay "
+            "closed. log out and back in at "
+            "auth.casuconsulto.click, then return here. "
+            "(idp prompt=login support is the missing piece.)</p>",
+            403)
+    cookie, _payload = idp.session_cookie_header(
+        SESSION_COOKIE, idp.MCP_MINTER, claims, SESSION_TTL)
+    return idp.finish_redirect("/token-minter", idp.MCP_MINTER,
+                               extra_cookies=(cookie,))
 
 
-async def passkey_login_options(request):
-    ip = oauth._client_ip(request)
-    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
-        return _passkey_error(429, "too many attempts — wait a bit")
-    if not _session_secret():
-        return _passkey_error(
-            503, "passkey session not configured on the relay")
-    try:
-        options = webauthn.request_options(
-            PASSKEY_RP_ID, PASSKEY_SURFACE,
-            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-        enrolled = webauthn.enrolled_count(
-            PASSKEY_RP_ID, PASSKEY_SURFACE,
-            PASSKEY_LEGACY_RP_ID) > 0
-    except webauthn.RegistryError:
-        return _passkey_error(503, "passkey registry unavailable")
-    return JSONResponse({"ok": True, "enrolled": enrolled,
-                         "publicKey": options},
-                        headers={"cache-control": "no-store"})
-
-
-async def passkey_login_finish(request):
-    ip = oauth._client_ip(request)
-    if _rate_limited(ip):
-        return _passkey_error(429, "too many attempts — wait a bit")
-    secret = _session_secret()
-    if not secret:
-        return _passkey_error(
-            503, "passkey session not configured on the relay")
-    body = await _json_body(request)
-    if body is None:
-        return _passkey_error(400, "json body required")
-    try:
-        webauthn.finish_login(
-            PASSKEY_RP_ID, PASSKEY_ORIGIN, PASSKEY_SURFACE,
-            body.get("credential"),
-            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-    except webauthn.RegistryError:
-        return _passkey_error(503, "passkey registry unavailable")
-    except webauthn.WebAuthnError as exc:
-        _failures.setdefault(ip, []).append(time.time())
-        _audit("passkey_login", "refused", ip, auth="passkey")
-        return _passkey_error(401, str(exc))
-    token, _expires = _issue_session(secret)
-    _audit("passkey_login", "ok", ip, auth="passkey")
+async def passkey_gone(request):
+    """minter passkey doors, removed at the unified-auth
+    cutover. explicit 410 so a stale page fails legibly."""
     return JSONResponse(
-        {"ok": True, "session_token": token, "token_type": "Bearer",
-         "expires_in": SESSION_TTL, "auth_method": "passkey"},
-        headers={"cache-control": "no-store"})
-
-
-async def passkey_enroll_options(request):
-    ip = oauth._client_ip(request)
-    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
-        return _passkey_error(429, "too many attempts — wait a bit")
-    body = await _json_body(request)
-    if body is None:
-        return _passkey_error(400, "json body required")
-    passcode = body.get("passcode")
-    if not oauth._passcode_matches(
-            passcode if isinstance(passcode, str) else "",
-            passcodes.MINTER_ENV):
-        _failures.setdefault(ip, []).append(time.time())
-        _audit("passkey_enroll", "bad_passcode", ip)
-        return _passkey_error(401, "wrong passcode")
-    try:
-        options = webauthn.creation_options(
-            PASSKEY_RP_ID, "casu mcp", PASSKEY_SURFACE,
-            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-    except webauthn.RegistryError:
-        return _passkey_error(503, "passkey registry unavailable")
-    return JSONResponse({"ok": True, "publicKey": options},
-                        headers={"cache-control": "no-store"})
-
-
-async def passkey_enroll_finish(request):
-    ip = oauth._client_ip(request)
-    if _rate_limited(ip) or webauthn.options_rate_limited(ip):
-        return _passkey_error(429, "too many attempts — wait a bit")
-    body = await _json_body(request)
-    if body is None:
-        return _passkey_error(400, "json body required")
-    try:
-        record = webauthn.finish_enrollment(
-            PASSKEY_RP_ID, PASSKEY_ORIGIN, PASSKEY_SURFACE,
-            body.get("credential"))
-    except webauthn.RegistryError:
-        return _passkey_error(503, "passkey registry unavailable")
-    except webauthn.WebAuthnError as exc:
-        _failures.setdefault(ip, []).append(time.time())
-        _audit("passkey_enroll", "refused", ip, auth="passkey")
-        return _passkey_error(401, str(exc))
-    _audit("passkey_enroll", "ok", ip, auth="passkey")
-    return JSONResponse(
-        {"ok": True, "enrolled": True,
-         "credential_id": record["credential_id"]},
-        headers={"cache-control": "no-store"})
+        {"ok": False,
+         "error": "passcode and passkey minter login removed; "
+                  "identity check is at auth.casuconsulto.click"},
+        status_code=410, headers={"cache-control": "no-store"})

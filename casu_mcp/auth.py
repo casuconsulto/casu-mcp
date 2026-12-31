@@ -1,7 +1,7 @@
 """Auth for the MCP chassis: OAuth2 access tokens or the static bearer.
 
 Primary path (muse): OAuth2 + dynamic client registration — see
-oauth.py. Muse registers itself, oz consents with his passcode in a
+oauth.py. Muse registers itself, oz consents after an IdP login in a
 browser, and the vault holds the resulting tokens. No secret is ever
 read off the box and pasted anywhere.
 
@@ -82,20 +82,21 @@ class BearerAuthMiddleware:
     """
 
     def __init__(self, app, public_paths=("/", "/healthz", "/og-image.png",
-                                          "/token-minter", "/tok")
+                                          "/token-minter", "/tok",
+                                          "/token-minter/idp-callback",
+                                          "/token-minter/reauth")
                  + oauth.PUBLIC_PATHS,
                  # local-agent relay (relay.py): agent routes check their
                  # own bearer relay key, page routes are signature-gated
                  # agent-side; the chassis bearer must not gate either.
                  # deck cards (deck_cards.py): daemon live/resolved posts
-                 # are id-bound, phone routes check their own passcode
-                 # session inside.
+                 # are id-bound, phone routes check their own
+                 # IdP-minted session inside.
                  # card bus (card_bus.py): per-surface/origin
                  # credentials checked inside, fail closed.
-                 # passkey json endpoints (dec 17): oauth consent
-                 # + token minter alternatives; each gates itself
-                 # (passcode-gated enrollment, assertion login,
-                 # shared failure buckets).
+                 # removed passkey doors (410 handlers) on the
+                 # consent + minter surfaces, kept public so a
+                 # stale page reads the legible refusal.
                  public_prefixes=("/.well-known/oauth-protected-resource/",
                                   "/authorize/passkey/",
                                   "/token-minter/passkey/",

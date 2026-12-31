@@ -266,8 +266,9 @@ def latest(entry_id):
 
 
 # --- read contract (deck sync) ----------------------------------------------
-# Auth: enrolled desktop device token (bus token) or dashboard
-# passcode session, via card_bus principal; admin key also.
+# Auth: enrolled desktop device token (bus token) or IdP deck
+# session holding approve:cards:read, via card_bus principal;
+# admin key also.
 # Origin publish key does NOT read history. Fail closed.
 
 def _json(obj, status=200):
@@ -278,7 +279,13 @@ def _json(obj, status=200):
 def _authorized(request):
     from . import card_bus  # lazy: card_bus imports this module
     principal = card_bus._principal(request)
-    return bool(principal) and principal["kind"] in ("surface", "admin")
+    if not principal or principal["kind"] not in ("surface", "admin"):
+        return False
+    if principal.get("surface_id") == "phone":
+        from . import deck_cards, idp
+        return idp.scope_allowed(principal.get("scopes"),
+                                 deck_cards.SCOPE_READ)
+    return True
 
 
 def _int_param(request, name):

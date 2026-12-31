@@ -89,9 +89,11 @@ relay and card-bus contracts, deployment history — is preserved in
   returns a module's real tool descriptions + schemas, and
   `casu_call` forwards in-process, all gated by the same tier
   allowlist. a static bearer token also works for
-  loopback tooling. passcode-gated pages (consent, token minter)
-  also accept webauthn passkeys. unauthenticated requests fail
-  closed with 401.
+  loopback tooling. the human pages (consent, token minter,
+  deck cards) authenticate through the estate identity provider
+  (auth.casuconsulto.click, oidc code+pkce, scoped sessions);
+  there is no local passcode or login passkey. unauthenticated
+  requests fail closed with 401.
 - **approval plumbing** beside the mcp endpoints: a relay mailbox
   and "card bus" that carry approval requests to the author's phone
   and desktop, with web-push notifications, so gated actions wait
@@ -118,9 +120,10 @@ relay and card-bus contracts, deployment history — is preserved in
   errors returned in the property's own words). tool names are
   `<property>_<verb>`, and tool descriptions carry the usage rules
   so a client needs no local context.
-- **auth** (`casu_mcp/auth.py`, `oauth.py`, `webauthn.py`,
-  `passcodes.py`, `token_minter.py`): oauth2, per-service passcode
-  hashes, passkey registry/verifier, and a scoped-token minter.
+- **auth** (`casu_mcp/auth.py`, `oauth.py`, `idp.py`,
+  `token_minter.py`): oauth2 authorization server for agents,
+  unified-auth IdP client for the human surfaces, and a
+  scoped-token minter.
   clients/codes/tokens live in sqlite under `state/`, hashed at
   rest; secrets live only in the service environment, never in git.
 - **relay / card bus / deck cards** (`relay.py`, `card_bus.py`,
@@ -139,8 +142,8 @@ server, systemd unit, proxy block, smoke test).
 
 - `casu_mcp/app.py` — chassis, routing, landing page
 - `casu_mcp/modules/` — one module per property
-- `casu_mcp/auth.py`, `oauth.py`, `webauthn.py`, `passcodes.py`,
-  `token_minter.py` — authentication
+- `casu_mcp/auth.py`, `oauth.py`, `idp.py`, `token_minter.py`
+  — authentication
 - `casu_mcp/relay.py`, `card_bus.py`, `deck_cards.py`,
   `local_intents.py`, `approval_ledger.py` — approval plumbing
 - `casu_mcp/clients.py` — upstream api client helper

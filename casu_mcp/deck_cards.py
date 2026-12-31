@@ -30,27 +30,25 @@ Auth split:
 - daemon routes (live/resolved): unauthenticated but id-bound —
   they only affect command ids casu-mcp itself registered. No new
   credential is provisioned to the laptop.
-- phone routes (auth/list/detail/answer/pause): passcode login
-  against the approve service's own ``APPROVE_PASSCODE_HASH``
-  (sha256; dec 18 per-service passcodes, passcodes.py — legacy
-  shared ``MCP_PASSCODE_HASH`` only while the own var is unset),
-  rate-limited per IP, issuing a short-lived
-  (~12h) HMAC session bearer keyed by ``DECK_CARD_SESSION_SECRET``
-  (deploy-generated once, preserved). CORS pinned to the approve
-  origin, like relay.py. passkey login (dec 17, webauthn.py) is an
-  alternative to the passcode on the same routes: per-host rp_id
-  approve.casuconsulto.click for new enrollments (dec 22 ruling;
-  apex-era casuconsulto.click credentials keep logging in
-  dual-rp legacy), scope "approve" so the credential cannot
-  mint oauth/minter authority, enrollment gated by the passcode
-  (canonical options/finish) or by an existing session (the
-  deployed PWA's legacy register shape, translated onto the
-  same webauthn registry dec 18 — one registry/flow per rp),
-  assertion mints the identical session bearer (so the card bus,
-  which accepts this session, accepts passkey logins unchanged).
-  push-subscribe assertions verify against the same registry
-  under surface ``push-subscribe`` (relay.py).
-- fail closed: unset/malformed approve passcode hash or unset
+- phone routes (auth/list/detail/answer/pause): unified-auth
+  IdP login (slice 2 cluster F, idp.py) — the PWA navigates to
+  ``GET /auth/login``, the backend runs code+PKCE against
+  auth.casuconsulto.click as client ``approve`` (the static PWA
+  cannot hold the client secret), and the callback hands the
+  PWA a ~12h HMAC session bearer (keyed by
+  ``DECK_CARD_SESSION_SECRET``, deploy-generated once,
+  preserved) via URL fragment, carrying principal + granted
+  scopes (approve:cards:read / approve:cards:answer /
+  approve:settings:write, checked per route; the card bus and
+  relay settings/push-subscribe check the same session+scopes).
+  the passcode login and the approve-login passkey are removed;
+  old v1 passcode/passkey session tokens are refused outright
+  at cutover, not left to expire. bearer-in-header is not an
+  ambient credential, so no csrf token rides these POSTs.
+  CORS pinned to the approve origin, like relay.py. this login
+  signs nothing: local-agent proposal signing stays its own
+  trust domain (approvers.json on the laptop), untouched.
+- fail closed: unset ``AUTH_CLIENT_APPROVE_SECRET`` or unset
   ``DECK_CARD_SESSION_SECRET`` -> phone routes 503. The daemon
   live/resolved posts still record state in that case (so the
   mailbox is truthful if auth is configured mid-flight), but no
@@ -78,42 +76,12 @@ from datetime import datetime, timezone
 
 from starlette.responses import JSONResponse
 
-from . import passcodes, relay, webauthn
+from . import idp, relay
 
 log = logging.getLogger(__name__)
 
 PREFIX = "/deck-cards/v1"
 APPROVE_ORIGIN = relay.APPROVE_ORIGIN
-# per-host rp (oz dec 22 ruling, reaffirmed dec 24: approve login
-# enrollment must associate approve.casuconsulto.click, not apex).
-# apex-era records keep logging in via dual-rp legacy ceremony.
-PASSKEY_RP_ID = "approve.casuconsulto.click"
-PASSKEY_LEGACY_RP_ID = webauthn.APEX_RP_ID
-PASSKEY_SURFACE = "deck-cards"
-SUBSCRIBE_SURFACE = "push-subscribe"
-# registry separation (dec 18 2026 conflation incident): this
-# is the approve LOGIN registry — server-side passkeys.json,
-# opens the approve session, signs nothing. the local-agent
-# proposal-signing approver is a different credential pinned
-# in approvers.json on the laptop under the same rp; nothing
-# enrolled here can sign a proposal, and every passkey
-# response below says so in-band so no client has to guess.
-PASSKEY_REGISTRY = {
-    "registry": "approve-login",
-    "registry_label": "approve login passkey",
-    "signs_local_agent_proposals": False,
-    "rp_id": PASSKEY_RP_ID,
-    "legacy_rp_id": PASSKEY_LEGACY_RP_ID,
-    "scope": "approve",
-    "passkey_note": (
-        "enroll once in a synced authenticator (or on the phone) "
-        "and it logs in across devices; a desktop platform-bound "
-        "passkey (e.g. windows hello) may not be detected on the "
-        "phone and can need that one phone/synced enrollment. "
-        "this login passkey signs no proposals and mints no "
-        "oauth/minter authority."),
-}
-
 EXPECTED_TTL = 20 * 60      # registered but never parked: sweep
 RESOLVED_TTL = 60 * 60      # recently-resolved list linger
 LIVE_GRACE = 60 * 60        # expired-unresolved linger past expires_at
@@ -122,7 +90,6 @@ MAX_LIST = 64
 DAEMON_BODY_CAP = 64 * 1024
 PHONE_BODY_CAP = 32 * 1024
 PHONE_RATE_PER_MIN = 240    # per IP, phone + daemon routes
-AUTH_FAILURES_PER_10MIN = 10
 SESSION_TTL = 12 * 60 * 60
 ANSWER_CLAIM_TTL = 90       # stuck "answering" claim reverts to live
 TEXT_CAP = 4000
@@ -138,7 +105,6 @@ now_fn = time.time
 _entries = {}   # command_id -> entry dict (see register_expected)
 _by_phone = {}  # phone_id -> command_id
 _rate = {}      # (bucket, ip) -> [timestamps]
-_auth_failures = {}  # ip -> [timestamps]
 
 # Command-channel poster registered by player.py at build() to avoid
 # a circular import: async (cmd, args) -> posted dict. It posts
@@ -160,7 +126,6 @@ def _reset_for_tests():
     _entries.clear()
     _by_phone.clear()
     _rate.clear()
-    _auth_failures.clear()
     _command_poster = None
 
 
@@ -358,405 +323,156 @@ def _gate(request):
     return None
 
 
-# --- phone auth ------------------------------------------------------------
+# --- phone auth (unified-auth IdP, slice 2 cluster F) ----------------------
+# login is a top-level navigation: PWA -> GET /auth/login ->
+# IdP authorize -> GET /auth/callback (code exchange here, the
+# PWA cannot hold the client secret) -> 303 back to the approve
+# origin with the session bearer in the URL fragment (never sent
+# to a server; the PWA reads it into sessionStorage and scrubs
+# the fragment, same storage shape as the passcode era).
+# session token v2: signed payload {sub, name, scopes,
+# auth_time, exp}; v1 passcode/passkey tokens do not parse and
+# are refused. scopes: list/detail = approve:cards:read,
+# answer/pause = approve:cards:answer, bus/relay settings +
+# push-subscribe = approve:settings:write (card_bus.py,
+# relay.py check the same claims).
+
+SCOPE_READ = "approve:cards:read"
+SCOPE_ANSWER = "approve:cards:answer"
+SCOPE_SETTINGS = "approve:settings:write"
+
 
 def _auth_configured():
-    """(passcode_hash, session_secret) or None when unconfigured /
-    malformed — phone routes then 503, fail closed."""
-    passcode_hash = passcodes.service_hash(passcodes.APPROVE_ENV)
-    secret = os.environ.get("DECK_CARD_SESSION_SECRET", "")
-    if not _HASH_RE.match(passcode_hash) or not secret:
+    """session secret, or None when the IdP client secret or the
+    session secret is unset — phone routes then 503, fail
+    closed. (card_bus.py reads this for its push doorbell.)"""
+    key = os.environ.get("DECK_CARD_SESSION_SECRET", "")
+    if not key or not idp.APPROVE.secret:
         return None
-    return passcode_hash, secret
+    return key
 
 
-def _issue_session(secret, auth_method="passcode"):
-    # same v1 token format either way; a passkey login (dec 17)
-    # marks the nonce with a "pk" prefix inside
-    # the HMAC'd payload, so session_auth_method can name how the
-    # session was minted without trusting a client-sent label.
+def _issue_session(key, claims):
     expires = int(now_fn()) + SESSION_TTL
-    nonce = "pk" + secrets.token_hex(7) if auth_method == "passkey" \
-        else secrets.token_hex(8)
-    payload = "v1.%d.%s" % (expires, nonce)
-    sig = hmac.new(secret.encode(), payload.encode(),
-                   hashlib.sha256).hexdigest()
-    return "%s.%s" % (payload, sig), expires
+    payload = {
+        "sub": claims["sub"],
+        "name": claims.get("name")
+        or claims.get("preferred_username") or claims["sub"],
+        "scopes": claims.get("scopes") or [],
+        "auth_time": claims.get("auth_time") or 0,
+        "exp": expires,
+    }
+    return "v2." + idp.sign_payload(key, payload), expires
 
 
-def _session_valid(request, secret):
+def session_claims(request):
+    """verified session claims dict or None. unconfigured auth
+    validates nothing (fail closed)."""
+    key = _auth_configured()
+    if key is None:
+        return None
     header = request.headers.get("authorization", "")
-    token = header[len("Bearer "):] if header.startswith("Bearer ") else ""
-    parts = token.split(".")
-    if len(parts) != 4 or parts[0] != "v1":
-        return False
-    try:
-        expires = int(parts[1])
-    except ValueError:
-        return False
-    if expires <= now_fn():
-        return False
-    payload = ".".join(parts[:3])
-    expected = hmac.new(secret.encode(), payload.encode(),
-                        hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, parts[3])
+    token = header[len("Bearer "):] if header.startswith("Bearer ") \
+        else ""
+    if not token.startswith("v2."):
+        return None
+    return idp.read_payload(key, token[3:], now=now_fn())
 
 
 def session_valid(request):
-    """Public seam for card_bus.py: the build-91 passcode
-    session is the phone surface credential on the bus too.
-    Unconfigured auth validates nothing (fail closed)."""
-    config = _auth_configured()
-    return config is not None and _session_valid(request, config[1])
+    """Public seam for card_bus.py / relay.py: a live IdP-minted
+    session holding at least one approve scope."""
+    claims = session_claims(request)
+    return claims is not None and any(
+        idp.scope_allowed(claims.get("scopes"), scope)
+        for scope in (SCOPE_READ, SCOPE_ANSWER, SCOPE_SETTINGS))
+
+
+def session_has_scope(request, scope):
+    claims = session_claims(request)
+    return claims is not None and idp.scope_allowed(
+        claims.get("scopes"), scope)
 
 
 def session_auth_method(request):
-    """ "passkey-session" | "passcode-session" for a valid deck
-    session, else None. The method rides in the HMAC'd nonce
-    (see _issue_session), so the bus audit names it from the
-    credential itself, not from a client-asserted label."""
-    if not session_valid(request):
-        return None
-    token = request.headers.get("authorization", "")[len("Bearer "):]
-    parts = token.split(".")
-    if len(parts) == 4 and parts[2].startswith("pk"):
-        return "passkey-session"
-    return "passcode-session"
+    """'idp-session' for a valid deck session, else None — the
+    bus audit names how the session was minted from the
+    credential itself, not a client-asserted label."""
+    return "idp-session" if session_valid(request) else None
 
 
-def _phone_gate(request):
-    """Gate for authenticated phone routes: preflight/rate, then
-    503 unconfigured, then 401 bad/expired session."""
+def _phone_gate(request, scope):
+    """Gate for authenticated phone routes: preflight/rate,
+    then 503 unconfigured, 401 bad/expired session, 403 scope
+    not granted (audited with the principal)."""
     gate = _gate(request)
     if gate:
         return gate
-    config = _auth_configured()
-    if config is None:
+    if _auth_configured() is None:
         return _err("deck card phone auth not configured", 503)
-    if not _session_valid(request, config[1]):
+    claims = session_claims(request)
+    if claims is None:
         return _err("unauthorized", 401)
+    if not idp.scope_allowed(claims.get("scopes"), scope):
+        log.warning("deck scope denied principal=%s scope=%s",
+                    claims.get("sub"), scope)
+        return _err("insufficient_scope: " + scope, 403)
     return None
 
 
-async def phone_auth(request):
+def _safe_return(raw):
+    if isinstance(raw, str) and raw.startswith("/") \
+            and not raw.startswith("//") and len(raw) <= 512:
+        return raw
+    return "/"
+
+
+async def auth_login(request):
     gate = _gate(request)
     if gate:
         return gate
-    config = _auth_configured()
-    if config is None:
+    return idp.begin_login(
+        idp.APPROVE,
+        return_to=_safe_return(request.query_params.get("return")))
+
+
+async def auth_callback(request):
+    claims, pending, error = await idp.handle_callback(
+        request, idp.APPROVE)
+    if error is not None:
+        return error
+    if not any(idp.scope_allowed(claims["scopes"], scope)
+               for scope in (SCOPE_READ, SCOPE_ANSWER,
+                             SCOPE_SETTINGS)):
+        log.warning("deck login refused, no approve scope "
+                    "principal=%s scopes=%s", claims["sub"],
+                    " ".join(claims["scopes"]))
+        return idp.finish_redirect(
+            APPROVE_ORIGIN + "/#deck_login_error=no-approve-scope",
+            idp.APPROVE)
+    key = _auth_configured()
+    if key is None:
         return _err("deck card phone auth not configured", 503)
-    ip = _client_ip(request)
-    now = now_fn()
-    failures = [t for t in _auth_failures.get(ip, []) if now - t < 600]
-    _auth_failures[ip] = failures
-    if len(failures) >= AUTH_FAILURES_PER_10MIN:
-        return _err("rate limited", 429)
-    body, err = await _read_json(request, PHONE_BODY_CAP)
-    if err:
-        return err
-    passcode = body.get("passcode")
-    presented = hashlib.sha256(passcode.encode()).hexdigest() \
-        if isinstance(passcode, str) and 0 < len(passcode) <= 256 else ""
-    if not presented or not hmac.compare_digest(presented, config[0]):
-        failures.append(now)
-        return _err("unauthorized", 401)
-    token, expires = _issue_session(config[1])
-    return _json({
-        "ok": True,
-        "token": token,
-        "session_token": token,
-        "token_type": "Bearer",
-        "expires_at": _iso(expires),
-        "expires_in": SESSION_TTL,
-        "auth_method": "passcode",
-    })
+    token, expires = _issue_session(key, claims)
+    location = "%s%s#deck_token=%s&deck_exp=%s" % (
+        APPROVE_ORIGIN, _safe_return(pending.get("return_to")),
+        token, _iso(expires))
+    return idp.finish_redirect(location, idp.APPROVE)
 
 
-# --- phone passkey auth (alternative to the passcode, dec 17) --------------
-# approve LOGIN registry only (see PASSKEY_REGISTRY above):
-# webauthn.py owns verification + the per-rp credential registry
-# (state/passkeys.json); this layer owns gating, rate limits, and
-# the session. enrollment is passcode-gated (bootstrap); a login
-# assertion mints the identical session bearer phone_auth mints,
-# marked passkey in the token nonce. canonical wire shape is
-# {enroll,login,subscribe}/options + {enroll,login}/finish; the
-# deployed approve PWA's legacy challenge/register/login shape
-# is translated onto the same calls below (dec 18 reconcile:
-# the sibling passkey_auth registry/verifier is deleted).
-
-def _passkey_gate(request):
-    """(error_response, config): preflight/rate, 503 unconfigured,
-    429 when the shared auth-failure bucket is full."""
+async def auth_gone(request):
+    """passcode + approve-login passkey doors, removed at the
+    unified-auth cutover. explicit 410 so a stale PWA fails
+    legibly instead of reading a bare 404."""
     gate = _gate(request)
     if gate:
-        return gate, None
-    config = _auth_configured()
-    if config is None:
-        return _err("deck card phone auth not configured", 503), None
-    ip = _client_ip(request)
-    now = now_fn()
-    failures = [t for t in _auth_failures.get(ip, []) if now - t < 600]
-    _auth_failures[ip] = failures
-    if len(failures) >= AUTH_FAILURES_PER_10MIN:
-        return _err("rate limited", 429), None
-    return None, config
-
-
-def _record_auth_failure(request):
-    _auth_failures.setdefault(_client_ip(request), []).append(now_fn())
-
-
-def _passcode_ok(body, config):
-    passcode = body.get("passcode")
-    presented = hashlib.sha256(passcode.encode()).hexdigest() \
-        if isinstance(passcode, str) and 0 < len(passcode) <= 256 else ""
-    return bool(presented) and hmac.compare_digest(presented, config[0])
-
-
-async def passkey_enroll_options(request):
-    gate, config = _passkey_gate(request)
-    if gate:
         return gate
-    body, err = await _read_json(request, PHONE_BODY_CAP)
-    if err:
-        return err
-    if not _passcode_ok(body, config):
-        _record_auth_failure(request)
-        return _err("unauthorized", 401)
-    try:
-        options = webauthn.creation_options(
-            PASSKEY_RP_ID, "approve login (deck cards, signs nothing)",
-            PASSKEY_SURFACE, legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-    except webauthn.RegistryError:
-        return _err("passkey registry unavailable", 503)
-    return _json({"ok": True, "publicKey": options,
-                  **PASSKEY_REGISTRY})
-
-
-async def passkey_enroll_finish(request):
-    gate, config = _passkey_gate(request)
-    if gate:
-        return gate
-    body, err = await _read_json(request, PHONE_BODY_CAP)
-    if err:
-        return err
-    try:
-        record = webauthn.finish_enrollment(
-            PASSKEY_RP_ID, APPROVE_ORIGIN, PASSKEY_SURFACE,
-            body.get("credential"))
-    except webauthn.RegistryError:
-        return _err("passkey registry unavailable", 503)
-    except webauthn.WebAuthnError as exc:
-        _record_auth_failure(request)
-        return _err(str(exc), 401)
-    return _json({"ok": True, "enrolled": True,
-                  "credential_id": record["credential_id"],
-                  **PASSKEY_REGISTRY})
-
-
-async def passkey_login_options(request):
-    gate, config = _passkey_gate(request)
-    if gate:
-        return gate
-    try:
-        options = webauthn.request_options(
-            PASSKEY_RP_ID, PASSKEY_SURFACE,
-            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-        enrolled = webauthn.enrolled_count(
-            PASSKEY_RP_ID, PASSKEY_SURFACE,
-            PASSKEY_LEGACY_RP_ID) > 0
-    except webauthn.RegistryError:
-        return _err("passkey registry unavailable", 503)
-    return _json({"ok": True, "enrolled": enrolled,
-                  "publicKey": options, **PASSKEY_REGISTRY})
-
-
-async def passkey_login_finish(request):
-    gate, config = _passkey_gate(request)
-    if gate:
-        return gate
-    body, err = await _read_json(request, PHONE_BODY_CAP)
-    if err:
-        return err
-    try:
-        webauthn.finish_login(
-            PASSKEY_RP_ID, APPROVE_ORIGIN, PASSKEY_SURFACE,
-            body.get("credential"),
-            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-    except webauthn.RegistryError:
-        return _err("passkey registry unavailable", 503)
-    except webauthn.WebAuthnError as exc:
-        _record_auth_failure(request)
-        return _err(str(exc), 401)
-    return _passkey_session_response(config)
-
-
-def _passkey_session_response(config):
-    token, expires = _issue_session(config[1], auth_method="passkey")
     return _json({
-        "ok": True,
-        "token": token,
-        "session_token": token,
-        "token_type": "Bearer",
-        "expires_at": _iso(expires),
-        "expires_in": SESSION_TTL,
-        "auth_method": "passkey",
-    })
-
-
-async def passkey_subscribe_options(request):
-    """Canonical options for the push-subscribe assertion
-    (relay.py verifies the finish inside the subscribe post,
-    surface-bound so it cannot replay as a deck login)."""
-    gate, config = _passkey_gate(request)
-    if gate:
-        return gate
-    try:
-        options = webauthn.request_options(
-            PASSKEY_RP_ID, SUBSCRIBE_SURFACE,
-            legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-        enrolled = webauthn.enrolled_count(
-            PASSKEY_RP_ID, SUBSCRIBE_SURFACE,
-            PASSKEY_LEGACY_RP_ID) > 0
-    except webauthn.RegistryError:
-        return _err("passkey registry unavailable", 503)
-    return _json({"ok": True, "enrolled": enrolled,
-                  "publicKey": options, **PASSKEY_REGISTRY})
-
-
-# --- legacy approve-PWA wire shape (adapter, dec 18) ------------------------
-# challenge {purpose: register|login|subscribe} -> register
-# (session-gated) / login (mints the deck session). every path
-# lands in webauthn.py: register == enroll on surface deck-cards,
-# login == login on deck-cards, subscribe == login on
-# push-subscribe. no second registry, verifier, or challenge
-# store; drop this block when the PWA speaks options/finish.
-
-_LEGACY_PURPOSES = ("register", "login", "subscribe")
-
-
-async def passkey_challenge_legacy(request):
-    gate, config = _passkey_gate(request)
-    if gate:
-        return gate
-    body, err = await _read_json(request, PHONE_BODY_CAP)
-    if err:
-        return err
-    purpose = body.get("purpose")
-    if purpose not in _LEGACY_PURPOSES:
-        return _err(
-            "purpose must be register, login, or subscribe", 400)
-    try:
-        if purpose == "register":
-            # new enrollments are per-host rp, resident-required (the
-            # PWA builds create options from rp_id + exclude ids;
-            # descriptors ride along for transports end to end)
-            options = webauthn.creation_options(
-                PASSKEY_RP_ID,
-                "approve login (deck cards, signs nothing)",
-                PASSKEY_SURFACE,
-                legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-            ceremony = {"rpId": PASSKEY_RP_ID,
-                        "challenge": options["challenge"],
-                        "allowCredentials":
-                            options["excludeCredentials"]}
-            registered = webauthn.enrolled_count(
-                PASSKEY_RP_ID, PASSKEY_SURFACE,
-                PASSKEY_LEGACY_RP_ID) > 0
-        else:
-            surface = PASSKEY_SURFACE if purpose == "login" \
-                else SUBSCRIBE_SURFACE
-            options = webauthn.request_options(
-                PASSKEY_RP_ID, surface,
-                legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-            # the PWA runs one ceremony from rp_id + challenge +
-            # allow ids: hand it the per-host ceremony when a
-            # per-host credential exists, else the apex legacy
-            # ceremony, so apex-era credentials keep working.
-            ceremony = options
-            if not options["allowCredentials"] \
-                    and options.get("legacy"):
-                ceremony = options["legacy"]
-            registered = bool(
-                options["allowCredentials"]
-                or (options.get("legacy") or {}).get(
-                    "allowCredentials"))
-    except webauthn.RegistryError:
-        return _err("passkey registry unavailable", 503)
-    except webauthn.WebAuthnError:
-        return _err("too many pending passkey ceremonies", 429)
-    descriptors = ceremony["allowCredentials"]
-    ids = [c["id"] for c in descriptors]
-    return _json({
-        **PASSKEY_REGISTRY,
-        "ok": True,
-        "challenge": ceremony["challenge"],
-        "rp_id": ceremony["rpId"],
-        "origin": APPROVE_ORIGIN,
-        "purpose": purpose,
-        "allow_credentials": ids,
-        "exclude_credentials": ids,
-        "allow_credential_descriptors": descriptors,
-        "exclude_credential_descriptors": descriptors,
-        "publicKey": options,
-        "registered": registered,
-        "expires_in": webauthn.CHALLENGE_TTL,
-    })
-
-
-async def passkey_register_legacy(request):
-    gate, config = _passkey_gate(request)
-    if gate:
-        return gate
-    # registration is bootstrapped from an existing session
-    # (passcode first time; passkey thereafter is fine too) —
-    # the gate the PWA settings button was built against.
-    if not _session_valid(request, config[1]):
-        return _err("unauthorized", 401)
-    body, err = await _read_json(request, PHONE_BODY_CAP)
-    if err:
-        return err
-    label = body.get("label")
-    label = label[:64] if isinstance(label, str) else ""
-    try:
-        credential = webauthn.credential_from_legacy_registration(body)
-        record = webauthn.finish_enrollment(
-            PASSKEY_RP_ID, APPROVE_ORIGIN, PASSKEY_SURFACE,
-            credential, label=label or None)
-        registered = webauthn.enrolled_count(
-            PASSKEY_RP_ID, PASSKEY_SURFACE, PASSKEY_LEGACY_RP_ID)
-    except webauthn.AlreadyEnrolledError:
-        return _err("passkey already registered", 409)
-    except webauthn.RegistryError:
-        return _err("passkey registry unavailable", 503)
-    except webauthn.WebAuthnError:
-        _record_auth_failure(request)
-        return _err("passkey registration refused", 400)
-    return _json({"ok": True,
-                  "credential_id": record["credential_id"],
-                  "label": label, "registered": registered,
-                  **PASSKEY_REGISTRY})
-
-
-async def passkey_login_legacy(request):
-    gate, config = _passkey_gate(request)
-    if gate:
-        return gate
-    body, err = await _read_json(request, PHONE_BODY_CAP)
-    if err:
-        return err
-    try:
-        credential = webauthn.credential_from_legacy_assertion(
-            body.get("assertion") or body)
-        webauthn.finish_login(
-            PASSKEY_RP_ID, APPROVE_ORIGIN, PASSKEY_SURFACE,
-            credential, legacy_rp_id=PASSKEY_LEGACY_RP_ID)
-    except webauthn.RegistryError:
-        return _err("passkey registry unavailable", 503)
-    except webauthn.WebAuthnError:
-        _record_auth_failure(request)
-        return _err("unauthorized", 401)
-    return _passkey_session_response(config)
+        "ok": False,
+        "error": "passcode and approve-login passkey login "
+                 "removed; log in via the identity provider",
+        "login_url": PREFIX + "/auth/login",
+    }, 410)
 
 
 # --- daemon routes (id-bound, unauthenticated) -----------------------------
@@ -929,7 +645,7 @@ def _card_view(entry):
 
 
 async def phone_list(request):
-    gate = _phone_gate(request)
+    gate = _phone_gate(request, SCOPE_READ)
     if gate:
         return gate
     live = [e for e in _entries.values()
@@ -944,7 +660,7 @@ async def phone_list(request):
 
 
 async def phone_detail(request):
-    gate = _phone_gate(request)
+    gate = _phone_gate(request, SCOPE_READ)
     if gate:
         return gate
     entry = _entry_by_phone(request.path_params["phone_id"])
@@ -1001,7 +717,7 @@ async def _forward(cmd, args):
 
 
 async def phone_answer(request):
-    gate = _phone_gate(request)
+    gate = _phone_gate(request, SCOPE_ANSWER)
     if gate:
         return gate
     entry = _entry_by_phone(request.path_params["phone_id"])
@@ -1046,6 +762,9 @@ async def phone_answer(request):
                    for k, v in answers.items()):
         return _err("answers must be an object of <=12 capped values",
                     400)
+    claims = session_claims(request) or {}
+    log.info("deck answer principal=%s card=%s decision=%s",
+             claims.get("sub"), entry["command_id"], decision)
     args = {
         "card_id": entry["command_id"],
         "card_hash": entry["card_hash"],
@@ -1076,7 +795,7 @@ async def phone_answer(request):
 
 
 async def phone_pause(request):
-    gate = _phone_gate(request)
+    gate = _phone_gate(request, SCOPE_ANSWER)
     if gate:
         return gate
     entry = _entry_by_phone(request.path_params["phone_id"])
@@ -1107,28 +826,18 @@ def routes():
     """Starlette routes; mounted by app.py. The chassis auth
     middleware exempts this prefix (see auth.py public_prefixes):
     daemon routes are id-bound, phone routes check their own
-    passcode session inside."""
+    IdP-minted session inside."""
     from starlette.routing import Route
     p = PREFIX
     return [
-        Route(p + "/auth", phone_auth, methods=["POST", "OPTIONS"]),
-        Route(p + "/passkey/enroll/options", passkey_enroll_options,
-              methods=["POST", "OPTIONS"]),
-        Route(p + "/passkey/enroll/finish", passkey_enroll_finish,
-              methods=["POST", "OPTIONS"]),
-        Route(p + "/passkey/login/options", passkey_login_options,
-              methods=["POST", "OPTIONS"]),
-        Route(p + "/passkey/login/finish", passkey_login_finish,
-              methods=["POST", "OPTIONS"]),
-        Route(p + "/passkey/subscribe/options",
-              passkey_subscribe_options,
-              methods=["POST", "OPTIONS"]),
-        # legacy PWA shape, same webauthn registry (dec 18)
-        Route(p + "/passkey/challenge", passkey_challenge_legacy,
-              methods=["POST", "OPTIONS"]),
-        Route(p + "/passkey/register", passkey_register_legacy,
-              methods=["POST", "OPTIONS"]),
-        Route(p + "/passkey/login", passkey_login_legacy,
+        Route(p + "/auth/login", auth_login,
+              methods=["GET", "OPTIONS"]),
+        Route(p + "/auth/callback", auth_callback,
+              methods=["GET", "OPTIONS"]),
+        # removed doors (passcode + approve-login passkey):
+        # explicit 410, see auth_gone.
+        Route(p + "/auth", auth_gone, methods=["POST", "OPTIONS"]),
+        Route(p + "/passkey/{rest:path}", auth_gone,
               methods=["POST", "OPTIONS"]),
         Route(p + "/cards", phone_list, methods=["GET", "OPTIONS"]),
         Route(p + "/cards/{phone_id}", phone_detail,

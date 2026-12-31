@@ -70,9 +70,9 @@ relay could already read proposals, so the summary leaks nothing new
 to it; the push service sees only aes128gcm ciphertext (RFC 8291)
 plus the endpoint it issued. Subscribing needs a one-time code the
 agent registers by hash (same normalized-code sha256 as enrollment)
-— or, since dec 17, a registered dashboard passkey assertion
-(webauthn.py registry, surface push-subscribe; reconciled onto
-the single registry dec 18) — so strangers cannot point
+— or an IdP-minted deck session holding approve:settings:write
+(unified-auth slice 2; the approve-login passkey assertion door
+is removed) — so strangers cannot point
 the doorbell at their own phone. Push
 failures never block or fail the proposal post.
 
@@ -224,7 +224,6 @@ from cryptography.hazmat.primitives.serialization import (
     Encoding, PublicFormat)
 from starlette.responses import JSONResponse
 
-from . import webauthn
 
 log = logging.getLogger(__name__)
 
@@ -277,7 +276,6 @@ _enrollments = {}  # enrollment_id -> {payload, expires, response}
 _revocations = []  # [{id, node_id, message, expires}]
 _rate = {}         # (bucket, ip) -> [timestamps]
 _push_codes = {}   # code_hash -> expires epoch (hash only, single use)
-_subscribe_failures = {}  # ip -> [timestamps], passkey subscribe
 _subs_cache = None       # list of subscription dicts, loaded lazily
 _subs_cache_path = None  # path _subs_cache was loaded from
 _push_tasks = set()      # strong refs to in-flight fan-out tasks
@@ -304,7 +302,6 @@ def _reset_for_tests():
     _revocations.clear()
     _rate.clear()
     _push_codes.clear()
-    _subscribe_failures.clear()
     _subs_cache = None
     _subs_cache_path = None
     _deck_unconfigured_warned = False
@@ -3186,41 +3183,19 @@ async def page_post_push_subscribe(request):
     sub = _valid_subscription(body.get("subscription"))
     if sub is None:
         return _err("invalid subscription", 400, cors=True)
-    # passkey alternative (dec 17, "passkey everywhere passcode
-    # required, passcode stays"; single webauthn registry dec 18):
-    # a registered dashboard passkey assertion stands in for the
-    # one-time code. canonical {credential} or the PWA's legacy
-    # {assertion} shape; the challenge is bound to surface
-    # push-subscribe, so a deck-login assertion cannot replay
-    # here. failures rate-limit like phone_auth (10 / 10 min).
-    # code path below unchanged.
-    if body.get("assertion") is not None \
-            or body.get("credential") is not None:
-        ip = _client_ip(request)
-        now = now_fn()
-        failures = [t for t in _subscribe_failures.get(ip, [])
-                    if now - t < 600]
-        _subscribe_failures[ip] = failures
-        if len(failures) >= 10:
-            return _err("rate limited", 429, cors=True)
-        try:
-            credential = body.get("credential")
-            if credential is None:
-                credential = \
-                    webauthn.credential_from_legacy_assertion(
-                        body["assertion"])
-            webauthn.finish_login(
-                "approve.casuconsulto.click", APPROVE_ORIGIN,
-                "push-subscribe", credential,
-                legacy_rp_id=webauthn.APEX_RP_ID)
-        except webauthn.RegistryError:
-            return _err("passkey registry unavailable", 503,
-                        cors=True)
-        except webauthn.WebAuthnError:
-            failures.append(now)
-            return _err("passkey assertion refused", 401, cors=True)
-        subs = [s for s in _load_subs()
-                if s["endpoint"] != sub["endpoint"]]
+    # IdP-session alternative (unified-auth slice 2): a deck
+    # session bearer holding approve:settings:write stands in
+    # for the one-time code. the approve-login passkey
+    # assertion door is removed. code path below unchanged.
+    from . import deck_cards
+    if request.headers.get("authorization"):
+        claims = deck_cards.session_claims(request)
+        if claims is None or not deck_cards.session_has_scope(
+                request, deck_cards.SCOPE_SETTINGS):
+            return _err("session with approve:settings:write "
+                        "required", 401, cors=True)
+        subs = [x for x in _load_subs()
+                if x["endpoint"] != sub["endpoint"]]
         if len(subs) >= MAX_SUBSCRIPTIONS:
             return _err("too many subscriptions", 429, cors=True)
         subs.append(sub)
@@ -3229,8 +3204,12 @@ async def page_post_push_subscribe(request):
         except OSError:
             log.warning("storing push subscription failed",
                         exc_info=True)
-            return _err("could not store subscription", 500, cors=True)
-        return _json({"ok": True, "auth_method": "passkey"}, cors=True)
+            return _err("could not store subscription", 500,
+                        cors=True)
+        log.info("push subscribe principal=%s via idp-session",
+                 claims.get("sub"))
+        return _json({"ok": True, "auth_method": "idp-session"},
+                     cors=True)
     code = body.get("code")
     presented = _code_hash(code) if isinstance(code, str) \
         and 0 < len(code) <= 128 else ""
@@ -3381,11 +3360,18 @@ async def page_settings(request):
         return _err("node_id malformed", 400, cors=True)
     if request.method == "GET":
         return _json(_settings_for(node_id), cors=True)
-    # security-relevant: passkey/passcode session required
+    # security-relevant: IdP session + approve:settings:write
     from . import deck_cards
-    if not deck_cards.session_valid(request):
+    claims = deck_cards.session_claims(request)
+    if claims is None:
         return _err("session required to change settings", 401,
                     cors=True)
+    if not deck_cards.session_has_scope(
+            request, deck_cards.SCOPE_SETTINGS):
+        log.warning("agent settings scope denied principal=%s",
+                    claims.get("sub"))
+        return _err("insufficient_scope: approve:settings:write",
+                    403, cors=True)
     body, err = await _read_json(request, PAGE_BODY_CAP)
     if err:
         return err
@@ -3406,8 +3392,7 @@ async def page_settings(request):
     all_settings = _load_settings()
     cur["updated_at"] = datetime.fromtimestamp(
         now_fn(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    cur["updated_by"] = deck_cards.session_auth_method(request) \
-        or "session"
+    cur["updated_by"] = "idp:%s" % (claims.get("sub") or "?")
     # a post-dec-30 write is current-schema: stamp the migration
     # marker so even a deliberate 3 / 8 here is never re-migrated
     cur[SETTINGS_CAP_MIGRATION_KEY] = True

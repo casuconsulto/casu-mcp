@@ -2,7 +2,7 @@
 
 Contract: laplaya-remote/docs/phone-approvals.md. The daemon is
 authoritative; these tests pin the mailbox: expected registration,
-id-bound live/resolved posts, passcode session auth, first-answer
+id-bound live/resolved posts, IdP session auth, first-answer
 forwarding over the command channel, and the push doorbell shape.
 """
 import asyncio
@@ -17,10 +17,12 @@ import pytest
 from starlette.testclient import TestClient
 
 from casu_mcp import deck_cards, relay
+
+import idp_stub
 from casu_mcp.app import build_app
 
 P = "/deck-cards/v1"
-PASSCODE = "4242"
+STUB = None  # synthetic IdP, set by fixture
 PAGE = {"origin": "https://approve.casuconsulto.click"}
 
 
@@ -57,9 +59,8 @@ def card_payload(command_id="cmd-1", minutes=5, kind="approval",
 def clean(monkeypatch):
     deck_cards._reset_for_tests()
     relay._reset_for_tests()
-    monkeypatch.setenv("MCP_PASSCODE_HASH",
-                       hashlib.sha256(PASSCODE.encode()).hexdigest())
-    monkeypatch.setenv("DECK_CARD_SESSION_SECRET", "test-session-secret")
+    global STUB
+    STUB = idp_stub.install(monkeypatch)
     monkeypatch.delenv("DECK_CARD_APPROVE_URL", raising=False)
     yield
     deck_cards._reset_for_tests()
@@ -91,10 +92,8 @@ def client():
     return TestClient(build_app({}))
 
 
-def login(c, passcode=PASSCODE):
-    r = c.post(P + "/auth", json={"passcode": passcode}, headers=PAGE)
-    assert r.status_code == 200, r.text
-    return {"authorization": "Bearer " + r.json()["token"], **PAGE}
+def login(c):
+    return idp_stub.deck_headers(c, STUB)
 
 
 def go_live(c, command_id="cmd-1", cmd="pause",
@@ -131,7 +130,7 @@ def test_register_live_pushes_once(pushes):
         # doorbell carries no answers/secrets/hash/fields
         blob = json.dumps(note)
         for forbidden in ("answers", "card_hash", payload["card_hash"],
-                          "fields", PASSCODE, "test-session-secret"):
+                          "fields", "test-session-secret"):
             assert forbidden not in blob
         # re-post (retry / refresh) updates but never re-rings
         assert c.post(P + "/cards/cmd-1/live",
@@ -172,18 +171,34 @@ def test_live_validation(pushes):
                       json=nested).status_code == 200
 
 
-def test_auth_wrong_right_expired_and_rate_limit(monkeypatch):
+def test_auth_idp_login_expired_and_removed_doors(monkeypatch):
     with client() as c:
-        r = c.post(P + "/auth", json={"passcode": "0000"}, headers=PAGE)
-        assert r.status_code == 401
+        # passcode + approve-login passkey doors are gone (410)
+        r = c.post(P + "/auth", json={"passcode": "0000"},
+                   headers=PAGE)
+        assert r.status_code == 410
         assert r.headers["access-control-allow-origin"] == \
             "https://approve.casuconsulto.click"
-        r = c.post(P + "/auth", json={"passcode": PASSCODE}, headers=PAGE)
-        assert r.status_code == 200
-        token = r.json()["token"]
-        assert r.json()["expires_in"] == 12 * 60 * 60
-        auth = {"authorization": "Bearer " + token, **PAGE}
+        assert c.post(P + "/passkey/login", json={},
+                      headers=PAGE).status_code == 410
+        # login redirects to the IdP with code+PKCE S256
+        r = c.get(P + "/auth/login", follow_redirects=False)
+        assert r.status_code == 303
+        location = r.headers["location"]
+        assert location.startswith(
+            "https://auth.casuconsulto.click/authorize?")
+        assert "client_id=approve" in location
+        assert "code_challenge_method=S256" in location
+        assert "approve%3Acards%3Aread" in location
+        # full drive: callback hands the bearer back in fragment
+        auth = login(c)
         assert c.get(P + "/cards", headers=auth).status_code == 200
+        token = auth["authorization"][len("Bearer "):]
+        assert token.startswith("v2.")
+        # old v1 passcode-era token shape is refused outright
+        v1 = {"authorization": "Bearer v1.9999999999.deadbeef."
+              + "0" * 64, **PAGE}
+        assert c.get(P + "/cards", headers=v1).status_code == 401
         # tampered and expired sessions are plain 401s
         bad = {"authorization": "Bearer " + token[:-1]
                + ("1" if token[-1] == "0" else "0"), **PAGE}
@@ -193,21 +208,14 @@ def test_auth_wrong_right_expired_and_rate_limit(monkeypatch):
                             lambda: real_now() + 13 * 60 * 60)
         assert c.get(P + "/cards", headers=auth).status_code == 401
         monkeypatch.setattr(deck_cards, "now_fn", real_now)
-        # failure rate limit: 10 wrong in 10 min locks even the
-        # right passcode out (one failure already recorded above)
-        for _ in range(9):
-            assert c.post(P + "/auth", json={"passcode": "0000"},
-                          headers=PAGE).status_code == 401
-        assert c.post(P + "/auth", json={"passcode": PASSCODE},
-                      headers=PAGE).status_code == 429
 
 
 def test_unconfigured_auth_fails_closed_but_live_records(
         monkeypatch, pushes):
-    monkeypatch.delenv("MCP_PASSCODE_HASH")
+    monkeypatch.delenv("AUTH_CLIENT_APPROVE_SECRET")
     with client() as c:
-        assert c.post(P + "/auth", json={"passcode": PASSCODE},
-                      headers=PAGE).status_code == 503
+        assert c.get(P + "/auth/login",
+                     follow_redirects=False).status_code == 503
         assert c.get(P + "/cards", headers=PAGE).status_code == 503
         # daemon live still records; no doorbell for a page nobody
         # can log into
@@ -215,9 +223,8 @@ def test_unconfigured_auth_fails_closed_but_live_records(
         assert pushes == []
         assert deck_cards._entries["cmd-1"]["state"] == "live"
         # configure auth: the recorded card is now listable
-        monkeypatch.setenv(
-            "MCP_PASSCODE_HASH",
-            hashlib.sha256(PASSCODE.encode()).hexdigest())
+        monkeypatch.setenv("AUTH_CLIENT_APPROVE_SECRET",
+                           idp_stub.SECRETS["approve"])
         auth = login(c)
         cards = c.get(P + "/cards", headers=auth).json()["cards"]
         assert [card["phone_id"] for card in cards] == [phone_id]

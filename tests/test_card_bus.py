@@ -17,10 +17,12 @@ import pytest
 from starlette.testclient import TestClient
 
 from casu_mcp import card_bus, deck_cards, relay
+
+import idp_stub
 from casu_mcp.app import build_app
 
 P = "/cards/v1"
-PASSCODE = "4242"
+STUB = None
 DESKTOP_TOKEN = "bus_testdesktop-token"
 PAGE = {"origin": "https://approve.casuconsulto.click"}
 
@@ -44,9 +46,8 @@ def clean(monkeypatch, tmp_path):
     clock = Clock()
     monkeypatch.setattr(card_bus, "now_fn", clock)
     monkeypatch.setattr(deck_cards, "now_fn", clock)
-    monkeypatch.setenv("MCP_PASSCODE_HASH",
-                       hashlib.sha256(PASSCODE.encode()).hexdigest())
-    monkeypatch.setenv("DECK_CARD_SESSION_SECRET", "test-session-secret")
+    global STUB
+    STUB = idp_stub.install(monkeypatch)
     from casu_mcp import approval_ledger
     monkeypatch.setenv("APPROVAL_HISTORY_STATE",
                        str(tmp_path / "history.db"))
@@ -80,10 +81,7 @@ def client():
 
 
 def phone_headers(c):
-    r = c.post("/deck-cards/v1/auth", json={"passcode": PASSCODE},
-               headers=PAGE)
-    assert r.status_code == 200, r.text
-    return {"authorization": "Bearer " + r.json()["token"], **PAGE}
+    return idp_stub.deck_headers(c, STUB)
 
 
 def desktop_headers():
@@ -128,7 +126,7 @@ def activate(c, card_id="cmd-1", **kw):
 def signed(card, decision="yes", surface="phone"):
     return {"card_id": card["id"], "card_hash": card["card_hash"],
             "decision": decision, "surface": surface,
-            "auth_method": "passcode-session", "signature": None}
+            "auth_method": "idp-session", "signature": None}
 
 
 # --- auth fail-closed ---------------------------------------------------------
@@ -151,7 +149,7 @@ def test_unauthed_everything_401(pushes):
     # HTTP publish without origin key configured: 503, not open
     r = c.post(P + "/cards", json={"id": "x"}, headers=PAGE)
     assert r.status_code == 503
-    # wrong desktop token / wrong passcode session
+    # wrong desktop token / wrong session token
     r = c.get(P + "/cards",
               headers={"authorization": "Bearer nope"})
     assert r.status_code == 401
@@ -622,7 +620,7 @@ def test_signing_class_requires_signed_answer_structure(pushes):
     assert structure["signing_class"] is True
     # v1 gap is named, never faked: signature null, session auth
     assert structure["signature"] is None
-    assert structure["auth_method"] == "passcode-session"
+    assert structure["auth_method"] == "idp-session"
 
 
 def test_playback_session_auth_no_structure_needed(pushes):

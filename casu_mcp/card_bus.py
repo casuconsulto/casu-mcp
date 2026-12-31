@@ -43,10 +43,13 @@ resolves audited ``auto:<surface>``, never a fake human yes);
 (6) resolution fan-out to every surface + the executor.
 
 Auth, fail closed, existing seams first:
-- phone surface + global-allow admin: the build-91 passcode
-  session (deck_cards.py, dashboard passcode, ~12h HMAC
-  bearer). Admin config is the persisted policy file below,
-  edited from the PWA settings behind that passcode.
+- phone surface: the IdP-minted deck session (deck_cards.py,
+  unified-auth slice 2, ~12h HMAC bearer carrying principal +
+  scopes). approve:cards:read reads, approve:cards:answer
+  answers/objects/presence, approve:settings:write is the
+  admin behind standing answers + global allow. Admin config
+  is the persisted policy file below, edited from the PWA
+  settings behind that scope.
 - desktop surface/executor: an enrolled device token. No new
   credential for oz to copy: ``POST /surfaces/desktop/enroll``
   (rate-limited) generates a token and delivers it to the
@@ -70,8 +73,9 @@ carries a hash-bound signed-answer structure
 surface, auth_method, signature}`` and the executor
 re-verifies the structure + card_hash + class/cmd consistency
 before executing. ``signature`` is null in v1 — passkey /
-device-key signing is NOT faked: the approve passkey registry
-is agent-side (local-agent) and the relay cannot verify it,
+device-key signing is NOT faked: the approve-signing
+approver registry is agent-side (local-agent, separate trust
+domain) and the relay cannot verify it,
 and the daemon has no device key yet. Session auth is the
 floor until that lands; grant classes stay excluded from
 global allow and standing auto-answers by construction, so
@@ -409,8 +413,8 @@ def _bearer(request):
 
 
 def _principal(request):
-    """Authenticated principal or None. Kinds: phone (passcode
-    session, also admin), desktop (enrolled device token),
+    """Authenticated principal or None. Kinds: phone (IdP
+    session, scopes on the principal), desktop (device token),
     origin (publish key), admin (admin key). Fail closed:
     unconfigured credentials match nothing."""
     presented = _bearer(request)
@@ -444,17 +448,20 @@ def _principal(request):
     if admin_key and hmac.compare_digest(presented, admin_key):
         return {"kind": "admin", "surface_id": None,
                 "auth_method": "admin-key", "admin": True}
-    if deck_cards.session_valid(request):
-        # build-91 dashboard session = phone surface, and the
-        # global-allow admin behind it (resolved default: pwa
-        # settings behind passcode). dec 17: the session may be
-        # passkey-minted (webauthn.py via deck_cards) — the token
-        # says which, so the signed_answer audit names
-        # passkey-session honestly. signature stays null either
-        # way: per-card passkey signing is still the named gap.
+    claims = deck_cards.session_claims(request)
+    if claims is not None and deck_cards.session_valid(request):
+        # phone surface = IdP-minted deck session (unified-auth
+        # slice 2). scopes ride the principal: cards:read reads,
+        # cards:answer answers/objects/presence, settings:write
+        # is the admin behind standing answers + global allow.
+        # signature stays null: per-card signing is the named
+        # gap, and approve-signing is a separate trust domain.
         return {"kind": "surface", "surface_id": "phone",
-                "auth_method": deck_cards.session_auth_method(request)
-                or "passcode-session", "admin": True}
+                "auth_method": "idp-session",
+                "principal_id": claims.get("sub"),
+                "scopes": claims.get("scopes") or [],
+                "admin": deck_cards.session_has_scope(
+                    request, deck_cards.SCOPE_SETTINGS)}
     return None
 
 
@@ -469,11 +476,22 @@ def _gate(request, bucket="bus", per_min=RATE_PER_MIN):
     return None, None
 
 
-def _require(request, kinds=None, admin=False, surface_id=None):
-    """(principal, error). kinds: allowed principal kinds."""
+def _require(request, kinds=None, admin=False, surface_id=None,
+             scope=None):
+    """(principal, error). kinds: allowed principal kinds.
+    scope: approve scope a phone (IdP session) principal must
+    hold; desktop/origin/admin-key credentials are service
+    credentials and are not scope-checked here."""
     principal = _principal(request)
     if principal is None:
         return None, _err("unauthorized", 401)
+    if scope and principal.get("surface_id") == "phone":
+        from . import idp
+        if not idp.scope_allowed(principal.get("scopes"), scope):
+            log.warning("card bus scope denied principal=%s "
+                        "scope=%s", principal.get("principal_id"),
+                        scope)
+            return None, _err("insufficient_scope: " + scope, 403)
     if admin and not principal["admin"]:
         return None, _err("admin credential required", 403)
     if kinds and principal["kind"] not in kinds:
@@ -1045,7 +1063,7 @@ async def list_route(request):
     gate, _ = _gate(request)
     if gate:
         return gate
-    principal, err = _require(request)
+    principal, err = _require(request, scope=deck_cards.SCOPE_READ)
     if err:
         return err
     state = request.query_params.get("state", "")
@@ -1086,7 +1104,7 @@ async def get_route(request):
     gate, _ = _gate(request)
     if gate:
         return gate
-    principal, err = _require(request)
+    principal, err = _require(request, scope=deck_cards.SCOPE_READ)
     if err:
         return err
     card = _card_from_path(request)
@@ -1104,7 +1122,7 @@ async def activate_route(request):
     gate, _ = _gate(request)
     if gate:
         return gate
-    principal, err = _require(request, kinds=("surface", "admin"))
+    principal, err = _require(request, kinds=("surface", "admin"), scope=deck_cards.SCOPE_SETTINGS)
     if err:
         return err
     card = _card_from_path(request)
@@ -1140,7 +1158,7 @@ async def answer_route(request):
     gate, _ = _gate(request)
     if gate:
         return gate
-    principal, err = _require(request, kinds=("surface", "admin"))
+    principal, err = _require(request, kinds=("surface", "admin"), scope=deck_cards.SCOPE_ANSWER)
     if err:
         return err
     card = _card_from_path(request)
@@ -1228,7 +1246,7 @@ async def object_route(request):
     gate, _ = _gate(request)
     if gate:
         return gate
-    principal, err = _require(request, kinds=("surface", "admin"))
+    principal, err = _require(request, kinds=("surface", "admin"), scope=deck_cards.SCOPE_ANSWER)
     if err:
         return err
     card = _card_from_path(request)
@@ -1304,7 +1322,7 @@ async def executor_outcome_route(request):
     gate, _ = _gate(request)
     if gate:
         return gate
-    principal, err = _require(request, kinds=("surface", "admin"))
+    principal, err = _require(request, kinds=("surface", "admin"), scope=deck_cards.SCOPE_SETTINGS)
     if err:
         return err
     card = _card_from_path(request)
@@ -1344,7 +1362,7 @@ async def stream_route(request):
     gate, _ = _gate(request)
     if gate:
         return gate
-    principal, err = _require(request)
+    principal, err = _require(request, scope=deck_cards.SCOPE_READ)
     if err:
         return err
     try:
@@ -1391,7 +1409,7 @@ async def register_surface_route(request):
     gate, _ = _gate(request)
     if gate:
         return gate
-    principal, err = _require(request, kinds=("surface", "admin"))
+    principal, err = _require(request, kinds=("surface", "admin"), scope=deck_cards.SCOPE_ANSWER)
     if err:
         return err
     raw, err = await _read_json(request)
@@ -1452,7 +1470,8 @@ async def presence_route(request):
         return gate
     surface_id = request.path_params["surface_id"]
     principal, err = _require(request, kinds=("surface", "admin"),
-                              surface_id=surface_id)
+                              surface_id=surface_id,
+                              scope=deck_cards.SCOPE_ANSWER)
     if err:
         return err
     raw, err = await _read_json(request)
@@ -1479,7 +1498,7 @@ async def surfaces_route(request):
     gate, _ = _gate(request)
     if gate:
         return gate
-    principal, err = _require(request)
+    principal, err = _require(request, scope=deck_cards.SCOPE_READ)
     if err:
         return err
     return _json({"ok": True,
@@ -1532,7 +1551,8 @@ async def surface_policy_route(request):
     if not _SURFACE_RE.match(surface_id):
         return _err("bad surface id", 400)
     principal, err = _require(request, kinds=("surface", "admin"),
-                              surface_id=surface_id)
+                              surface_id=surface_id,
+                              scope=deck_cards.SCOPE_SETTINGS)
     if err:
         return err
     if request.method == "GET":

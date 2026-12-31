@@ -1357,10 +1357,12 @@ def test_settings_deliberate_old_values_respected_after_migration(
 def test_settings_put_bounds_and_deliberate_low_cap(
         tmp_path, monkeypatch):
     _settings_state(tmp_path, monkeypatch, {})
-    monkeypatch.setattr(deck_cards, "session_valid",
-                        lambda request: True)
-    monkeypatch.setattr(deck_cards, "session_auth_method",
-                        lambda request: "passkey-session")
+    monkeypatch.setattr(
+        deck_cards, "session_claims",
+        lambda request: {"sub": "prn_test",
+                         "scopes": [deck_cards.SCOPE_SETTINGS]})
+    monkeypatch.setattr(deck_cards, "session_has_scope",
+                        lambda request, scope: True)
     with client() as c:
         r = c.put(P + "/page/settings/flyusa-32", headers=PAGE,
                   json={"settings": {"max_live_ssh": 256,
@@ -1417,10 +1419,12 @@ def test_settings_max_signable_default_migration_and_bounds(
     on_disk = json.loads(path.read_text())
     assert "max_signable" not in on_disk["old-node"]
     # page PUT validates 1..256 and persists a deliberate value
-    monkeypatch.setattr(deck_cards, "session_valid",
-                        lambda request: True)
-    monkeypatch.setattr(deck_cards, "session_auth_method",
-                        lambda request: "passkey-session")
+    monkeypatch.setattr(
+        deck_cards, "session_claims",
+        lambda request: {"sub": "prn_test",
+                         "scopes": [deck_cards.SCOPE_SETTINGS]})
+    monkeypatch.setattr(deck_cards, "session_has_scope",
+                        lambda request, scope: True)
     with client() as c:
         for bad in (0, 257, 2.5, "64", True):
             r = c.put(P + "/page/settings/old-node", headers=PAGE,

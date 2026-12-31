@@ -1,11 +1,10 @@
-"""OAuth2 tests: metadata, DCR, passcode consent, PKCE, token auth."""
+"""OAuth2 tests: metadata, DCR, IdP consent, PKCE, token auth."""
 import base64
 import hashlib
 import os
 import secrets
 
 os.environ["MCP_BEARER_TOKEN"] = "test-bearer"
-os.environ["MCP_PASSCODE_HASH"] = hashlib.sha256(b"4242").hexdigest()
 
 import pytest
 from fastmcp import FastMCP
@@ -13,6 +12,10 @@ from starlette.testclient import TestClient
 
 from casu_mcp import oauth
 from casu_mcp.app import build_app
+
+import idp_stub
+
+STUB = None
 
 REDIRECT = "https://agent.example/callback"
 INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -34,7 +37,9 @@ def fake_property(name):
 
 
 @pytest.fixture()
-def client(tmp_path):
+def client(tmp_path, monkeypatch):
+    global STUB
+    STUB = idp_stub.install(monkeypatch)
     oauth.reset_store_for_tests(str(tmp_path / "oauth.db"))
     oauth._failures.clear()
     with TestClient(build_app({"alpha": fake_property("alpha"),
@@ -78,10 +83,30 @@ def authorize_params(client_id, challenge, **over):
     return params
 
 
+def consent_page(c, params):
+    """GET /authorize, driving the IdP login leg if needed;
+    returns the consent page response (session established)."""
+    from urllib.parse import urlencode
+    r = c.get("/authorize", params=params)
+    if r.status_code == 303:
+        cb = idp_stub.drive_login(
+            c, STUB, "/authorize?" + urlencode(params))
+        assert cb.status_code == 303, cb.text
+        r = c.get("/authorize", params=params)
+    assert r.status_code == 200, r.text
+    return r
+
+
+def consent_post(c, params, **extra):
+    page = consent_page(c, params)
+    data = dict(params, csrf=idp_stub.csrf_from(page.text),
+                decision="grant")
+    data.update(extra)
+    return c.post("/authorize", data=data)
+
+
 def get_code(c, client_id, challenge):
-    r = c.post("/authorize",
-               data=dict(authorize_params(client_id, challenge),
-                         passcode="4242"))
+    r = consent_post(c, authorize_params(client_id, challenge))
     assert r.status_code == 302, r.text
     location = r.headers["location"]
     assert location.startswith(REDIRECT + "?code=")
@@ -140,15 +165,31 @@ def test_consent_gate(client):
     _, challenge = pkce()
     params = authorize_params(reg["client_id"], challenge)
 
+    # no consent session: redirect to the IdP, no passcode form
     r = client.get("/authorize", params=params)
-    assert r.status_code == 200
-    assert 'autocomplete="current-password"' in r.text
-    assert 'autocomplete="off"' not in r.text
+    assert r.status_code == 303
+    assert r.headers["location"].startswith(
+        "https://auth.casuconsulto.click/authorize?")
+    assert "client_id=mcp-consent" in r.headers["location"]
+
+    # after IdP login the consent page shows the grant choices
+    r = consent_page(client, params)
+    assert 'name="grant_scope"' in r.text
+    assert 'name="passcode"' not in r.text
     assert r.headers["cache-control"] == "no-store"
 
-    wrong = client.post("/authorize", data=dict(params, passcode="0000"))
-    assert wrong.status_code == 401
-    assert "wrong passcode" in wrong.text
+    # POST without csrf is refused, mints nothing
+    wrong = client.post("/authorize", data=dict(params, csrf="nope"))
+    assert wrong.status_code == 403
+    assert "form expired" in wrong.text
+
+    # deny redirects access_denied, mints nothing
+    page = consent_page(client, params)
+    r = client.post("/authorize", data=dict(
+        params, csrf=idp_stub.csrf_from(page.text),
+        decision="deny"))
+    assert r.status_code == 302
+    assert "error=access_denied" in r.headers["location"]
 
     # unknown client / unregistered redirect never redirect
     r = client.get("/authorize",
@@ -250,13 +291,12 @@ def test_downscoped_grant_opens_only_named_endpoints(client):
         reg["client_id"], challenge,
         resource="https://mcp.casuconsulto.click/casu")
     # consent page pre-picks the narrow grant for a /casu resource
-    r = client.get("/authorize", params=params)
-    assert r.status_code == 200
+    r = consent_page(client, params)
     assert 'value="mcp:casu mcp:wiki" checked' in r.text
     assert 'value="mcp" checked' not in r.text
 
-    r = client.post("/authorize", data=dict(
-        params, passcode="4242", grant_scope="mcp:casu mcp:wiki"))
+    r = consent_post(client, params,
+                     grant_scope="mcp:casu mcp:wiki")
     assert r.status_code == 302, r.text
     code = r.headers["location"].split("code=")[1].split("&")[0]
     tokens = exchange(client, reg["client_id"], code, verifier).json()
@@ -285,7 +325,7 @@ def test_grant_scope_must_be_a_known_choice(client):
     _, challenge = pkce()
     r = client.post("/authorize", data=dict(
         authorize_params(reg["client_id"], challenge),
-        passcode="4242", grant_scope="mcp:cads"))
+        grant_scope="mcp:cads"))
     assert r.status_code == 302
     assert "error=invalid_scope" in r.headers["location"]
 
@@ -310,13 +350,13 @@ def test_per_property_resource_metadata(client):
 def _grant(client, grant_scope=None, grant_duration=None):
     reg = register(client)
     verifier, challenge = pkce()
-    data = dict(authorize_params(reg["client_id"], challenge),
-                passcode="4242")
+    params = authorize_params(reg["client_id"], challenge)
+    extra = {}
     if grant_scope:
-        data["grant_scope"] = grant_scope
+        extra["grant_scope"] = grant_scope
     if grant_duration:
-        data["grant_duration"] = grant_duration
-    r = client.post("/authorize", data=data)
+        extra["grant_duration"] = grant_duration
+    r = consent_post(client, params, **extra)
     assert r.status_code == 302, r.text
     code = r.headers["location"].split("code=")[1].split("&")[0]
     tokens = exchange(client, reg["client_id"], code, verifier).json()
@@ -359,15 +399,12 @@ def test_grant_duration_defaults_unchanged(client):
     # consent page renders radios, narrow default 24h checked
     reg = register(client)
     _, challenge = pkce()
-    r = client.get("/authorize", params=authorize_params(
+    r = consent_page(client, authorize_params(
         reg["client_id"], challenge))
-    assert r.status_code == 200
     for value in ("1h", "24h", "7d", "30d"):
         assert 'name="grant_duration" value="%s"' % value in r.text
     assert 'value="24h" checked' in r.text
     assert 'value="30d" checked' not in r.text
-    # passkey js collects the checked duration radio
-    assert "grant_duration" in r.text.split("passkey-login")[1]
 
 
 def test_grant_duration_must_be_a_known_choice(client):
@@ -375,7 +412,7 @@ def test_grant_duration_must_be_a_known_choice(client):
     _, challenge = pkce()
     r = client.post("/authorize", data=dict(
         authorize_params(reg["client_id"], challenge),
-        passcode="4242", grant_scope="mcp:casu",
+        grant_scope="mcp:casu",
         grant_duration="forever"))
     assert r.status_code == 302
     assert "error=invalid_request" in r.headers["location"]
@@ -409,7 +446,7 @@ def test_operator_scope_tier_endpoints():
 def test_operator_grant_consent_and_endpoints(client):
     reg = register(client)
     _, challenge = pkce()
-    r = client.get("/authorize", params=authorize_params(
+    r = consent_page(client, authorize_params(
         reg["client_id"], challenge))
     assert 'value="mcp:operator"' in r.text
     assert "no bouncer/discord/local/vault/cads/substack/go" in r.text

@@ -209,35 +209,29 @@ def build_app(properties=None):
               oauth.authorization_server_metadata),
         Route("/register", oauth.register, methods=["POST"]),
         Route("/authorize", oauth.authorize, methods=["GET", "POST"]),
-        # passkey alternative on the consent page (oauth.py +
-        # webauthn.py, dec 17): enroll passcode-gated, login
-        # assertion mints the same code.
-        Route("/authorize/passkey/login/options",
-              oauth.passkey_login_options, methods=["POST"]),
-        Route("/authorize/passkey/login/finish",
-              oauth.passkey_login_finish, methods=["POST"]),
-        Route("/authorize/passkey/enroll/options",
-              oauth.passkey_enroll_options, methods=["POST"]),
-        Route("/authorize/passkey/enroll/finish",
-              oauth.passkey_enroll_finish, methods=["POST"]),
+        # unified-auth IdP return leg for the consent identity
+        # check (oauth.py idp_callback); passkey consent doors
+        # removed, explicit 410.
+        Route("/authorize/idp-callback", oauth.idp_callback,
+              methods=["GET"]),
+        Route("/authorize/passkey/{rest:path}", oauth.passkey_gone,
+              methods=["POST"]),
         Route("/token", oauth.token, methods=["POST"]),
-        # passcode-gated web token minter (token_minter.py): oz
-        # mints scoped bot tokens; does its own passcode gating.
+        # IdP-gated web token minter (token_minter.py): oz
+        # mints scoped bot tokens; identity + fresh-auth
+        # step-up via the unified-auth IdP.
         Route("/token-minter", token_minter.token_minter,
               methods=["GET", "POST"]),
         # /tok: short alias for the token minter (oz, dec 14).
         Route("/tok", token_minter.token_minter,
               methods=["GET", "POST"]),
-        # passkey alternative on the token minter (dec 17): login
-        # mints a short session the forms accept for the passcode.
-        Route("/token-minter/passkey/login/options",
-              token_minter.passkey_login_options, methods=["POST"]),
-        Route("/token-minter/passkey/login/finish",
-              token_minter.passkey_login_finish, methods=["POST"]),
-        Route("/token-minter/passkey/enroll/options",
-              token_minter.passkey_enroll_options, methods=["POST"]),
-        Route("/token-minter/passkey/enroll/finish",
-              token_minter.passkey_enroll_finish, methods=["POST"]),
+        Route("/token-minter/idp-callback",
+              token_minter.idp_callback, methods=["GET"]),
+        Route("/token-minter/reauth", token_minter.reauth,
+              methods=["GET"]),
+        # minter passkey doors removed, explicit 410.
+        Route("/token-minter/passkey/{rest:path}",
+              token_minter.passkey_gone, methods=["POST"]),
         # local-agent phone-approval relay mailbox (relay.py, phase 2b
         # slice 2): untrusted transport, agent bearer relay key on agent
         # routes, signature-gated page routes for approve.casuconsulto.click.
