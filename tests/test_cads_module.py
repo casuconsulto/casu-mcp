@@ -45,6 +45,7 @@ def test_tool_surface_and_privacy_language():
         "cads_measures"]
     record = tools[0]
     assert "unlabeled" in record.description
+    assert "🚬" in record.description
     assert "Privacy" in record.description
 
 
@@ -55,12 +56,15 @@ def test_record_subset_and_today_filter():
     async def go():
         async with Client(mcp) as c:
             await c.call_tool("cads_record", {"s": 5, "note": "x"})
+            await c.call_tool("cads_record", {"c": 0, "n": 4})
             today = await c.call_tool("cads_today", {})
             return today
 
     today = run(go())
     assert fake.calls[0] == ("POST", "/entries",
                              {"CADS": {"S": 5}, "note": "x"})
+    assert fake.calls[1] == ("POST", "/entries",
+                             {"CADS": {"C": 0, "N": 4}})
     import json
     data = json.loads(today.content[0].text)
     assert data["count"] == 1 and data["entries"][0]["id"] == 2

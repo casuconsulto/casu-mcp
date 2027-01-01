@@ -12,9 +12,10 @@ call; other people's names are redacted upstream at serve time and
 must stay that way — never put another person's name/business into a
 record, and never surface check-in content beyond oz/tacitus contexts.
 
-Capture semantics (oz, Dec 11 2026): four dimensions 0-10 —
-C Cravings, A Anxiety, D Depression, S Skip (⏭️, "desire to change
-the way i'm feeling"). Subsets are fine, but every score must carry
+Capture semantics (oz, Dec 11 2026): dimensions 0-10 —
+C Cravings (💉 needle), N NicotineCraving (🚬 cigarette, its own
+axis since Dec 31 2026 — never file nicotine under C), A Anxiety,
+D Depression, S Skip (⏭️, "desire to change the way i'm feeling"). Subsets are fine, but every score must carry
 its indicator: a lone unlabeled number from oz always gets asked
 about, never silently recorded and never ignored — that judgment is
 the agent's, before calling cads_record. Confirm back to oz what was
@@ -35,7 +36,8 @@ PRIVACY = (
     "check-in content beyond oz/tacitus contexts."
 )
 CAPTURE = (
-    "Capture semantics: C=Cravings A=Anxiety D=Depression S=Skip "
+    "Capture semantics: C=Cravings (💉) N=NicotineCraving (🚬, "
+    "never file nicotine under C) A=Anxiety D=Depression S=Skip "
     "(⏭️ desire to change the way i'm feeling), each 0-10, subsets "
     "allowed. Every score must carry its indicator — a lone unlabeled "
     "number from oz gets asked about first, never silently recorded. "
@@ -56,6 +58,7 @@ def build(client=None):
         "problem objects. Returns the recorded entry + confirmation "
         "echo to relay to oz."))
     async def cads_record(c: Optional[int] = None,
+                          n: Optional[int] = None,
                           a: Optional[int] = None,
                           d: Optional[int] = None,
                           s: Optional[int] = None,
@@ -65,7 +68,8 @@ def build(client=None):
                           problems: Optional[list] = None,
                           timestamp: Optional[str] = None) -> dict:
         scores = {k: v for k, v in
-                  (("C", c), ("A", a), ("D", d), ("S", s)) if v is not None}
+                  (("C", c), ("N", n), ("A", a), ("D", d), ("S", s))
+                  if v is not None}
         body = {"CADS": scores}
         for key, value in (("PEMS", pems), ("process", process),
                            ("note", note), ("problems", problems),
