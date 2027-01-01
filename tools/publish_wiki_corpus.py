@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 STATE = os.path.join(REPO, "state-local",
                      "wiki-corpus-published.json")
-BOX = "ubuntu@54.204.96.124"
+BOX = "ubuntu@44.217.154.1"
 KEY = "/home/hatch/.ssh/bouncer-aws.pem"
 REMOTE = "/home/ubuntu/casu-mcp/state/wiki-corpus.json"
 
