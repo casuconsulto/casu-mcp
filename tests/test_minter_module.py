@@ -15,26 +15,17 @@ def test_tools_registered():
                      "auth_mint_revoke"}
 
 
-def test_deliver_file_no_secret_in_result(tmp_path):
-    dest = str(tmp_path / "tok")
-    # allowlist is box paths; /tmp qualifies via tmp_path parent
-    if not dest.startswith("/tmp/"):
-        dest = "/tmp/casu-minter-test-tok"
+def test_deliver_vault_only_no_secret_in_result(monkeypatch):
+    async def fake_relay(secret, recipient, pubkey, scope,
+                         name, purpose):
+        assert secret == "s3cr3t-value"
+        assert recipient == "tacitus-minter"
+        return {"ok": True, "vault_request_id": "req1",
+                "recipient": recipient}
+    monkeypatch.setattr(minter, "_vault_relay", fake_relay)
     data = {"ok": True, "secret": "s3cr3t-value",
             "principal": "p", "scopes": ["a:b"]}
     out = asyncio.run(minter._deliver(
-        data, dest, None, None, "oz test", "token"))
-    assert out["delivered"]["file"] == dest
-    assert "s3cr3t-value" not in str(out)
-    with open(dest) as f:
-        assert f.read().strip() == "s3cr3t-value"
-    assert stat.S_IMODE(os.stat(dest).st_mode) == 0o600
-    os.unlink(dest)
-
-
-def test_deliver_refuses_outside_allowlist():
-    data = {"ok": True, "secret": "s3cr3t-value"}
-    out = asyncio.run(minter._deliver(
-        data, "/etc/tok", None, None, "oz test", "token"))
-    assert out["ok"] is False
+        data, None, None, "oz test", "token"))
+    assert out["delivered"]["vault_request_id"] == "req1"
     assert "s3cr3t-value" not in str(out)

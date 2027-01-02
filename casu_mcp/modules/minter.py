@@ -5,10 +5,11 @@ auth.casuconsulto.click /api/mint/* with the tacitus api token
 read server-side from TACITUS_AUTH_TOKEN_FILE (default
 /home/ubuntu/auth/secrets/tacitus-auth-token, mode 600 on box).
 Every mutation requires instruction_ref (oz words/date/chat),
-audited server-side. Secrets are delivered to a named file
-(allowlist /home/ubuntu/, /srv/, /tmp/; mode 600) or relayed
-sealed into casu vault (--to-vault equivalent: to_vault
-recipient + recipient_pubkey_spki_b64). Tool results carry
+audited server-side. Vault is THE secret destination (oz 2027-01-02): secrets
+relay sealed into casu vault (to_vault recipient, default
+tacitus-minter); env files are populated by ingesting from
+vault on the vm (casu auth mint --ingest-to / vault
+pull-to-env), never direct mint-to-env. Tool results carry
 path/principal/scopes only — secret never in result/log.
 Full grant only (not in operator endpoints).
 """
@@ -157,44 +158,26 @@ async def _vault_relay(secret, recipient, pubkey_b64, scope,
             "recipient": recipient}
 
 
-async def _deliver(data, to_file, to_vault, pubkey_b64,
+async def _deliver(data, to_vault, pubkey_b64,
                    instruction_ref, kind):
     secret = data.pop("secret", None)
     if not secret:
         return data
-    if to_vault:
-        out = await _vault_relay(
-            secret, to_vault, pubkey_b64,
-            {"relay": "minted-secret", "kind": kind,
-             "principal": data.get("principal")
-             or data.get("client_id"),
-             "scopes": data.get("scopes") or []},
-            f"minted {kind} relay",
-            f"tacitus minter relay; instruction: {instruction_ref}")
-        if not out.get("ok"):
-            return {"ok": False,
-                    "error": f"minted but vault relay failed: "
-                             f"{out.get('error')}; revoke it"}
-        data["delivered"] = out
-        return data
-    if to_file:
-        if not to_file.startswith(_FILE_ALLOW):
-            return {"ok": False,
-                    "error": "to_file allowlist: /home/ubuntu/, "
-                             "/srv/, /tmp/; secret minted, revoke it"}
-        os.makedirs(os.path.dirname(to_file), exist_ok=True)
-        tmp = f"{to_file}.tmp-{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(secret + "\n")
-        os.chmod(tmp, 0o600)
-        os.rename(tmp, to_file)
-        os.chmod(to_file, 0o600)
-        data["delivered"] = {"file": to_file, "mode": "600"}
-        return data
-    return {"ok": False,
-            "error": "secret minted but no destination: pass "
-                     "to_file or to_vault; revoke it"}
+    recipient = to_vault or "tacitus-minter"
+    out = await _vault_relay(
+        secret, recipient, pubkey_b64,
+        {"relay": "minted-secret", "kind": kind,
+         "principal": data.get("principal")
+         or data.get("client_id"),
+         "scopes": data.get("scopes") or []},
+        f"minted {kind} relay",
+        f"tacitus minter relay; instruction: {instruction_ref}")
+    if not out.get("ok"):
+        return {"ok": False,
+                "error": f"minted but vault relay failed: "
+                         f"{out.get('error')}; revoke it"}
+    data["delivered"] = out
+    return data
 
 
 def build():
@@ -203,26 +186,24 @@ def build():
     @mcp.tool(description=(
         "Mint a scoped api token via tacitus minter. Requires "
         "instruction_ref (oz words/date/chat, audited). Secret "
-        "delivered to to_file (box allowlist, mode 600) or "
-        "to_vault recipient sealed into casu vault; result "
+        "relayed sealed into casu vault (THE destination, "
+        "to_vault recipient default tacitus-minter); result "
         "never contains the secret. *:* refused. Write."))
     async def auth_mint_token(
             principal: str, scopes: List[str],
             instruction_ref: str,
             label: Optional[str] = None,
             days: Optional[int] = None,
-            to_file: Optional[str] = None,
             to_vault: Optional[str] = None,
             recipient_pubkey_spki_b64: Optional[str] = None) -> dict:
         data = await _mint("token", {
             "principal": principal, "label": label,
             "scopes": scopes, "days": days,
             "instruction_ref": instruction_ref,
-            "destination": f"vault:{to_vault}" if to_vault
-            else f"file:{to_file}" if to_file else "caller"})
+            "destination": f"vault:{to_vault or 'tacitus-minter'}"})
         if not data.get("ok"):
             return data
-        return await _deliver(data, to_file, to_vault,
+        return await _deliver(data, to_vault,
                               recipient_pubkey_spki_b64,
                               instruction_ref, "token")
 
@@ -234,7 +215,6 @@ def build():
             client_id: str, name: str, redirect_uris: List[str],
             scopes: List[str], instruction_ref: str,
             environment: str = "prod", kind: str = "public",
-            to_file: Optional[str] = None,
             to_vault: Optional[str] = None,
             recipient_pubkey_spki_b64: Optional[str] = None) -> dict:
         data = await _mint("client", {
@@ -242,11 +222,10 @@ def build():
             "redirect_uris": redirect_uris, "scopes": scopes,
             "environment": environment, "kind": kind,
             "instruction_ref": instruction_ref,
-            "destination": f"vault:{to_vault}" if to_vault
-            else f"file:{to_file}" if to_file else "caller"})
+            "destination": f"vault:{to_vault or 'tacitus-minter'}"})
         if not data.get("ok"):
             return data
-        return await _deliver(data, to_file, to_vault,
+        return await _deliver(data, to_vault,
                               recipient_pubkey_spki_b64,
                               instruction_ref, "client")
 
