@@ -72,7 +72,7 @@ ALL_ENDPOINTS = (
     "elicit", "gigglebitch", "go", "kinesys", "local", "player",
     "paste", "pond", "ransom", "substack", "tacitus", "tasks",
     "trackist", "up",
-    "vault", "wiki")
+    "vault", "wiki", "minter")
 # Operator tier (dec 23, oz approved proxy chaining with tier
 # allowlists): everything except the surfaces that send as oz,
 # touch his laptop/secrets, carry recovery check-ins, or mint
@@ -289,7 +289,7 @@ def scope_endpoints(scope):
     """Endpoint names a granted scope reaches (proxy allowlist
     and endpoint enforcement share this one map).
 
-    Bare "mcp" = all 24. "mcp:operator" = OPERATOR_ENDPOINTS.
+    Bare "mcp" = all endpoints. "mcp:operator" = OPERATOR_ENDPOINTS.
     "mcp:<property>" parts name endpoints directly. Anything
     else (incl. no scope) reaches nothing — fail closed.
     """

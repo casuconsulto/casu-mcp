@@ -22,7 +22,7 @@ from . import (approval_ledger, card_bus, deck_cards, local_intents,
 from .auth import BearerAuthMiddleware
 from .modules import (blog, bouncer, cads, casu, dashboard, discord, fetch,
                       gigglebitch, go, kinesys, local, logs, mail, paste, player,
-                      pond, elicit, ransom, substack, tacitus, tasks,
+                      pond, elicit, ransom, substack, tacitus, tasks, minter,
                       trackist, up, vault, wiki)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -55,6 +55,7 @@ PROPERTIES = {
     "paste": paste.build,
     "logs": logs.build,
     "mail": mail.build,
+    "minter": minter.build,
 }
 
 LANDING = """<!doctype html>
@@ -116,6 +117,7 @@ patch, check, dispatch, history. never delete.</p>
 <p><code>POST /logs</code> — polybius central structured logs, read-only: search/problems/kinds/event over the same filter object + state envelope as viewer/cli. operator-reachable, reads audited.</p>
 <p><code>POST /mail</code> — casu mail: list/read/search/status, draft creation, confirm-gated send to verified recipients only. full grant only.</p>
 <p><code>POST /discord</code> — admin tools for oz's discord servers: channels, roles, messages, threads, invites, moderation, declarative structure apply (dry-run first).</p>
+<p><code>POST /minter</code> — tacitus minter: mint scoped api tokens/clients/grants with instruction_ref audit; secrets to file/vault, never in results. full grant only.</p>
 <p class="mut">more properties register here as modules (
 up-service, kinesys, gigglebitch, retention-pond — all live). each wraps its
 existing api; this chassis owns transport + auth.</p>
